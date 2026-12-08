@@ -1,4 +1,4 @@
-// Scenario 5 (game-over map): two browsers play until zombies down both, Game Over
+// Scenario 5 (game-over map): two browsers stay connected until Game Over
 // sends both back to the lobby with the last-match card, and the next match starts.
 import { Client, log, sleep, readiness, t, OUT } from './lib.mjs';
 import fs from 'node:fs';
@@ -36,8 +36,9 @@ try {
   await a.waitFor((x) => !x.form, 'Alice joined');
   await b.join(NB);
   await b.waitFor((x) => !x.form && x.roster.length === 2, 'Bob joined');
-  await a.waitFor((x) => x.actions.includes('Ready'), 'A files', 240000);
-  await b.waitFor((x) => x.actions.includes('Ready'), 'B files', 240000);
+  // Ready is available during downloading; this scenario needs both players loaded.
+  await a.waitFor((x) => !x.files && x.actions.includes('Ready'), 'A files', 240000);
+  await b.waitFor((x) => !x.files && x.actions.includes('Ready'), 'B files', 240000);
   await a.click('Ready');
   await b.click('Ready');
   await a.waitFor((x) => x.inGame && /In the game/.test(x.game), 'Alice playing', 120000);
@@ -54,8 +55,16 @@ try {
   // A tab that misses the line (or whose console is dropped) is sent back by the lobby (you.ended).
   const go = Math.min(...[seenA, seenB].filter((x) => x !== null));
   const stats = [a, b].map((c) => c.lines.filter((l) => /\[STATS\]/.test(l)));
+  // A connection after the spawn window waits for the next round and can have
+  // zero stats. GameOver_Report includes those players too (game-over.patch).
+  const completeStats = stats.every((rows) => {
+    const parsed = rows.map((row) => /\[STATS\] (\d+) (\d+) (\d+) (\d+) (\d+) (.+)$/.exec(row));
+    return parsed.length === 2 && parsed.every(Boolean)
+      && [NA, NB].every((name) => parsed.some((row) => row[6] === name))
+      && parsed.some((row) => Number(row[3]) > 0);
+  });
   check('both browsers received Game Over and both players’ stats', seenA !== null && seenB !== null
-    && stats.every((rows) => rows.length === 2 && rows.every((row) => /\[STATS\] \d+ \d+ 1 \d+ \d+ /.test(row))),
+    && completeStats,
     { seenA, seenB, stats });
   // Both browsers are watched at once for the same-page lobby screen and actions.
   const lobbyShown = (x) => !x.inGame && !x.form && x.actions.some((y) => /Ready/.test(y));

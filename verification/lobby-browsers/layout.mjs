@@ -7,6 +7,8 @@
 //   - geometry.mjs's rules at phone and desktop widths, the card expanded and collapsed
 //     (Hide pressed), and the night-art fallback (no map picture);
 //   - panel geometry and the normal and filled game view;
+//   - viewport coverage, three/two/one-column reflow, preserved name/focus on resize,
+//     DPR-independent geometry and enlarged preferred text from phone through 4K;
 //   - dark surfaces (colour scheme, page, card and field), contrast floors on the text,
 //     and keyboard focus: Tab through the lobby and the game view separately, every control
 //     reached and every Tab stop with a visible focus ring; the same focus check run on
@@ -18,7 +20,7 @@
 // Run: PLAYWRIGHT_CORE=... CHROME=... node verification/lobby-browsers/layout.mjs
 // Environment: PLAYWRIGHT_CORE, CHROME as lib.mjs; NZP_OUT output directory (default ./out);
 // LAYOUT_WIDTHS to override the widths ("390x844,1200x800");
-// LAYOUT_PARTS to run only some parts ("layout,game,caption,dispatch",
+// LAYOUT_PARTS to run only some parts ("layout,game,caption,dispatch,responsive",
 // the default all; game is the game view, focus and contrast). Exit 1 when any check fails. Writes <NZP_OUT>/layout.json,
 // layout-<theme>-<state>-<w>x<h>.png for each failing state (every state with LAYOUT_SHOTS=1)
 // and, with THEME_SHOTS=1, theme-<theme>-<page>-<w>x<h>.png at 390x844 and 1200x800.
@@ -60,7 +62,7 @@ function png(width, height, [r, g, b]) {
   return Buffer.concat([Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]), chunk('IHDR', ihdr), chunk('IDAT', zlib.deflateSync(raw)), chunk('IEND', Buffer.alloc(0))]);
 }
 const BACKDROPS = { dark: png(640, 360, [74, 62, 48]), white: png(640, 360, [255, 255, 255]), yellow: png(640, 360, [255, 240, 0]) };
-const PARTS = new Set((process.env.LAYOUT_PARTS || 'layout,game,caption,dispatch').split(','));
+const PARTS = new Set((process.env.LAYOUT_PARTS || 'layout,game,caption,dispatch,responsive').split(','));
 
 // joined: this browser is Alice (host, Ready) with a countdown running; otherwise a visitor.
 function lobbyAnswer({ image, joined = false, poll = 2, lastMatch }) {
@@ -86,8 +88,8 @@ const check = (name, ok, detail) => { results.push({ name, ok: Boolean(ok), deta
 const browser = await chromium.launch({ executablePath: process.env.CHROME || undefined, headless: true });
 
 // Release files are held so a joined player stays downloading.
-async function openPage(size, { image = true, joined = false, poll = 2, backdrop = 'dark', lastMatch = true, customize } = {}) {
-  const page = await browser.newPage({ viewport: size });
+async function openPage(size, { image = true, joined = false, poll = 2, backdrop = 'dark', lastMatch = true, customize, deviceScaleFactor = 1 } = {}) {
+  const page = await browser.newPage({ viewport: size, deviceScaleFactor });
   const lobbyOps = [];
   page.errors = [];
   page.on('pageerror', (e) => page.errors.push(e.message));
@@ -462,6 +464,102 @@ function gameBoxes(page) {
 }
 
 try {
+  if (PARTS.has('responsive')) {
+    // CSS viewports include a desktop at 200% browser zoom (960x540).
+    // DPR changes pixel density independently of the available layout space.
+    const sizes = [[320, 568], [390, 844], [720, 900], [721, 900], [960, 540], [1200, 800], [1201, 800], [1920, 1080], [3840, 2160]];
+    const baseline = new Map();
+    for (const deviceScaleFactor of [1, 2]) {
+      const page = await openPage({ width: 1920, height: 1080 }, { poll: 60, lastMatch: false, deviceScaleFactor });
+      await page.locator('#player-name').fill('Player');
+      for (const [width, height] of sizes) {
+        await page.setViewportSize({ width, height });
+        const measured = await page.evaluate(() => {
+          const box = (selector) => {
+            const b = document.querySelector(selector).getBoundingClientRect();
+            return { left: b.left, top: b.top, right: b.right, bottom: b.bottom, width: b.width, height: b.height };
+          };
+          const font = (selector) => parseFloat(getComputedStyle(document.querySelector(selector)).fontSize);
+          return {
+            shell: box('.page-shell'), footer: box('.footer'), controls: box('.lobby-overview'),
+            map: box('.map-art'), roster: box('.lobby-roster'), join: box('#join-button'),
+            clientWidth: document.documentElement.clientWidth, scrollWidth: document.documentElement.scrollWidth,
+            scrollHeight: document.documentElement.scrollHeight,
+            titleFont: font('#page-title'), labelFont: font('.field-label'), inputFont: font('#player-name'),
+            name: document.querySelector('#player-name').value, focused: document.activeElement.id,
+            theme: document.documentElement.dataset.theme,
+          };
+        });
+        const { shell, footer, controls, map, roster, join } = measured;
+        const problems = [];
+        if (Math.abs(shell.left) > 1 || Math.abs(shell.width - measured.clientWidth) > 1 || Math.abs(shell.top) > 1)
+          problems.push('lobby shell does not fill the viewport width from the top edge');
+        if (shell.height < height - 1 || Math.abs(footer.bottom - measured.scrollHeight) > 1)
+          problems.push('lobby footer does not reach the bottom of the viewport or document');
+        if (measured.scrollWidth > measured.clientWidth) problems.push('horizontal overflow');
+        if (controls.left > 64) problems.push('content still has a capped desktop width');
+        if (join.height < 44 || measured.inputFont < 16 || measured.labelFont < 12) problems.push('controls or text are too small');
+        if (width > 1200 && !(controls.right < map.left && map.right < roster.left && Math.abs(controls.top - roster.top) < 1))
+          problems.push('wide layout lost its three aligned panels');
+        if (width > 720 && width <= 1200 && !(controls.right < map.left && roster.top >= controls.bottom && roster.right <= map.left))
+          problems.push('medium layout needs two columns with roster below controls');
+        if (width <= 720 && !(roster.top >= controls.bottom && map.top >= roster.bottom)) problems.push('narrow layout does not stack panels');
+        if (measured.name !== 'Player' || measured.focused !== 'player-name' || measured.theme !== 'dispatch')
+          problems.push('resizing changed the name, focus or theme');
+        const key = `${width}x${height}`;
+        if (deviceScaleFactor === 1) baseline.set(key, measured);
+        else if (JSON.stringify(measured) !== JSON.stringify(baseline.get(key))) problems.push('DPR changed the CSS layout');
+        check(`responsive Dispatch ${key} DPR ${deviceScaleFactor}`, problems.length === 0, { problems, measured });
+        if (problems.length || process.env.LAYOUT_SHOTS) await page.screenshot({ path: path.join(OUT, `responsive-${key}-dpr${deviceScaleFactor}.png`), fullPage: true });
+      }
+      // Larger preferred text must also reflow rather than clip the name and Join.
+      await page.addStyleTag({ content: ':root { font-size: 200%; }' });
+      await page.setViewportSize({ width: 390, height: 844 });
+      const enlarged = await page.evaluate(() => {
+        const input = document.querySelector('#player-name').getBoundingClientRect();
+        const button = document.querySelector('#join-button').getBoundingClientRect();
+        return { width: document.documentElement.clientWidth, scrollWidth: document.documentElement.scrollWidth,
+          input: input.width, button: button.width, height: button.height,
+          separate: input.right <= button.left || input.bottom <= button.top };
+      });
+      check(`responsive Dispatch enlarged text DPR ${deviceScaleFactor}`,
+        enlarged.scrollWidth <= enlarged.width && enlarged.input >= 256 && enlarged.height >= 88 && enlarged.separate, enlarged);
+      await page.close();
+    }
+    for (const joined of [false, true]) {
+      const page = await openPage({ width: 320, height: 900 }, { joined, poll: 60, customize: ({ lobby }) => {
+        Object.assign(lobby.last_match.players[0], { rounds: 25, kills: 405, downs: 12, revives: 18, points: 52000 });
+      } });
+      await page.addStyleTag({ content: ':root { font-size: 200%; }' });
+      const enlarged = await page.evaluate(() => {
+        const problems = [];
+        const vw = document.documentElement.clientWidth;
+        if (document.documentElement.scrollWidth > vw) problems.push('document scrolls sideways');
+        for (const selector of ['.brand', '.dispatch-title', '#dispatch-start button']) {
+          const node = document.querySelector(selector);
+          if (!node || !node.getClientRects().length) continue;
+          const box = node.getBoundingClientRect();
+          if (box.left < 0 || box.right > vw) problems.push(`${selector} outside the viewport`);
+          if (selector.includes('button')) {
+            const roster = document.querySelector('.lobby-roster').getBoundingClientRect();
+            if (box.right > roster.right) problems.push('Start now outside the roster');
+          }
+        }
+        for (const cell of document.querySelectorAll('.match-table td:not(.who)')) {
+          const range = document.createRange(); range.selectNodeContents(cell);
+          const text = range.getBoundingClientRect(), box = cell.getBoundingClientRect();
+          if (text.left < box.left - .5 || text.right > box.right + .5) problems.push(`score ${cell.textContent} overflows its cell`);
+        }
+        const card = document.querySelector('#match-card');
+        if (card.scrollWidth > card.clientWidth && !['auto', 'scroll'].includes(getComputedStyle(card).overflowX))
+          problems.push('wide scores have no contained scroll area');
+        return problems;
+      });
+      check(`responsive Dispatch 320px enlarged text ${joined ? 'host' : 'visitor'}`, enlarged.length === 0, { problems: enlarged });
+      if (enlarged.length || process.env.LAYOUT_SHOTS) await page.screenshot({ path: path.join(OUT, `responsive-320-enlarged-${joined ? 'host' : 'visitor'}.png`), fullPage: true });
+      await page.close();
+    }
+  }
   if (PARTS.has('dispatch')) {
     for (const lastMatch of [true, false]) {
       const page = await openPage(KEY_SIZES[1], { lastMatch });
@@ -487,9 +585,9 @@ try {
         accentAnchored: getComputedStyle(document.querySelector('#actions .btn.on')).position === 'relative',
       };
     });
-    check('Dispatch uses the prototype frame, aligned columns and host action strip',
-      panels.leftEdge === 100 && panels.gutters.every((gap) => gap === 19) &&
-      panels.top.every((top) => top === 163) && panels.startDocked && panels.openSlots === 2 && panels.accentAnchored, panels);
+    check('Dispatch uses aligned columns and the host action strip',
+      panels.leftEdge >= 16 && panels.leftEdge <= 64 && panels.gutters.every((gap) => gap >= 12) &&
+      panels.top.every((top) => top === panels.top[0]) && panels.startDocked && panels.openSlots === 2 && panels.accentAnchored, panels);
     await dispatch.close();
 
     for (const size of KEY_SIZES) {
@@ -512,7 +610,7 @@ try {
           menu: box('.dispatch-menu a').height, joinWidth: box('#join-button').width };
       });
       check(`Dispatch fits the join form to the control rail at ${size.width}px`,
-        form.name === form.menu && form.join === form.menu && form.joinWidth <= 60, form);
+        form.name === form.menu && form.join === form.menu && form.join >= 44 && form.joinWidth >= 44, form);
       await visitor.close();
     }
 

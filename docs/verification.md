@@ -570,6 +570,53 @@ The first "before" s2 and s4 runs used the old default viewport (1200×800) and 
 written by the passing s1–s5 runs: before 23 files, 8.2 MB; after 5 files, 1.7 MB
 (s5's acceptance pictures). `screenshots.mjs` writes its 5 pages either way.
 
+## Responsive Dispatch lobby
+
+The lobby now fills the available viewport with its original Dispatch palette,
+scanlines, backdrop, borders, font families and map art. The shell uses a dynamic
+viewport minimum height; its content uses bounded fluid gutters instead of the
+1600 px outer and 1080 px inner caps. Wide windows keep the three panels; at
+75 rem and below the roster moves below the controls, and at 45 rem and below
+the panels stack. The footer follows the content when a short window needs to
+scroll. Controls and text use relative sizing; the name form, title, header and
+footer can wrap when text is enlarged.
+Wide score tables scroll within the Last match panel so complete numeric values
+stay in separate cells at large text sizes.
+
+`layout.mjs` adds a `responsive` part (included by default). It resizes the same
+page from 320 px through 3840 px, including breakpoint neighbours and a 960×540
+CSS viewport representing a 1920×1080 window at 200% browser zoom. It checks the
+shell and footer coverage, panel positions, usable control sizes, no horizontal
+scroll, and preservation of the typed name, focus and Dispatch theme. It repeats
+at DPR 1 and 2, requiring identical CSS geometry, and checks 200% preferred text.
+At 320 px, both visitor and host views also check the brand, title, Start now
+containment and multi-digit scores with enlarged text.
+The effective zoom viewport and enlarged text are modelled; these are not tests
+of a physical display or browser zoom controls.
+
+Test-first evidence: on the original stylesheet, all 12 initial viewport/DPR
+checks failed. At 1920×1080 the shell was 1600×699, the content started at x=420,
+and Join was 37 px tall. The final combined browser run passes 172/172:
+34 responsive/Dispatch, 42 layout, 12 game/focus and 84 caption checks, with
+source fingerprints matching the final stylesheet. The fast lane passes its
+112 web tests and Node syntax checks; the rebuilt image passes 112 web and
+82 supervisor tests. Live resize checks against that image pass at 390, 960,
+1280, 1920 and 3840 px, with its served CSS hash matching the checkout.
+
+Runtime checking exposed an s5 assumption: it required every connected player to
+have exactly one down. A player arriving after the spawn window can wait for the
+next round, and `GameOver_Report` in `game/game-over.patch` includes that player's
+zero stats. The responsive image repeatedly passed 15/16 s5 checks, failing only
+that assumption; an original-stylesheet comparison passed 16/16. s5 now waits
+for both downloads before Ready and checks complete numeric stats for both named
+players in both browsers, with at least one actual down. Counterexamples for
+all-zero, duplicate, missing and malformed stats are rejected. The return to
+lobby, keyboard, card geometry and next-match checks are unchanged.
+The corrected final-image s5 run passes 16/16 and all five screenshot captures
+complete. The initial implementation also passed the full gateway, s1–s5 and
+screenshots integration lane.
+Results and screenshots are kept under ignored `verification/out/` paths.
+
 ## Not verified
 
 - **Reverse proxies and HTTPS beyond an isolated test**: two isolated TLS proxy tests
