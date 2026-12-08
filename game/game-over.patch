@@ -1,0 +1,131 @@
+diff --git a/source/server/damage.qc b/source/server/damage.qc
+index 97deafb..f5e33c3 100644
+--- a/source/server/damage.qc
++++ b/source/server/damage.qc
+@@ -69,7 +69,7 @@ void() EndGame_FadePrompt =
+ 
+ #endif // FTE
+ 
+-	self.nextthink = time + 5;
++	self.nextthink = time + 2; // co-op server: was 5
+ }
+ 
+ //Actual endgame function, all zombies die, music plays
+@@ -91,7 +91,7 @@ void() EndGame =
+ 	}
+ 	
+ 	self.think = EndGame_FadePrompt;
+-	self.nextthink = time + 28;
++	self.nextthink = time + 1; // co-op server: was 28
+ }
+ 
+ // when dead and other players exist and are alive, throw user into spectate mode
+@@ -135,9 +135,44 @@ float() PollPlayersAlive =
+ 	return 0;
+ }
+ 
++// Co-op server: tell the launcher about Game Over. One stats line per player
++// (name last), then one Game Over line; the launcher matches whole lines.
++float(string cname) GameOver_PrintStats =
++{
++	entity p = find(world, classname, cname);
++	float count = 0;
++	while(p != world) {
++		count++;
++		bprint(PRINT_HIGH, sprintf("[STATS] %d %d %d %d %d %s\n", p.rounds_played, p.kills, p.downs, p.revives, p.score, p.netname));
++		p = find(p, classname, cname);
++	}
++	return count;
++};
++
++void() GameOver_Report =
++{
++	// The Game Over round counts for everyone who hasn't bled out, unless it
++	// came between rounds (EndRound already counted that one).
++	entity p = find(world, classname, "player");
++	while(p != world && !round_changetime) {
++		p.rounds_played += 1;
++		p = find(p, classname, "player");
++	}
++	float count = GameOver_PrintStats("player");
++	count += GameOver_PrintStats("spectator");
++	bprint(PRINT_HIGH, sprintf("[STATS COUNT] %d\n", count));
++	if (gameover_escaped)
++		bprint(PRINT_HIGH, sprintf("[INFO]: Escaped at round %d.\n", rounds));
++	else
++		bprint(PRINT_HIGH, sprintf("[INFO]: Game over at round %d.\n", rounds));
++};
++
+ // Endgamesetup -- think function for setting up the death of everyone
+ void() EndGameSetup =
+ {
++	// Snapshot before the end screen repurposes points as total score.
++	if (!in_endgame_sequence)
++		GameOver_Report();
+ 	entity gameover_watcher = spawn();
+ 	gameover_watcher.think = EndGame;
+ 	gameover_watcher.nextthink = time + 4;
+diff --git a/source/server/defs/custom.qc b/source/server/defs/custom.qc
+index 917de95..73c4b47 100644
+--- a/source/server/defs/custom.qc
++++ b/source/server/defs/custom.qc
+@@ -608,6 +608,8 @@ float barricade_reward_maximum;
+ .float barricade_reward;
+ 
+ float rounds;
++float gameover_escaped; // co-op server: the players reached the map's ending
++.float rounds_played; // co-op server: rounds this player took part in without bleeding out
+ float rounds_change;
+ 
+ //Waypoints
+diff --git a/source/server/entities/func.qc b/source/server/entities/func.qc
+index cc13219..07ff351 100644
+--- a/source/server/entities/func.qc
++++ b/source/server/entities/func.qc
+@@ -448,6 +448,7 @@ void() touch_ending =
+ 		Player_RemoveScore(other, ending_cost);
+ 
+ 		entity tempe;
++		gameover_escaped = true; // co-op server
+ 		entity players = find(world, classname, "player");
+ 		while(players != world) {
+ 			tempe = self;
+diff --git a/source/server/player/last_stand.qc b/source/server/player/last_stand.qc
+index facdc66..b0d26dc 100644
+--- a/source/server/player/last_stand.qc
++++ b/source/server/player/last_stand.qc
+@@ -107,8 +107,6 @@ void(entity client) LastStand_Penalize =
+ 		}
+ 	}
+ 
+-	// Increment stat
+-	client.downs++;
+ };
+ 
+ //
+@@ -502,6 +500,7 @@ void(entity client) LastStand_Begin =
+ 	// Reset state
+ 	self.velocity = self.zoom = 0;
+ 	self.downed = true;
++	self.downs++;
+ 	self.dive_delay = 0;
+ 
+     // End the game if no one else is alive.
+diff --git a/source/server/rounds.qc b/source/server/rounds.qc
+index a60c948..0c61316 100644
+--- a/source/server/rounds.qc
++++ b/source/server/rounds.qc
+@@ -144,6 +144,13 @@ void() EndRound =
+ {
+ 	string end_round_tune = "";
+ 
++	// Co-op server: everyone still in the round (not a spectator) played it.
++	entity played = find(world, classname, "player");
++	while(played != world) {
++		played.rounds_played += 1;
++		played = find(played, classname, "player");
++	}
++
+ 	entity who = find(world,classname,"spectator");
+ 	while(who != world)
+ 	{

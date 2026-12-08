@@ -1,0 +1,604 @@
+# Verification record
+
+What was actually run against this repository's image, with commands and exit
+statuses, and what was not run. Recorded 2026-12-05/06 by the implementing agent. Two
+independent reviews found defects, and verifying the second round found one more (see
+"Review findings and fixes"); this record covers the image with all fixes. The independent
+re-review of that exact image (`2f1295ac24c3`) was bounded to the last round of fixes
+and found nothing remaining in that scope: it re-ran both unit suites, its own
+whitespace cases, s3 (6/6), a refused-restart rotation with an open game WebSocket
+(socket closed at once, old session 401, honest panel message), restart persistence
+(2.87 s) and the privacy checks, and compared the image's application files with the
+source. It did not rebuild the image or repeat the other browser scenarios or the
+proxy test. A later, separately dispatched independent run on the same image and
+source covered browser scenarios s2 and s4 and an isolated TLS/WSS proxy test (rows
+marked *(review, fix-3)*). This record is not a claim that every behaviour of the
+original installation was re-verified on this image; see "Not verified".
+
+Private values (passwords, session cookies, host names, real network addresses)
+are not recorded here. `$WORK` stands for a private directory outside the repository
+where passwords were written with mode 0600 and outputs were kept.
+
+## Environment
+
+- Host: x86_64, Debian GNU/Linux 13, Docker Engine and CLI 29.10.1, Docker Compose v5.8.1.
+- Browsers: Chromium headless shell 158 driven by Playwright (playwright-core), Node 26,
+  WebGL through SwiftShader (software rendering; no GPU).
+- Fixed image: `nzp-coop:fix-3`, image id `2f1295ac24c3`, linux/amd64, 411 MB,
+  release `webgl-7f04e065-fte-f68a2b5.qc-08751d54.r249529537`. Rows marked *(fix-2)*
+  ran on `d5b95aa72921`, which differs only in how a refused restart after a rotation is
+  reported; rows marked *(fix-1)* ran on `28a9052645f8`, which also differs in password
+  input handling; rows marked *(e7d8b)* ran on the image before the rotation fixes
+  (`e7d8b939253c`). Marked rows were not repeated on `2f1295ac24c3` and count only for
+  the image they name. Browser scenarios s2 and s4 sign players in, and the password
+  handling behind sign-in changed after fix-1 (password validation and how stored
+  passwords are read in fix-2, rotation reporting in fix-3), so they were run again on
+  `2f1295ac24c3` by the independent reviewer (rows marked *(review, fix-3)*). Rows
+  marked *(review, fix-3)* ran on `2f1295ac24c3` from the source tree this record
+  describes, by the independent reviewer.
+- Test instance: Compose project `nzpdock-test` from this repository's `compose.yaml`
+  (so with `no-new-privileges` and the reduced capability set), ports published only on
+  a non-loopback private address of the Docker host (player 18590, owner 18591), its own
+  volume, generated owner and player passwords. That address is written `192.168.1.20`
+  below; the real one is kept out of this repository. A non-localhost plain-HTTP origin
+  means every browser check ran in an **insecure context**
+  (`window.isSecureContext === false`), the hardest case for the launcher.
+
+`$WORK/test.env`:
+
+```sh
+NZP_IMAGE=nzp-coop:fix-3
+NZP_BIND_ADDRESS=192.168.1.20
+NZP_PLAYER_HOST_PORT=18590
+NZP_OWNER_HOST_PORT=18591
+NZP_PUBLIC_ORIGIN=http://192.168.1.20:18590
+NZP_OWNER_ORIGIN=http://192.168.1.20:18591
+```
+
+## Results
+
+| Check | Command | Exit | Result |
+|---|---|---|---|
+| Web unit tests | `python3 -m unittest discover -s web/tests -t .` | 0 | 102 tests OK |
+| Supervisor unit tests | `python3 -m unittest discover -s nzp_supervisor/tests -t .` | 0 | 81 tests OK |
+| Clean image build | `docker build --no-cache -t nzp-coop:fix-3 .` | 0 | every pin verified; patched `qwprogs.dat` reproduced with SHA-256 `08751d54…`; 102 + 81 tests ran inside the build. (For fix-1 a first attempt exited 1: the test stage lacked `launcher/` for a new test; the `Dockerfile` now copies it.) |
+| Spaced password refused *(fix-2)* | `docker run --rm -e "NZP_PLAYER_PASSWORD= synthetic-player-password " nzp-coop:fix-2` | 2 | `NZP_PLAYER_PASSWORD: must not start or end with spaces`; the value is not echoed |
+| Compose config *(e7d8b)* | `docker compose config` and `docker compose --env-file .env.example config --quiet` | 0, 0 | defaults publish on `127.0.0.1:8080/8081` |
+| Upgrade in place, fix-2 → fix-3 | `docker compose -p nzpdock-test --env-file $WORK/test.env up -d --no-build` with `NZP_IMAGE=nzp-coop:fix-3`, same volume | 0 | `healthy` after 6 s; running image `2f1295ac24c3`; active set, owner key and hash and map choice unchanged; log "kept from the data volume"; owner and player sessions signed in on fix-2 still 200; game inactive |
+| Upgrade in place, fix-1 → fix-2 *(fix-2)* | the same command with `NZP_IMAGE=nzp-coop:fix-2`, same volume | 0 | `healthy` after 7 s; active set, owner key and hash and map choice unchanged; log "kept from the data volume"; sessions signed in on fix-1 still 200 |
+| Upgrade in place *(fix-1)* | `docker compose -p nzpdock-test --env-file $WORK/test.env up -d --no-build` with `NZP_IMAGE` changed from the e7d8b image to `nzp-coop:fix-1`, same volume | 0 | `healthy` after 6 s; the volume's two-file player credentials became one set behind `player/current` (owners and modes kept, plaintext file hash identical, legacy files removed); log "player password: kept from the data volume"; an owner and a player session signed in on the old image still answered 200 |
+| Health | `docker exec nzpdock-test-nzp-1 nzp-ctl health` | 0 | |
+| Health, negative *(e7d8b)* | `chgrp nzp-auth /run/nzp/auth/http.sock` inside, then `nzp-ctl health` | 1 | unhealthy when Nginx cannot reach the app; `nzp-ctl restart-app auth` restored it (exit 0, health 0) |
+| Sign-in racing a rotation, real HTTP | `docker exec -i -e NZP_ORIGIN=… nzpdock-test-nzp-1 python3 - < live_race.py` (reviewer's script; pauses the auth worker with SIGSTOP during the password check, rotates through the control socket, resumes); 3 runs on fix-1, 2 on fix-2, 2 on fix-3 | 0 ×7 | each run: rotation ok, sign-in 303 (checked against the old hash), the session it issued **401** on `/api/status`. Before the fix: 200. |
+| Owner port | `python3 verification/check_owner.py --owner-connect 192.168.1.20:18591 --owner-origin http://192.168.1.20:18591 --player-connect 192.168.1.20:18590 --player-origin http://192.168.1.20:18590 --owner-password-file $WORK/owner-password --manifest $WORK/manifest.json --map nzp_warehouse --rotate` | 0 | 42 checks (list below); the same on fix-2 |
+| Player port | `python3 verification/check_gateway.py --connect 192.168.1.20:18590 --origin http://192.168.1.20:18590 --password-file $WORK/player-password --manifest $WORK/manifest.json` | 0 | 40 checks (list below); the same on fix-2 |
+| Browser s1 *(fix-1)* | `node verification/lobby-browsers/s1.mjs` | 0 | 16/16 |
+| Browser s1 | the same, while taking the final screenshots | 0 | 16/16 |
+| Browser s2 *(fix-1)* | `VW=640 VH=400 node verification/lobby-browsers/s2.mjs` | 0 | 11/11, including the map precondition and "a slot frees once the server drops the closed tab" (16.5 s after the close, match still running) |
+| Browser s3, s4 (first run) *(fix-1)* | as below | 1, 1 | 1/2 and 0/1: the game's start limit (6 per 5 minutes) refused s3's start after `check_owner.py`, s1 and s2; s5 then waited on a stopped game and was stopped without a result. Not counted (see harness notes). |
+| Browser s3 *(fix-1)* | `nzp-ctl start`, then `timeout 900 node verification/lobby-browsers/s3.mjs` | 0 | 6/6 |
+| Browser s3, review run *(fix-1)* | the same, by the independent reviewer | 1 | failed: Bob, not Alice, was host after the auth app restart (s3's assumption, see harness notes). Kept as failed. |
+| Browser s3 *(fix-2)* | the same, after `check_owner.py`, `check_gateway.py` and two live races | 1 | 0/1, "server did not empty": the second race's rotation restarted the game, the start limit refused it, and the game stayed stopped. This found the misleading rotation message (see findings). Kept as failed. |
+| Browser s3 | waited until at most 3 starts were in the window, `nzp-ctl start`, then `timeout 900 node verification/lobby-browsers/s3.mjs` | 0 | 6/6 with the corrected host check: after the auth app restart `["AliceHOSTPlaying","Bob(you)Not ready"]`, exactly one host |
+| Browser s2, first run *(review, fix-3)* | `VW=640 VH=400 timeout 600 node verification/lobby-browsers/s2.mjs` | 1 | 10/11: the last step ("a slot frees once the server drops the closed tab") was not observed, because Game Over (round 1) came first and the next screen was the lobby, not the running match. Kept as failed; it was not relabelled. |
+| Browser s2, retry *(review, fix-3)* | the same command, same image, harness and viewport, after s4 and the proxy test, without resetting the start limit | 0 | 11/11; the closed tab's slot freed 14.7 s after the close with the match still running |
+| Browser s4 *(fix-1)* | `VW=640 VH=400 timeout 900 node verification/lobby-browsers/s4.mjs` | 0 | 7/7 |
+| Browser s4 *(review, fix-3)* | `VW=640 VH=400 timeout 600 node verification/lobby-browsers/s4.mjs` | 0 | 7/7 |
+| Browser s5 *(fix-1)* | `timeout 900 node verification/lobby-browsers/s5.mjs` | 0 | 13/13; Game Over → lobby screen in 4.5 s for both players (target ≤ 5.5 s), no page reload |
+| Browser s5 | the same, while taking the final screenshots | 0 | 13/13; Game Over → lobby screen in 4.8 s and 4.1 s (target ≤ 5.5 s), no page reload |
+| Screenshots | `node verification/lobby-browsers/screenshots.mjs` (with `NZP_OWNER_ORIGIN`, `NZP_OWNER_PASSWORD_FILE`) | 0 | 5 pages; the password is not on the owner dashboard |
+| Restart persistence | sign in owner and player with the game running, `docker compose … stop`, `start` | 0, 0 | stop 0.65 s (0.67 s on fix-2), container exit code 0; `healthy` after 6 s; hashes of the active set, owner key and hash and map choice unchanged, same set; both sessions still 200; game inactive after start; health 0 |
+| TLS/WSS proxy, isolated *(review, fix-3)* | the reviewer's own harness: a backend container from `2f1295ac24c3` and a separate Nginx TLS container with a self-signed `example.com` certificate, on an internal Docker network with no host-published ports; removed afterwards | 0 | 30/30 (see "Not verified" for what this does and does not cover) |
+| Image matches source *(review, fix-3)* | the reviewer compared the image's packaged application files with the source tree | 0 | 20 source and asset files byte-identical. A first comparison exited 1 only because it also compared 11 generated `__pycache__/*.pyc` files, which differ by nature; with those excluded it exited 0. No application change was made. |
+| Rotation when the restart is refused | `nzp-ctl stop`/`start` until 6 starts were in the window with the game running; sign in a player; rotate in the owner panel (CSRF, Origin, confirmation) | 0 | panel 200: "Every player has been signed out and disconnected, but the game did not start again" with the start-limit hint, not "is restarting"; the old player session 401; game `failed` (stopped, so no game connection survives); supervisor and owner logs name `start-limit-hit`; health 0 |
+| Stop with the game running *(e7d8b)* | `docker compose … stop` | 0 | 0.72 s, container exit code 0, game stopped first |
+| Resources during s1 *(e7d8b)* | `docker stats` every 3 s | | memory 114–145 MiB, CPU peak 35% of one core (two players), 14 processes |
+
+The browser harness reads these environment variables (see `lib.mjs`):
+`NZP_ORIGIN=http://192.168.1.20:18590`, `NZP_PASSWORD_FILE`, `NZP_CONTAINER=nzpdock-test-nzp-1`,
+`PLAYWRIGHT_CORE`, `CHROME`, `NZP_OUT`; `screenshots.mjs` also `NZP_OWNER_ORIGIN`
+and `NZP_OWNER_PASSWORD_FILE`.
+
+Unmarked rows ran on `2f1295ac24c3`. Screenshots were taken from that image after the
+independent sign-off and are kept outside the repository.
+
+### Owner port checks (`check_owner.py`)
+
+Signed out: `/` redirects to `/login`; `GET /api/status`, `/api/logs`, `/admin.js`,
+`/maps/ndu.png` and every control `POST` answer 401 without HTML; the sign-in
+stylesheet is public. Sign-in: wrong password 401, missing CSRF 403, success 303 with a
+cookie that is HttpOnly, SameSite=Strict, host-only and (plain HTTP) not Secure.
+Separation: the owner cookie opens nothing on the player port; `/login` does not exist
+on the player port. Guards: `GET` cannot act (405), no Origin 403, the player origin
+403, bad CSRF 403, unlisted action 404. Controls: stop, start (ready in about 3 s),
+start while running, restart, form stop redirects, bounded logs. Map: unknown map 400;
+switching to `nzp_warehouse` restarts the game on it, then the previous map is restored. Password: available to the owner,
+never embedded in the page. Rotation: a signed-in player with an **open game
+WebSocket** is disconnected (socket closed at once), the old session gets 401, the old
+password is refused, the new one works, the game is ready again. Sign-out ends the
+session.
+
+### Player port checks (`check_gateway.py`)
+
+`/` redirects to `/auth/login`; release files, launcher script and `/api/status` deny
+without HTML; owner and unknown paths (`/api/start`, `/admin/`, `/login`,
+`/api/password/reveal`, `/.env`, path traversal to the manifest, …) are 4xx; the
+WebSocket upgrade without a session is 401. After sign-in: cookie attributes as above,
+launcher and status (with `release_tag`), every release file byte-identical to the
+image manifest with the right content types, upgrade refused for a foreign Origin and
+for a missing or different release tag (403), accepted with `fteqw` (101). Logout
+needs CSRF and ends the session.
+
+### Process and network checks (inside the container)
+
+- Processes and owners from `/proc`: tini and the supervisor as root; Nginx as 10004,
+  the auth app as 10002, the owner app as 10003, `nzportable64` as 10001; all children
+  `CapEff 0`, no supplementary groups.
+- The game process maps `/opt/nzp/lib/nzp-reuseaddr.so` and has
+  `LD_PRELOAD=/opt/nzp/lib/nzp-reuseaddr.so`.
+- Listening TCP: `0.0.0.0`/`::` 8080 and 8081, and `127.0.0.1:27500` only while the
+  game runs; no UDP sockets.
+- After a container start, `state.json` is `inactive` and port 27500 is closed until
+  Start.
+
+### Privacy checks
+
+Repeated on the fixed tree and image `2f1295ac24c3`, with the same results.
+
+- `grep` of the whole working tree (not only tracked files) for the original host's
+  names, tailnet values, personal names and e-mail addresses, and host home paths:
+  no matches outside generic code (a build-stage `/home/builder` and the stripping of
+  proxy identity headers).
+- Build context (`COPY . /ctx` with this `.dockerignore`): exactly the 45 allowlisted
+  files.
+- Image: `docker history` and the exported filesystem (`/opt`, `/usr/local`,
+  `/usr/share/doc/nzp-coop`, `/etc`) contain none of those values; no tests in
+  `/opt/nzp/app`; image environment holds only `PATH`, `PYTHONDONTWRITEBYTECODE`,
+  `LANG`.
+- Container logs show password sources ("set from NZP_OWNER_PASSWORD(_FILE)",
+  "generated", "kept") but never values.
+
+## Test-first record
+
+| Change | RED | GREEN |
+|---|---|---|
+| Port of the web apps (password sign-in, control socket, origin lists, plain HTTP) | 96 tests, 32 failures + 10 errors | 96 OK |
+| `Service.signal` shadowed the `signal` module (crashed at first SIGTERM in the container) | new `test_main` import/environment test failed | renamed to `send`; container stops cleanly |
+| Duplicate wasm MIME type warning; "owner signed out" logged on first start | 3 failures | 20 OK |
+| Health check passed while Nginx could not reach the apps under `cap_drop: ALL` (setgid bit dropped without `CAP_FSETID`) | 4 failures + 3 errors | 58 OK; live negative check above |
+| Rotation defects from review (next section) | web: 1 failure; supervisor: 8 failures | web 99, supervisor 72 OK |
+| Owner hash written before the owner session key | 1 failure with the old order | 73 OK |
+| Launcher header said "Player sign in" to signed-in players | 1 failure | 100 OK; it now says "Sign out" (to the page with the sign-out button) |
+| Passwords with spaces at either end (second review) | 3 failures + 1 error | web 101, supervisor 77 OK |
+| A rotation whose game restart was refused (start limit) still reported "a running game is restarting" | supervisor: 4 errors (no testable rotation step); web: 1 failure | web 102, supervisor 81 OK |
+
+## Review findings and fixes
+
+| Finding (independent review) | Regression test, failing first | Fix |
+|---|---|---|
+| A sign-in whose password check overlapped a rotation got a session signed with the **new** key: the old password still produced a valid session (real-HTTP reproduction: 303, then 200) | `test_a_sign_in_overlapping_a_rotation_gets_no_lasting_session` (rotation injected between password check and reply): `/auth/check` 204 instead of 401 | the auth app reads the hash and key once per request and signs with that copy |
+| Rotation replaced two files one after the other: a failure between them left the new hash active beside the old plaintext copy, the owner's Show password was wrong, and a restart reported "kept" | `test_rotation_is_all_or_nothing_whichever_step_fails` (each file-system step failed in turn), repair and migration tests: 8 failures | one set directory per password, made active by renaming one symlink; repair at start |
+| (second review) The config accepted passwords with spaces at either end, but the new consistency check stripped the stored copy: re-applying the same variable signed players out on every start, and a legacy pair with such a password was "repaired" (password discarded). The owner panel's Show also stripped it. | config, storage and reveal tests: 3 failures + 1 error | such passwords are refused at config time (spaces inside are kept); stored copies are read with only their final newline removed |
+| (found while verifying fix-2) When the game restart after a rotation was refused by the start limit, the supervisor still replied plain "done" and the panel said "a running game is restarting" while the game stayed stopped | `RotationTests` with a fake game whose start is refused, and `test_rotation_says_when_the_game_could_not_start_again`: 4 errors + 1 failure | the rotation step is a separate function; its reply carries `restart_error`, and the panel says the game did not start again and why |
+| (found while fixing) An owner password change replaced the hash before the session key | `test_an_interrupted_owner_change_has_signed_owners_out_and_is_applied_again`: fails with the old order | key first, then hash |
+
+Both reviewer reproductions were re-run on the fixed tree: the in-process race now
+ends with 401; the partial-rotation script no longer reaches its injection point (the
+second rename no longer exists), so the same failure was injected at the new commit
+rename (old set stays active, no leftovers) and just after it (new set active,
+consistent, restart reports "kept").
+
+## Harness changes made while verifying
+
+The browser scenarios came from the original host-specific harness and were made
+generic (origin, password file, container and browser paths from the environment;
+readiness read with `docker exec`; owner actions through `nzp-ctl`). Beyond that:
+
+- s3 now expects the lobby to stay up and show **Offline** while the owner has the game
+  stopped (in a container only the game stops; the site stays up), instead of a
+  reconnecting site.
+- On this software-rendered host, idle players are downed in round 1 within about a
+  minute, ending the match (Game Over) before some scripted steps. s1 and s2 therefore
+  poll the server's player count instead of fixed 17–18 s sleeps, s1's in-game
+  screenshots moved to s5, and s2/s4 ran with 640×400 viewports (five SwiftShader
+  engines at 1200×800 overloaded the 8-core host). Earlier failing runs, all traced
+  to this, are not counted above.
+- Each scenario waits for an empty lobby first and exits non-zero on any failure.
+- s2's last step (a closed tab frees a match slot) needs the match to last about a
+  minute after everyone spawns. In one review run on Warehouse, Game Over came 8 s after
+  the tab closed and the step timed out. s2 now checks first that the next match is on
+  Nacht der Untoten, and if Game Over still comes first it fails that step as "not
+  observed" instead of timing out; it never counts it as passed. `check_owner.py` puts
+  the previous map back after its map test.
+- s3 assumed Alice is host after the auth app restarts. The restarted app rebuilds
+  the lobby from browsers checking in again, so whoever checks in first is host (the
+  glossary's "in the lobby longest"); in the second review run Bob was, and s3 failed
+  on that assumption. That run stays recorded as failed. s3 now requires Alice playing,
+  Bob gathering and not Ready, and exactly one host, whichever player it is.
+- The game refuses more than 6 starts in 5 minutes. Running `check_owner.py`, s1 and
+  s2 back to back used that allowance, so s3's start was refused and s3/s4 failed (s5
+  waited on a stopped game and was stopped without a result). Those runs are kept as
+  evidence and not counted; s3–s5 were run again after the window had passed.
+
+## Unit test speed-up (after fix-3)
+
+The unit suites spent most of their time hashing passwords: the supervisor's
+credential tests made real 600000-iteration PBKDF2 hashes (about 0.2 s each), and the
+web tests made a fresh hash of the same few fixture passwords in every `setUp`. Two
+test-only changes, no application change:
+
+- `nzp_supervisor/tests/test_credentials.py` hashes with 1000 iterations for the
+  duration of the module. The new `HashCostTests` checks that the production setting
+  is still `pbkdf2:sha256:600000` with one real hash; it fails if that setting is
+  lowered (checked by lowering it in a separate run: exit 1).
+- `web/tests/test_apps.py` hashes each fixture password once (`fixture_hash`) and
+  reuses it; `test_lobby.py` uses the same helper. Every sign-in still verifies a real
+  hash.
+
+Equivalence, from the syntax trees of the test files before and after: 183 tests kept
+with identical bodies (693 assertion calls in both), none removed, one added; only
+module setup, `setUp` methods and helpers changed.
+
+Same host, Python 3.13.5, `PYTHONDONTWRITEBYTECODE=1`, three runs each (unittest's
+reported time):
+
+| Suite | Before | After |
+|---|---|---|
+| Web | 102 tests OK in 6.46–6.47 s | 102 tests OK in 3.34–3.35 s |
+| Supervisor | 81 tests OK in 19.52–19.57 s | 82 tests OK in 3.32–3.38 s |
+
+## Choosing checks
+
+`verification/lanes.py` picks the checks a change needs from the changed paths and
+records what each one cost (its own tests: `verification/tests/test_lanes.py`; the
+browser harness's `wait.mjs` has `verification/tests/test_wait.mjs`, which the
+verification suite runs with `node --test`).
+
+```
+python3 verification/lanes.py select --paths web/lobby.py docs/architecture.md
+python3 verification/lanes.py select --baseline <candidate>/MANIFEST.json   # or a sha256sum listing
+python3 verification/lanes.py fast --baseline <candidate>/MANIFEST.json --summary fast.json
+python3 verification/lanes.py integration --container <name> --steps s1 s2 --summary run.json
+python3 verification/lanes.py build --tag nzp-coop:<tag> --summary build.json --log build.log
+python3 verification/lanes.py summarize fast.json run.json build.json --bytes receipt=<file>
+```
+
+- **Fast lane** (seconds): the unit suites the paths reach, `ast` parsing of the
+  checker scripts, `node --check` on the browser scenarios.
+- **Image, compose, integration** (minutes): printed as still required; `build` and
+  `integration` run them and record the time, exit code and, for builds, cached and
+  executed steps.
+- **Docs-only rule:** Markdown files, `docs/`, `assets/` and `.gitignore` select
+  nothing: no tests, no build, no container. `NOTICE.md` and `LICENSE` are copied into
+  the image, so they select an image check only. A path no rule knows selects
+  everything.
+- Runtime code under `web/` or `nzp_supervisor/` selects both unit suites (each imports
+  the other's modules), the image and every integration step; the owner panel only
+  `owner` and `screenshots`; one scenario file only that scenario; `lib.mjs` or
+  `wait.mjs` the verification suite and all of them; `geometry.mjs` only s5.
+- A change to `launcher/` should also run the container-free layout check by hand
+  (`layout.mjs`, below); no lane runs it.
+- A tracked file deleted from the working tree counts as changed. Any other error
+  reading a file stops the selection.
+- `integration --container NAME` runs the browser steps with `NZP_CONTAINER=NAME`. If
+  `NZP_CONTAINER` is already set to another container, it stops before doing anything.
+- **Start budget:** the game refuses more than 6 starts in 300 s. `integration` runs
+  steps in a fixed order (start the game if stopped, gateway, s1, s2, s4, s5, s3,
+  screenshots, owner) and, before a step that starts the game (s3 one start,
+  `check_owner.py` six), waits until the supervisor's own count
+  (`nzp-ctl status`: `starts_in_window`) leaves room. s3 does the same itself. Neither
+  queries the game.
+- Each summary labels its numbers: `measured` in that run, `historical` copied from an
+  earlier record, `estimate`, or `unavailable` (provider token usage and billing are
+  not visible to these tools and are always listed as unavailable).
+- Runs of a step with another harness, viewport (`VW`/`VH`) or capture mode
+  (`NZP_CAPTURE`) are separate variants in a summary, not retries of each other;
+  `integration` records the viewport and capture mode it ran a browser step with.
+
+### Browser harness settings
+
+- `VW`/`VH` set the player viewports, default 640×400. s5's two players and
+  `screenshots.mjs` use 1200×800 for the pictures they exist to take. Five
+  SwiftShader engines at 1200×800 overload an 8-core host (see above).
+- `NZP_CAPTURE`: `acceptance` (default) keeps the pictures a scenario exists to
+  produce (s5's gameplay and card pictures, `screenshots.mjs`) and failure pictures;
+  `failure` keeps only failure pictures; `all` also keeps the progress pictures of
+  every step.
+- Waits are on conditions, not fixed sleeps, except where the delay is the thing under
+  test: s3's 20 s outage and s4's download-abort delay stay.
+  - s3 waits for start budget before the owner's start, then for the restarted
+    login/lobby app to answer `/healthz` (it used to sleep 6 s). Each request in that
+    wait is cut off at the wait's deadline, so a request that never answers cannot
+    stall it (`wait.mjs`).
+  - s2 waits up to 5 s for Cara's page to show "3rd in line" (it used to read it once).
+  - `screenshots.mjs` waits for an empty lobby before joining as Alice.
+- Each scenario's JSON has `elapsed_s`.
+
+### Launcher layout (`geometry.mjs`, `layout.mjs`)
+
+`geometry.mjs` measures the rendered launcher after `document.fonts.ready`: the page
+must not scroll sideways (`scrollWidth <= clientWidth`), the map or night art must stay
+inside the viewport, and every line of the map caption (label, title, author) must be
+rendered, 8 px clear of the viewport edges, inside the art and its clip-path, and must
+not touch the tagline, the page title or the top bar.
+
+- s5 applies it to the real lobby after Game Over: 1200×800 with the card shown, and
+  390×844 with the card shown and hidden.
+- `layout.mjs` needs no container. It serves this checkout's `launcher/` files to
+  headless Chromium with a stubbed `/api/lobby` answer (two players after a Game Over,
+  the last-match card shown). It checks the map art with the card shown and hidden, and
+  the night art, at 390×844 and 1200×800 plus neighbouring phone, tablet and desktop
+  sizes (`LAYOUT_WIDTHS` overrides them). It writes `layout.json` and a picture of each
+  failing state (of every state with `LAYOUT_SHOTS=1`) to `NZP_OUT`. `LAYOUT_PARTS`
+  (`layout,game,caption,switch`, all by default) runs only some of its parts.
+
+```
+PLAYWRIGHT_CORE=... CHROME=... NZP_OUT=<dir> node verification/lobby-browsers/layout.mjs
+```
+
+Layout fix, test first (headless Chromium; Impact and Trebuchet MS were not installed, so
+the fallback fonts rendered; `document.fonts.status` was `loaded` in every check):
+
+| Run | Stylesheet | Result |
+|---|---|---|
+| `layout.mjs`, before the fix | original | 12/42. At 390×844, card shown and hidden: `scrollWidth 394 > 390`, the map caption ran to the screen edge and the title overlapped the tagline. At 1200×800: `scrollWidth 1213 > 1200`, the art 13 px past the edge. The same faults at 360–430, 640, 760, 761–1024 wide; 1280–1440 passed. |
+| `layout.mjs`, after the fix | fixed | 42/42 |
+| Image build (`lanes.py build`) | fixed | 0; 31 of 43 steps cached, the test stage ran (web 102, supervisor 82 tests) |
+| `lanes.py integration`, isolated container on 127.0.0.1: gateway, s1–s5, screenshots | fixed | 0; gateway 40 checks, s1 16/16, s2 11/11, s3 7/7, s4 7/7, s5 16/16 (13 + the three layout checks), 5 pages |
+
+The fix keeps the art inside the page margin (it bleeds 53 px only from 1250 px wide,
+32 px below that, 14 px on phones) and, up to 760 px wide, puts the map caption in the
+flow above the copy instead of over it.
+
+### Launcher themes (prototype)
+
+Five selectable themes, all dark: `dust` Dust Grid (the default), `optic` Night Optic,
+`dossier` Dossier, `signal` Signal Room and `briefing` Cold Briefing.
+
+- **Switching:** a native `<select id="theme-select">` in the header switches between
+  them. It sits outside `#actions` and is not a submit button.
+- **Paint only:**
+  - A theme sets `<html data-theme>` tokens, type family, texture and decoration. Colour
+    tokens drive every text colour, so contrast holds in every theme.
+  - Switching changes only that attribute, `meta[name=theme-color]` and localStorage
+    `nzp-theme`. Only a listed name is applied or stored.
+  - Switching makes no lobby request and no re-render, and touches no session state.
+- **Removed text:** the tagline under the header and the night-art caption are gone,
+  with no replacement. The empty `.eyebrow` element stays, because `geometry.mjs`
+  measures it, and it keeps one line's height.
+- **Checks:**
+  - Unit tests: `LauncherThemeTests` in `web/tests/test_apps.py`.
+  - Browser: `layout.mjs`, which now runs for every theme (`LAYOUT_THEMES` narrows it,
+    and `THEME_SHOTS=1` also writes `theme-<id>-{lobby,joined}-<w>x<h>.png` at 390×844
+    and 1200×800). Per theme it covers:
+    - geometry.mjs's rules;
+    - a geometry lock against the first theme (top bar, copy column, card, name field,
+      Join button, art box and clip-path);
+    - a whole header (no wrapping or cut parts);
+    - the same game-view size, normal and filled;
+    - dark surfaces;
+    - a 3 px focus ring on every control;
+    - contrast floors (4.5:1 for small text, 3:1 for large text and focus rings).
+  - The swap check, at 390×844 and 1200×800, as a visitor (name typed, card hidden) and
+    as a joined host (countdown running):
+    - It walks the select with the arrow keys, then selects every theme twice with the
+      mouse.
+    - The typed name, focus, roster, actions, card state, countdown and sessionStorage
+      stay as they were. In localStorage only `nzp-theme` changes.
+    - No lobby request is sent and nothing in the page body changes.
+    - The choice survives a reload.
+
+Results (headless Chromium 158, playwright-core from the T3 runtime, stubbed lobby on a
+fake origin, no container; only DejaVu fonts installed, so the fallbacks rendered):
+
+| Run | Result |
+|---|---|
+| `LauncherThemeTests`, before the launcher change | 41 failures in 14 tests |
+| `LauncherThemeTests` all-dark check, before Dossier was reworked as a dark theme | `test_every_theme_is_dark` and the scheme check failed for `dossier` (`light`) |
+| `layout.mjs`, before the launcher change | every layout check failed (`theme not applied`); the swap check stopped (no `#theme-select`) |
+| `layout.mjs` header check, before the header fix | failed at 360×780: "Sign out wraps" |
+| Unit suites after | web 117 (102 + 15 new), supervisor 82, verification 34; all OK |
+| `layout.mjs` after (5 themes × 42 layout states, 10 game-view, 20 focus/contrast, 4 swap, 1 unknown-value fallback) | 245/245 |
+| Geometry against the pre-change page (12 states: map and night art at 360–1280 px) | `dust`, `optic`, `signal` and `briefing` place every measured box exactly as before. `dossier` keeps every left edge and width; only vertical positions move, because its serif display type wraps the title onto more lines. |
+
+Not run: the image build and the integration steps that `lanes.py select` lists for
+`launcher/` (gateway, s1–s5, screenshots). They need a built image and a running
+container.
+
+#### Atmosphere refinement (second reference)
+
+A second owner-supplied lobby screenshot is used only as style inspiration. It is not
+in the repository, and nothing from it is copied: no branding, layout, labels, map art,
+logos, icons or marks. Its cues are added as paint only, in `launcher/style.css`.
+`index.html` and `launcher.js` are unchanged.
+
+- **Fog:** each theme's new `--fog` token is a grey. It adds a low haze, a thin light
+  shaft and a lighter sky to `.map-art::after` and `.hero-art::after`, under the
+  existing edge fades, so the caption area stays dark. The page background gets a faint
+  bloom of the same grey. Every `--art-filter` now removes colour first and lowers
+  contrast (≤ 1.05). The existing map and night art are the only pictures, and no URL
+  was added.
+- **Map preview frame:** `.map-art::before` draws a translucent `--frame` line 16 px
+  inside the art, fading out towards the copy, with the caption inside it. Up to 760 px
+  wide, it frames the caption block. Each theme has its own frame: solid in Dust Grid,
+  Signal Room and Cold Briefing, dashed in Night Optic, double in Dossier.
+- **Vertical emphasis:** a 2 px `--spine` stroke runs down one edge of the card and
+  fades out. It is on the left in Dust Grid, Night Optic and Signal Room, and on the
+  right in Dossier and Cold Briefing, where the folder edge and film edge already use
+  the left side.
+- **One warm highlight:** `--active` is a warm amber in every theme, including the
+  green Night Optic. Only your own roster row uses it, for its marker and tint.
+- **Roster slots:** every row is a faint slot, with its marker in one column just
+  outside the text. Status figures use tabular numerals. The theme variants are
+  scanlines in Night Optic, dashed rules in Dossier, teal channel markers in Signal
+  Room and a centred cold band in Cold Briefing.
+- **Quiet footer:** a faint band under the rule, tabular figures, and the divider and
+  "About NZP" arrow in `--dim` instead of the accent. All words are unchanged.
+
+No box moves. `layout.mjs` can now prove this: `LAYOUT_BOXES_SAVE=<file>` records the
+box of every shown element in the page body (and the page size) per theme and state, and
+`LAYOUT_BOXES_FROM=<file>` fails a state where anything differs by more than 0.5 px.
+
+Results (the same headless Chromium 158 and stubbed lobby, no container, DejaVu
+fallback fonts):
+
+| Run | Result |
+|---|---|
+| `layout.mjs` on the unchanged launcher, `LAYOUT_BOXES_SAVE` (the baseline) | 245/245; 210 states, 18,480 element boxes saved |
+| The same baseline compared with itself (`LAYOUT_BOXES_FROM`, `dust` and `dossier`) | 65/65 (deterministic) |
+| `LauncherAtmosphereTests` (7 new), before the stylesheet change | 13 failures and 13 errors in 7 tests |
+| Unit suites after | web 124 (117 + 7 new), supervisor 82, verification 34; all OK |
+| `lanes.py fast --paths` (the four changed files) | 0; `unit:web` and `node --check` on all ten harness files |
+| `layout.mjs` after, with `LAYOUT_BOXES_FROM` the baseline, `LAYOUT_SHOTS=1`, `THEME_SHOTS=1` | 245/245 in 115.9 s. No element box or page size differs from the baseline in any of the 210 states. The 10 game-view, 20 focus/contrast, 4 swap and 1 fallback checks also passed. 230 pictures were written (210 layout states and 20 theme pages). |
+
+Screenshots were inspected by eye at 1200×800, 390×844 and 360×780, in every theme,
+for the lobby and joined pages and for the night-art fallback. These are pictures of a
+stubbed page in headless Chromium. They are not evidence about the container runtime.
+
+Known visual limits:
+- The stub's map picture is one flat colour, so the fog, shaft and frame were seen only
+  over that colour and over the CSS night art. The real map pictures come from the game
+  data at runtime and were not available offline.
+- Only DejaVu fonts were installed.
+- Up to 760 px wide, the frame surrounds only the caption, because the map picture
+  there is a faded backdrop behind the title.
+
+Not run, because each needs a built image and a running isolated container: the image
+build and the `lanes.py integration` steps that `lanes.py select` lists for these paths
+(gateway, s1–s5, screenshots).
+
+#### Review fixes: map caption contrast and keyboard focus
+
+Two review findings, both reproduced in `layout.mjs` before any stylesheet change:
+
+- **Map caption on phones:** up to 760 px the whole `.map-art` box had `opacity: .6`,
+  which faded the caption with the picture. A new check measures the caption as the
+  screen shows it. It takes two screenshots, one with the caption hidden and one with
+  each caption part's text box filled with its own colour, and requires 4.5:1 at every
+  pixel. The art is now dimmed by a 40 % `--bg` inset shade on `.map-art::after`, so
+  the caption keeps its full colour. The 8 px "NEXT MATCH" label also failed at desktop
+  width in Dossier and Cold Briefing. It now uses a new per-theme token,
+  `--caption-accent`. That token equals `--accent-hover` in Dust Grid, Night Optic and
+  Signal Room, and is a lighter tint of the same hue in Dossier (`#ed9d92`) and Cold
+  Briefing (`#ff8f85`).
+- **Keyboard focus:** the focus check ran only with `body.in-game` set, which hides the
+  lobby, so no lobby control was ever checked. It now presses Tab from the top of the
+  page, separately in the lobby and in the game view. Every control the view shows must
+  be reached, and every Tab stop needs `:focus-visible` and an outline of at least 2 px
+  with 3:1 contrast. This found the game canvas: it is a Tab stop with `outline: none`.
+  It now draws a 3 px `--focus` ring inside its own edge.
+
+| Run | Result |
+|---|---|
+| `layout.mjs` on the unchanged launcher, with the new checks | 231/265. All 20 focus/contrast checks failed: the caption was faded at 390×844 (composited worst 1.87:1, Dossier label), and lobby controls were never checked. 14 caption checks failed: every theme at 390×844, plus the label at 1200×800 in Dossier (3.76) and Cold Briefing (4.04). |
+| The same, with the Tab-based focus check | 231/265. The lobby passes. The game canvas fails in every theme: `focus outline none`. |
+| `layout.mjs` after, `LAYOUT_BOXES_FROM` a baseline saved on the unchanged stylesheet, `THEME_SHOTS=1` | 265/265. No element box or page size moved. Lowest caption contrast: 5.26:1 (Dossier label, 390×844). The floor stays at 4.5. |
+| Unit suites after | web 125, supervisor 82, verification 34; all OK |
+| `lanes.py fast --paths` (stylesheet and `layout.mjs`) | 0 |
+
+Limit: the stub map picture is one flat colour. The caption figures hold for that picture
+only. Real map art, which can be lighter behind the caption, was not measured. Not run:
+the image build and `lanes.py integration` (no container was built or started).
+
+#### Review follow-up: caption over bright art, focus rings with alpha
+
+Two follow-up findings on the fixes above:
+
+- **Caption contrast was measured over one dark picture at two sizes.** The caption check
+  now runs at all 14 sizes (360–430 phones, 640, both sides of the 760 px breakpoint, and
+  desktops), joined and as a visitor. `LAYOUT_WIDTHS` narrows it, for example to
+  `390x844,1200x800` for a quick run. Each case uses three flat stub pictures: the dark one
+  (74, 62, 48), white and yellow (255, 240, 0). White is the brightest possible backdrop.
+  Yellow is there because some themes' art filters shift hue. The screenshot that captures
+  the background now makes only the caption text transparent instead of hiding the whole
+  caption, so a backing the caption paints counts as background. On the stylesheet before
+  this follow-up the dark-picture values were unchanged by this probe. Fix: `.map-caption`
+  gets an opaque `var(--bg)` plate, feathered by a `0 0 14px 8px var(--bg)` shadow. This is
+  paint only: no padding and no box change. The text therefore keeps its page contrast over
+  any picture. The art keeps its own dimming.
+- **The focus check dropped the outline's alpha.** A 3 px outline in the focus colour at
+  alpha 0 would pass. The computed check now composites the outline colour at its alpha,
+  times every ancestor's opacity, over the surface. It also reads `color(srgb …)` values
+  and fails a colour it cannot read. A rendered check was added: for every Tab stop it takes
+  two screenshots, with and without outlines, and requires the pixels in the outline's band
+  to change by 3:1 over at least the area of a 2 px line around the control. Once per theme
+  and key size, the same Tab walk runs against three counterexamples, and every stop in the
+  lobby and the game view must be flagged:
+  - transparent: the focus colour at alpha 0, which both checks must flag;
+  - faint: the focus colour at 15 %, which both checks must flag;
+  - clipped: the element's own `clip-path: inset(50%)`, which the rendered check must flag.
+
+| Run | Result |
+|---|---|
+| Offline RED, `test_the_map_caption_has_its_own_opaque_backing` | FAIL: `.map-caption` has no background |
+| `layout.mjs` RED on the unchanged stylesheet and the old focus check, `LAYOUT_PARTS=game,caption` | 170/480. Caption: 140/140 dark pass, with the same figures as the earlier final run (lowest 5.20). 0/140 white and 0/140 yellow pass. Lowest: 1.53:1 (Dust, white). Counterexamples: 0/30 pass, because the old check accepted every transparent, faint and clipped ring. Game view and real focus/contrast: 30/30. |
+| New focus check, stylesheet unchanged, `LAYOUT_PARTS=game` | 60/60. Every counterexample is flagged by the expected checks. Real rings: lowest computed contrast 9.86:1. Smallest rendered margin: 682 px changed against 600 needed (Signal Room theme select, game view, 1200×800). |
+| Caption sweep after the plate, `LAYOUT_PARTS=caption` (run twice; the two `layout.txt` files are identical) | 420/420. The lowest figure is the same over all three pictures: Dust 8.28, Night Optic 9.95, Dossier 8.66, Signal Room 8.76, Cold Briefing 8.30 (390×844, joined). |
+| `LAYOUT_PARTS=layout,game,switch`, `LAYOUT_BOXES_FROM` the baseline saved before the previous fix, `THEME_SHOTS=1` | 275/275. The 210 layout states show no element box or page-size shift. Also passed: 10 game views, 20 focus/contrast checks, 30 counterexamples and 5 switch/fallback checks. The theme pictures show the five themes still distinct. |
+| Unit suites after | web 126, supervisor 82, verification 34; all OK |
+| `lanes.py fast --paths` (stylesheet, `layout.mjs`, `test_apps.py`, this file) | 0 |
+
+Limits:
+
+- The bright pictures are synthetic flat colours. No real map picture was used.
+- The theme pictures were taken over the dark stub only.
+- On the game canvas the ring is drawn inside the canvas. Here it was measured against the
+  empty canvas, not against gameplay imagery, so no contrast claim is made for a running
+  game.
+- The rendered check covers the outline only; other focus styling, such as a field's
+  border colour, is not credited.
+
+Not run: the image build and `lanes.py integration`.
+
+### Harness timing, before and after
+
+One isolated container (image `env01-adc0cf512c9c`, ports on 127.0.0.1, own volume),
+the same host, harness from candidate `adc0cf512c9c` ("before") and the changed
+harness ("after"). All numbers are measured wall time from `lanes.py`, in seconds:
+
+| Step | Before | After | Note |
+|---|---|---|---|
+| s1 | 67.1, 16/16 | 46.3, 16/16 | fewer pictures |
+| s2 | 69.7, 11/11 (`VW=640 VH=400`) | 65.7, 11/11 (second run) | first run after: 10/11, Cara read once before her page updated; now a condition wait |
+| s3 | 91.3, 6/6 | 61.2, 7/7 (second run) | `/healthz` wait instead of 6 s; adds a check that the app restarted; first run after: 5/6, it polled `/auth/healthz`, which the player port does not publish |
+| s4 | 103.0, 7/7 (`VW=640 VH=400`) | 102.0, 7/7 | no improvement: download delays dominate |
+| s5 | 135.9, 13/13 | 134.3, 13/13 | no improvement: gameplay until Game Over dominates |
+| screenshots | 63.4, exit 1 | 18.8, 5 pages (second run) | run right after s5, both harnesses failed with "That name is taken" (s5's closed tabs still held Alice); after now waits about 13 s for the empty lobby |
+
+The first "before" s2 and s4 runs used the old default viewport (1200×800) and failed
+(s2 5/7 after a player never got in, s4 7/8); they are kept, not counted. Pictures
+written by the passing s1–s5 runs: before 23 files, 8.2 MB; after 5 files, 1.7 MB
+(s5's acceptance pictures). `screenshots.mjs` writes its 5 pages either way.
+
+## Not verified
+
+- **Reverse proxies and HTTPS beyond an isolated test**: two isolated TLS proxy tests
+  ran, both with the reviewer's own Nginx container and a self-signed certificate for
+  `example.com`, on an internal Docker network with no host-published ports.
+  - On `2f1295ac24c3` *(review, fix-3)*: 30/30 checks passed: certificate and host
+    name; Secure, HttpOnly, SameSite=Strict, host-only cookies and relative redirects
+    on both sign-ins; owner dashboard without either password; each cookie refused on
+    the other origin; forged proxy identity headers grant nothing; CSRF and Origin
+    checks on owner controls, password reveal, player sign-in and lobby; authenticated
+    game status and protected JS/WASM over TLS; a WSS upgrade with the current
+    release, and refusal of foreign, missing or `null` Origin, stale or missing
+    release and missing session; `X-Forwarded-For` and `X-Real-IP` ignored from an
+    untrusted peer, a forged leftmost entry not trusted, the client address taken
+    from `X-Forwarded-For` through a listed proxy (recursively), and `X-Real-IP`
+    alone never replacing it.
+  - Earlier, during the first independent review: 10 checks passed against the
+    reviewer's own independent rebuild of the source as it was before the rotation
+    fixes (tagged `nzp-coop:sol-review`), not the `nzpdock-test` instance.
+
+  Not tested: the README's Nginx, Caddy and Tailscale examples, a publicly trusted
+  certificate, and access through a proxy from another machine.
+- **Access from another machine**: all checks ran on the Docker host itself, against the
+  private address above. Reachability from a LAN or VPN peer was not tested.
+- **Real browsers with GPUs, Firefox, Safari, mobile devices**: only headless Chromium
+  with software WebGL.
+- **Other architectures**: only linux/amd64 was built and run; nothing else is supported.
+- **`read_only: true`** root filesystem: not tried, so not documented.
+- **Long-running behaviour**: no soak test; each instance ran for minutes to tens of
+  minutes.
+- **Upgrade from older releases**: only the in-place upgrades between this work's own
+  images (above) were tested.

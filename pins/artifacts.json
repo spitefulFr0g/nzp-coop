@@ -1,0 +1,93 @@
+{
+  "schema_version": 2,
+  "about": "Pinned upstream inputs for the image build. Every download is checked against its size, Git blob SHA-1 (client files) and SHA-256 before use. See docs/updating-nzp.md to move to a new NZP version.",
+  "architecture": "x86_64",
+  "client": {
+    "repository": "https://github.com/nzp-team/nzp-team.github.io",
+    "commit": "7f04e06502422630f69295ecacca75072458ab13",
+    "raw_base_url": "https://raw.githubusercontent.com/nzp-team/nzp-team.github.io/7f04e06502422630f69295ecacca75072458ab13/",
+    "files": [
+      {
+        "path": "default.fmf",
+        "bytes": 96,
+        "git_blob_sha1": "0930cb4d4837e3d08af3f7f222d0794be39bbea5",
+        "sha256": "d3e89c92ff2b43b83e4a461a79b7986e3fd7ca3126ec1842588a688c539b3979"
+      },
+      {
+        "path": "ftewebgl.js",
+        "bytes": 165608,
+        "git_blob_sha1": "67758ee7c0e0548773da68a7165bd7680dde8d67",
+        "sha256": "7ae5352b39e21c5dc83dd2c27d0f49f842ce89462402400775ccb055a2d9da46"
+      },
+      {
+        "path": "ftewebgl.wasm",
+        "bytes": 5178106,
+        "git_blob_sha1": "ad826622dc71c9bd085dcd9eb11f42878077b951",
+        "sha256": "523141c46f2898fe1f4bb175eca6035ff8aed981e8f770993f98d15d7a2199e2"
+      },
+      {
+        "path": "nzp/game.pk3",
+        "bytes": 94276834,
+        "git_blob_sha1": "3b5f231c44c749de37c14ab55a4143efebcfe5bf",
+        "sha256": "847a6fb7c95b26eab0fdbfa31223a225608a5f9f7af4f88af1e04a1c0a14637d"
+      },
+      {
+        "path": "nzp/progs.pk3",
+        "bytes": 491379,
+        "git_blob_sha1": "ea58555f86812803dce8c90537a0e8db82d032ef",
+        "sha256": "47bc82fa1335f5748ac08372c2daf24c57f29e56f046ad0fa125eec90c9bf832"
+      },
+      {
+        "path": "nzportable.ico",
+        "bytes": 12862,
+        "git_blob_sha1": "dc64ab45299a74bdb6c834a6617f9413f9b11015",
+        "sha256": "f8456b72e4442a89f077b6985e83984d8c8321fc9cbcc2a0e72bd79c2ff30deb"
+      }
+    ]
+  },
+  "engine": {
+    "repository": "https://github.com/nzp-team/fteqw",
+    "source_reference": "f68a2b547d2dc4bf6886b922baa1bff487cc5038",
+    "release_id": 249529537,
+    "release_tag_at_review": "bleeding-edge",
+    "server": {
+      "asset_id": 296603265,
+      "asset_name": "pc-nzp-linux64-nosdl.zip",
+      "bytes": 3027411,
+      "download_url": "https://github.com/nzp-team/fteqw/releases/download/bleeding-edge/pc-nzp-linux64-nosdl.zip",
+      "sha256": "cb6efb2207718fd64572acbc606ba7057b78976b64575b6ad696d8b353528ce7",
+      "member": "nzportable64",
+      "member_sha256": "78a9c2a68acfe8928b6d9b557d169a9281de6378748b697c6f41f9c3850a2504",
+      "elf_interpreter": "/lib64/ld-linux-x86-64.so.2",
+      "direct_needed": [
+        "libm.so.6",
+        "libc.so.6"
+      ],
+      "max_required_glibc": "2.34"
+    },
+    "matching_web_archive": {
+      "asset_id": 296603328,
+      "asset_name": "pc-nzp-web.zip",
+      "bytes": 1770404,
+      "download_url": "https://github.com/nzp-team/fteqw/releases/download/bleeding-edge/pc-nzp-web.zip",
+      "sha256": "fb3ee3774b952253259ebc4ecd49126fe261a4addb7c472bd491dce806b5949b",
+      "members": [
+        "ftewebgl.js",
+        "ftewebgl.wasm"
+      ],
+      "member_git_blobs_match_pinned_client": true
+    }
+  },
+  "game_code": {
+    "repository": "https://github.com/nzp-team/quakec.git",
+    "commit": "7ab55bf7c4dbd3550921687ab7a002d0d8f7a7aa",
+    "compiler": "bin/fteqcc-cli-lin (fteqcc 6202)",
+    "compiler_sha256": "4685330f4213d8f08cbc26f0e70c4f39b77604c4f6bbb5829ee6b75b089999d1",
+    "stock_qwprogs_sha256": "e87d62a2763687a1b1cc1fd0f3969dcb8115da4d69cf99ec90ad315c45655908",
+    "patches": [
+      "game/game-over.patch"
+    ],
+    "patched_qwprogs_sha256": "08751d549d0914d406ca9d3db52922bdc6cfc82f75b3b0962947298ea68adad3",
+    "python_requirements": "build/requirements-gamecode.txt"
+  }
+}

@@ -1,0 +1,3 @@
+#!/bin/sh
+# Container entrypoint (under tini): see nzp_supervisor/main.py.
+exec /usr/bin/python3 -I -c 'import sys; sys.path.insert(0, "/opt/nzp/app"); from nzp_supervisor.main import main; sys.exit(main())'

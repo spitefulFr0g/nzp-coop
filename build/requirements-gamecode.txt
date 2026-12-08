@@ -1,0 +1,10 @@
+# Python packages for NZP's QuakeC hash-table generator (bin/qc_hash_generator.py),
+# used only in the image's game-code build stage. pandas must stay 2.x: pandas 3
+# silently writes a broken table. Hashes are for CPython 3.13 on x86_64 Linux.
+colorama==0.4.6 --hash=sha256:4f1d9991f5acc0ca119f9d443620b77f9d6b33703e51011c16baf57afb285fc6
+fastcrc==0.3.0 --hash=sha256:f6845a11671d43ef87a06a6a3a2334ce9740b895bfd1f1881a77631840c16d84
+numpy==2.5.5 --hash=sha256:824025655df929268bfe6b47ed91a00d14209a6f760847cf150be446829e1ce4
+pandas==2.3.3 --hash=sha256:318d77e0e42a628c04dc56bcef4b40de67918f7041c2b061af1da41dcff670ac
+python-dateutil==4.0.0 --hash=sha256:a5e246f79eb80475e691bf93862cead98decd8a498cf53ba0516fcdc0f50dc1c
+pytz==2026.6 --hash=sha256:7fed3fee8fd6bd4a2b7b75a8d56021d0624127bf69bd5691f115db929ac570b3
+tzdata==2026.6 --hash=sha256:0a10eec6e13ef16b627fabed9a5f2ba61a62b1c67f327305f4e7e412a70b4aec

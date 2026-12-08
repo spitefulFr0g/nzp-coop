@@ -1,0 +1,52 @@
+# NZP Co-op with Docker Compose. Copy .env.example to .env, edit it, then:
+#
+#   docker compose up -d --build
+#   docker compose exec nzp nzp-ctl owner-password   # only if you set no owner password
+#
+# Open the owner panel (NZP_OWNER_HOST_PORT) and press Start; players use the player
+# port. Everything is plain HTTP: put TLS in front with your own reverse proxy
+# or tunnel if you need it (see README.md, "Reverse proxies and HTTPS").
+name: nzp-coop
+
+services:
+  nzp:
+    build:
+      context: .
+    image: ${NZP_IMAGE:-nzp-coop:local}
+    platform: linux/amd64
+    restart: unless-stopped
+    # The supervisor stops the game (up to 15 s), then the web apps.
+    stop_grace_period: 30s
+    ports:
+      - "${NZP_BIND_ADDRESS:-127.0.0.1}:${NZP_PLAYER_HOST_PORT:-8080}:8080"
+      - "${NZP_BIND_ADDRESS:-127.0.0.1}:${NZP_OWNER_HOST_PORT:-8081}:8081"
+    environment:
+      NZP_PUBLIC_ORIGIN: ${NZP_PUBLIC_ORIGIN:-}
+      NZP_OWNER_ORIGIN: ${NZP_OWNER_ORIGIN:-}
+      NZP_TRUSTED_PROXIES: ${NZP_TRUSTED_PROXIES:-}
+      NZP_COOKIE_SECURE: ${NZP_COOKIE_SECURE:-auto}
+      NZP_SERVER_NAME: ${NZP_SERVER_NAME:-NZP Co-op}
+      NZP_MAX_PLAYERS: ${NZP_MAX_PLAYERS:-4}
+      NZP_DEFAULT_MAP: ${NZP_DEFAULT_MAP:-ndu}
+      NZP_AUTOSTART: ${NZP_AUTOSTART:-false}
+      NZP_OWNER_PASSWORD: ${NZP_OWNER_PASSWORD:-}
+      NZP_PLAYER_PASSWORD: ${NZP_PLAYER_PASSWORD:-}
+    volumes:
+      - nzp-data:/data
+    security_opt:
+      - no-new-privileges:true
+    # The supervisor (root) needs these to prepare /data and start each part as
+    # its own unprivileged user; the parts themselves run with no capabilities.
+    cap_drop:
+      - ALL
+    cap_add:
+      - CHOWN
+      - DAC_OVERRIDE
+      - FOWNER
+      - SETUID
+      - SETGID
+      - KILL
+    init: false  # the image already runs tini as PID 1
+
+volumes:
+  nzp-data:

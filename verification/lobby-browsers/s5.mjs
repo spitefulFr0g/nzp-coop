@@ -1,0 +1,134 @@
+// Scenario 5 (game-over map): two browsers play until zombies down both, Game Over
+// sends both back to the lobby with the last-match card, and the next match starts.
+import { Client, log, sleep, readiness, t, OUT } from './lib.mjs';
+import fs from 'node:fs';
+import { layoutProblems } from './geometry.mjs';
+
+const results = [];
+const check = (name, ok, detail) => { results.push({ name, ok: Boolean(ok), detail }); log(ok ? 'PASS' : 'FAIL', name, detail ? JSON.stringify(detail) : ''); };
+const card = (c) => c.page.evaluate(() => {
+  const n = document.querySelector('#match-card');
+  if (!n || n.hidden) return null;
+  return { head: n.querySelector('.section-label')?.textContent || '', sub: n.querySelector('.match-card-sub')?.textContent || '',
+    rows: [...n.querySelectorAll('tbody tr')].map((r) => ({ me: r.classList.contains('me'), cells: [...r.cells].map((c) => c.textContent) })),
+    toggle: n.querySelector('button')?.textContent || '' };
+});
+// The launcher's layout around the card (geometry.mjs): no sideways scroll, the map caption readable and clear of the tagline.
+const layout = async (c, name) => {
+  const { problems, measured } = await layoutProblems(c.page);
+  check(`layout ${name}`, measured.art?.id === 'map-art' && problems.length === 0,
+    { problems, art: measured.art, caption: measured.caption.map((x) => x.text), scrollWidth: measured.scrollWidth, viewport: measured.viewport, fonts: measured.fonts, card: measured.card });
+};
+const lineTime = (c, re) => { const l = c.lines.find((x) => re.test(x)); return l ? Number(l.split(' ')[0]) : null; };
+
+// Names can be changed when a previous run's members are still in the lobby.
+const NA = process.env.NA || 'Alice', NB = process.env.NB || 'Bob';
+// 1200x800: these captures are kept as the gameplay and lobby-card evidence.
+const a = await new Client('A', { width: 1200, height: 800 }).open();
+const b = await new Client('B', { width: 1200, height: 800 }).open();
+for (const c of [a, b]) {
+  c.page.on('framenavigated', (f) => { if (f === c.page.mainFrame()) c.lines.push(`${t()} NAVIGATED ${f.url()}`); });
+  c.page.on('load', () => c.lines.push(`${t()} LOADED`));
+}
+try {
+  await a.waitFor((x) => /· 0 HERE/.test(x.label), 'an empty lobby', 120000);
+  await a.join(NA);
+  await a.waitFor((x) => !x.form, 'Alice joined');
+  await b.join(NB);
+  await b.waitFor((x) => !x.form && x.roster.length === 2, 'Bob joined');
+  await a.waitFor((x) => x.actions.includes('Ready'), 'A files', 240000);
+  await b.waitFor((x) => x.actions.includes('Ready'), 'B files', 240000);
+  await a.click('Ready');
+  await b.click('Ready');
+  await a.waitFor((x) => x.inGame && /In the game/.test(x.game), 'Alice playing', 120000);
+  await b.waitFor((x) => x.inGame && /In the game/.test(x.game), 'Bob playing', 120000);
+  log('both playing; waiting for zombies to down both (idle)');
+  await sleep(3000);
+  await a.shot('s5-01-gameplay-a', 'acceptance');
+  await b.shot('s5-01-gameplay-b', 'acceptance');
+  const end = Date.now() + 300000;
+  const GO = /\[INFO\]: (Game over|Escaped) at round/;
+  while (Date.now() < end && lineTime(a, GO) === null && lineTime(b, GO) === null) await sleep(250);
+  await sleep(1500);
+  const seenA = lineTime(a, GO), seenB = lineTime(b, GO);
+  // A tab that misses the line (or whose console is dropped) is sent back by the lobby (you.ended).
+  const go = Math.min(...[seenA, seenB].filter((x) => x !== null));
+  const stats = [a, b].map((c) => c.lines.filter((l) => /\[STATS\]/.test(l)));
+  check('both browsers received Game Over and both players’ stats', seenA !== null && seenB !== null
+    && stats.every((rows) => rows.length === 2 && rows.every((row) => /\[STATS\] \d+ \d+ 1 \d+ \d+ /.test(row))),
+    { seenA, seenB, stats });
+  // Both browsers are watched at once for the same-page lobby screen and actions.
+  const lobbyShown = (x) => !x.inGame && !x.form && x.actions.some((y) => /Ready/.test(y));
+  const [[sa, backA], [sb, backB]] = await Promise.all([a, b].map(async (c) => {
+    const end = Date.now() + 20000;
+    while (Date.now() < end) {
+      const s = await c.state().catch(() => null);   // the page is reloading
+      if (s && lobbyShown(s)) return [s, Number(t())];
+      await sleep(100);
+    }
+    throw new Error(`${c.label}: lobby not shown within 20 s of Game Over`);
+  }));
+  const leftA = lineTime(a, /\[launcher\] back to the lobby/), leftB = lineTime(b, /\[launcher\] back to the lobby/);
+  const leaveA = leftA - seenA, leaveB = leftB - seenB;
+  check('each browser shows GAME OVER for about four seconds before leaving', seenA !== null && seenB !== null
+    && [leaveA, leaveB].every((seconds) => seconds >= 3.9 && seconds <= 5.5),
+    { aLeaves: +leaveA.toFixed(1), bLeaves: +leaveB.toFixed(1) });
+  // The target: about 5 s from Game Over to the lobby screen.
+  check('lobby screen shown about 5 s after Game Over (same page, no reload)', backA - go <= 5.5 && backB - go <= 5.5,
+    { aSeconds: +(backA - go).toFixed(1), bSeconds: +(backB - go).toFixed(1) });
+  // The lobby answers at once afterwards (no reload or engine teardown blocking it).
+  let maxGap = 0;
+  for (let i = 0, prev = Date.now(); i < 20; i++) { await b.state(); const now = Date.now(); maxGap = Math.max(maxGap, now - prev); prev = now; await sleep(100); }
+  const navs = [a, b].map((c) => c.lines.filter((l) => / NAVIGATED /.test(l) && Number(l.split(' ')[0]) > go).length);
+  // The keyboard works in the lobby again (the engine's key handlers are gone): Enter on the card's Hide toggle collapses it.
+  const focus0 = await a.page.evaluate(() => document.activeElement?.id || document.activeElement?.tagName);
+  await a.page.focus('#match-card-toggle');
+  await a.page.keyboard.press('Enter');
+  await sleep(300);
+  const afterEnter = await card(a);
+  check('keyboard works in the lobby after Game Over (focus on the title; Enter on Hide collapses the card)', focus0 === 'launch-title' && afterEnter && afterEnter.toggle === 'Show', { focus0, toggle: afterEnter?.toggle });
+  await a.page.focus('#match-card-toggle');
+  await a.page.keyboard.press('Enter');
+  check('lobby page stays responsive (page.evaluate answers within 1 s) and is not reloaded after Game Over', maxGap < 1000 && navs[0] === 0 && navs[1] === 0, { slowestAnswerMs: maxGap, reloads: navs });
+  const ca = await card(a);
+  check('last-match card with both players, own row highlighted', ca && /AT ROUND \d+/.test(ca.head) && ca.rows.length === 2 && ca.rows.some((r) => r.me && r.cells[0] === NA), ca);
+  // Ready and Start now were already there when the lobby screen was first seen.
+  check('gathering resumes at once: Ready and Start now (no Drop in)', sa.actions.includes('Start now') && sa.actions.includes('Ready') && !sa.actions.some((x) => /Drop in/.test(x)), { actions: sa.actions, seconds: +(backA - go).toFixed(1), rp: readiness()?.player_count });
+  const s2 = await a.waitFor((x) => x.actions.includes('Start now') && x.actions.includes('Ready'), 'gathering with Start now', 10000);
+  check('players come back not Ready', s2.roster.every((r) => /Not ready/.test(r)), s2.roster);
+  await a.shot('s5-02-lobby-card', 'acceptance');
+  await layout(a, '1200x800 with the card shown');
+  await b.page.setViewportSize({ width: 390, height: 844 });
+  await b.shot('s5-03-lobby-card-phone', 'acceptance');
+  await layout(b, '390x844 with the card shown');
+  await b.page.locator('#match-card button').click();
+  await sleep(300);
+  const hidden = await card(b);
+  check('Hide collapses the card, Show brings it back', hidden && hidden.rows.length === 0 && hidden.toggle === 'Show', hidden);
+  await b.shot('s5-04-card-hidden-phone', 'acceptance');
+  await layout(b, '390x844 with the card hidden');
+  await b.page.locator('#match-card button').click();
+  await sleep(300);
+  check('Show restores it', (await card(b))?.rows.length === 2);
+  // Next match straight away.
+  // Both players go into the next match: Bob Ready, then the host's Start now.
+  await b.click('Ready');
+  await a.waitFor((x) => x.roster.some((r) => r.startsWith(NB) && /Ready/.test(r) && !/Not ready/.test(r)), 'B ready', 10000);
+  const startAt = Number(t());
+  await a.click('Start now');
+  const [sNextA, sNextB] = await Promise.all([a, b].map((c) => c.waitFor((x) => x.inGame && /In the game/.test(x.game), `${c.label} in next match`, 120000).then((x) => [x, Number(t())])));
+  check('next match: both players playing again after Start now (each page reloads for it)', sNextA[0].inGame && sNextB[0].inGame,
+    { aSecondsFromStartNow: +(sNextA[1] - startAt).toFixed(1), bSecondsFromStartNow: +(sNextB[1] - startAt).toFixed(1), secondsFromGameOver: +(Math.max(sNextA[1], sNextB[1]) - go).toFixed(1) });
+  check('card gone in the next match', (await card(b)) === null);
+  const resumed = [a, b].map((c) => c.lines.filter((l) => /fresh page for the next match/.test(l)).length);
+  check('each page reloaded once, only for the next match', resumed[0] === 1 && resumed[1] === 1, { resumed });
+} catch (error) {
+  check('scenario finished', false, String(error.message || error));
+  await a.shot('s5-error-a', 'failure').catch(() => {}); await b.shot('s5-error-b', 'failure').catch(() => {});
+} finally {
+  fs.writeFileSync(`${OUT}/s5.json`, JSON.stringify({ results, elapsed_s: Number(t()), a: a.lines.filter((l) => /INFO|STATS|joined|restart|Connected|launcher|NAVIGATED|LOADED/.test(l)).slice(-40), b: b.lines.filter((l) => /INFO|STATS|joined|restart|Connected|launcher|NAVIGATED|LOADED/.test(l)).slice(-40) }, null, 2));
+  await a.back().catch(() => {}); await b.back().catch(() => {});
+  await a.close(); await b.close();
+  log(`${results.filter((r) => r.ok).length}/${results.length} passed`);
+  if (results.some((result) => !result.ok)) process.exitCode = 1;
+}

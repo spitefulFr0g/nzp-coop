@@ -1,0 +1,163 @@
+# Architecture
+
+How the NZP Co-op image is put together. The reasons behind each choice are in
+[adr/](adr/); words such as lobby, match, owner and Game Over are defined in
+[../GLOSSARY.md](../GLOSSARY.md).
+
+## Processes
+
+```
+tini (PID 1)
+└─ nzp-supervisor            root; Python asyncio; prepares /data and /run/nzp, renders configs
+   ├─ nginx                  nzp-web   (10004)  player port 8080, owner port 8081
+   ├─ gunicorn web.auth:app  nzp-auth  (10002)  player sign-in, launcher status, lobby, WebSocket checks
+   ├─ gunicorn web.admin:app nzp-admin (10003)  owner sign-in and owner panel
+   └─ nzportable64           nzp-game  (10001)  the FTE dedicated server, only while the owner has it started
+```
+
+- The supervisor is the only root process. Each child starts as its own account with
+  no supplementary groups and no capabilities (`CapEff` 0).
+- Children's output is prefixed (`[nginx]`, `[auth]`, `[admin]`, `[game]`) and goes
+  to the container log. The last 80 lines / 30 KiB of game output are also kept in
+  memory for the owner panel and `nzp-ctl logs`.
+- If Nginx or a web app exits unexpectedly, the supervisor stops everything and the
+  container exits with status 1, so the restart policy applies. The game may stop and
+  start without affecting the container.
+- On SIGTERM/SIGINT/SIGHUP the supervisor stops the game (SIGTERM, SIGKILL after
+  15 s), then the web apps and Nginx, and exits 0.
+
+## Requests
+
+```
+browser ──► :8080 nginx ─┬─ /auth/login, /auth/logout ─────────► auth app (unix socket)
+                         ├─ /, /launcher/*, /releases/<id>/* ──► files, after auth_request → auth app
+                         ├─ /api/status, /api/lobby* ──────────► auth app (session required)
+                         ├─ /socket ── auth_request (session + release tag) + Origin check
+                         │             └────────────────────────► game, ws://127.0.0.1:27500
+                         ├─ /healthz ──────────────────────────► auth app
+                         └─ anything else: 404
+owner   ──► :8081 nginx ─┬─ /login (rate limited), / and /api/* ► admin app (unix socket)
+                         └─ /healthz ──────────────────────────► admin app
+admin app ─► /run/nzp/control.sock ─► supervisor (start, stop, restart, logs, rotate-password)
+```
+
+- The game listens only on `tcp://127.0.0.1:27500` inside the container, WebSocket
+  only: UDP, HTTP, TLS and DTLS are off in the rendered `ftesrv.cfg`. Port 27500 is
+  never published.
+- Each port forwards only its own session cookie (`nzp_player_session` or
+  `nzp_admin_session`) to its app, because browsers share cookies between ports of
+  the same host. Proxy identity headers (`Authorization`, `X-Forwarded-User`,
+  `Tailscale-User-*`) are removed.
+- `/socket` requires a player session, an `Origin` listed in `NZP_PUBLIC_ORIGIN`, and
+  `?r=<tag>` naming the release the browser loaded (the first 12 hex digits of the
+  SHA-256 of the release id). Cookies are not passed to the game.
+- The launcher picks `ws://` or `wss://` from the page's own scheme and takes the
+  release tag from `/api/status`, because `crypto.subtle` does not exist on insecure
+  (plain HTTP, non-localhost) pages.
+- POSTs on both apps require the exact `Origin` and a CSRF token; sign-in on both
+  ports is rate limited by Nginx and by the app (10 failures per 15 minutes per
+  client address).
+- App sockets live in `/run/nzp/{auth,admin}/http.sock`, mode 0770, owned by the
+  app's account and handed to Nginx's group by the supervisor once the app listens.
+
+## The control socket
+
+`/run/nzp/control.sock` (root:nzp-admin 0660) takes one JSON request per connection
+(at most 4096 bytes) and checks the caller with `SO_PEERCRED`: root and nzp-admin may
+use `ping`, `status`, `start`, `stop`, `restart`, `logs` and `rotate-password`; only
+root (that is, `docker exec … nzp-ctl`) may use `restart-app`. `nzp-ctl` is the
+command-line client.
+
+## Game lifecycle and readiness
+
+The supervisor publishes the game's state in `/run/nzp/game/state.json`
+(`ActiveState`, `SubState`, `InvocationID`, `Result`, `ExecMainStatus`) and
+`readiness.json`. A start is *ready* once a WebSocket status query to the game
+(over loopback, through a limiter of at most 10 queries per 30 s; FTE bans at more
+than 15) reports the expected map. It is probed every 3 s while starting and every
+15 s while ready. A start that is not ready within 100 s is stopped and reported as
+failed. More than 6 starts in 5 minutes are refused. The game always runs with the
+listener-rebind shim (`LD_PRELOAD=/opt/nzp/lib/nzp-reuseaddr.so`) so a restart can
+listen again at once.
+
+The Docker health check (`nzp-ctl health`) never queries the game: it pings the
+supervisor and requests `/healthz` on both ports.
+
+## Passwords and sessions
+
+| | Owner | Player |
+|---|---|---|
+| Set by | `NZP_OWNER_PASSWORD[_FILE]` on every start, or generated once | `NZP_PLAYER_PASSWORD[_FILE]` when its value changes, or generated once, or rotated in the panel |
+| Stored as | PBKDF2-SHA256 (600 000 rounds) hash | Hash plus a plaintext copy readable only by the owner app (for Show/Copy) |
+| Sessions | Signed cookie, key in the volume; replaced when the password changes | Signed cookie, key stored with the hash; replaced on every change |
+| Changing it | Signs the owner out | Signs every player out at once (the auth app re-reads the file on each request) and restarts a running game, closing open game connections |
+
+Each player password, with its session key and plaintext copy, is one *set*: a
+directory `player/set-<random>/` written and flushed completely, then made active by
+moving the `player/current` symlink with a single rename. That rename is the only
+commit, so the old set or the new set is active, never a mix; the apps open both files
+through `current`. If a change fails before the rename, nothing changes; sets left by
+an interrupted change are removed at the next start, and a set whose plaintext copy
+does not match its hash is replaced with a new password ("repaired" in the log).
+
+The auth app reads the player hash and session key once per request and uses that
+copy both to check a password and to sign the session it issues. A sign-in that
+overlaps a rotation therefore gets a cookie signed with the old key, which is no longer
+accepted, instead of a valid session for a password that was just revoked.
+
+The owner's session key is replaced before the owner hash, so a change interrupted
+between the two has already signed owners out and is applied again at the next start.
+
+## Data layout
+
+`/data` (the only volume), layout version 1 (`/data/.layout-version`). Volumes from
+before the player sets kept `player/credentials.json` and `player/password` directly;
+the first start of this image moves a matching pair into a set (sessions survive) and
+replaces a mismatched one.
+
+| Path | Owner, mode | Contents |
+|---|---|---|
+| `owner/password-hash.json`, `owner/session-key` | root:nzp-admin 0640 | owner hash, owner session key |
+| `player/current` | symlink | the active player set, `set-<random>/` (root 0755) |
+| `player/current/credentials.json` | root:nzp-auth 0640 | player hash and session key |
+| `player/current/password` | root:nzp-admin 0640 | plaintext player password |
+| `map/choice` | nzp-admin | chosen map |
+| `secrets/owner-password` | root 0600 | generated owner password (only if none was supplied) |
+| `secrets/player-variable.json` | root 0600 | hash of the last `NZP_PLAYER_PASSWORD` applied |
+| `game/{home,logs,tls}` | nzp-game 0700 | the only places the game can write |
+
+## Image contents
+
+| Path | |
+|---|---|
+| `/opt/nzp/releases/<release id>/client/` | browser files (engine JS/WASM, `game.pk3`, `progs.pk3`, `default.fmf`), root-owned, served only after sign-in |
+| `/opt/nzp/runtime/` | the game's `-basedir`, root:nzp-game, read-only to the game; `game.pk3` and `progs.pk3` are symlinks to the release copies (one copy in the image) |
+| `/opt/nzp/runtime/nzp/qwprogs.dat` | the modified server game code |
+| `/opt/nzp/{release,manifest}.json` | release id, pins, and size + SHA-256 of every file above |
+| `/opt/nzp/app/` | `web/`, `nzp_supervisor/`, `launcher/` without tests |
+| `/usr/share/doc/nzp-coop/` | `LICENSE`, `NOTICE.md`, `game-over.patch` |
+
+The release id names every pinned input, for example
+`webgl-7f04e065-fte-f68a2b5.qc-08751d54.r249529537` (client commit, engine source,
+game code hash, engine release).
+
+## Build
+
+Eight stages in the `Dockerfile`:
+
+1. **fetch**: downloads every pinned file and checks size, SHA-256 and, for the GitHub
+   files, the git blob SHA-1 and release asset identity.
+2. **gamecode**: as an unprivileged user, installs hash-pinned Python wheels, applies
+   `game/game-over.patch` to the pinned QuakeC source, compiles it, and requires the
+   result to match `patched_qwprogs_sha256`.
+3. **shim**: compiles `game/nzp-reuseaddr.c`.
+4. **assemble**: lays out the release and runtime (`build/assemble_image.py`).
+5. **base**: Debian trixie-slim pinned by digest, Debian's `nginx`, `python3-flask`,
+   `gunicorn` and `tini`, and the four accounts.
+6. **app**: our code without tests.
+7. **test**: runs both unit test suites against the runtime packages; the image does
+   not build if they fail.
+8. the runtime image.
+
+The build context is an allowlist (`.dockerignore`): only the files the Dockerfile
+copies are sent to the builder.

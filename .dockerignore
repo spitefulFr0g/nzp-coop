@@ -1,0 +1,17 @@
+# Build context allowlist: only what the Dockerfile copies.
+*
+!pins/artifacts.json
+!build/fetch_artifacts.py
+!build/build_game_code.py
+!build/assemble_image.py
+!build/requirements-gamecode.txt
+!game/game-over.patch
+!game/nzp-reuseaddr.c
+!web/
+!nzp_supervisor/
+!launcher/
+!container/bin/
+!NOTICE.md
+!LICENSE
+**/__pycache__
+**/*.pyc

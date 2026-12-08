@@ -1,0 +1,113 @@
+<!doctype html>
+<html lang="en" data-theme="dust">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <meta name="theme-color" content="#14130e">
+    <title>NZP · Co-op</title>
+    <link rel="stylesheet" href="/launcher/style.css">
+    <script src="/launcher/launcher.js" defer></script>
+  </head>
+  <body>
+    <main class="page-shell">
+      <header class="topbar">
+        <a class="brand" href="/" aria-label="NZP home">
+          <span class="brand-mark" aria-hidden="true">N</span>
+          <span class="brand-copy"><strong>NZP</strong><small>CO-OP SERVER</small></span>
+        </a>
+        <div class="theme-picker">
+          <label class="theme-label" for="theme-select">Theme</label>
+          <select id="theme-select" name="theme" autocomplete="off">
+            <option value="dust">Dust Grid</option>
+            <option value="optic">Night Optic</option>
+            <option value="dossier">Dossier</option>
+            <option value="signal">Signal Room</option>
+            <option value="briefing">Cold Briefing</option>
+          </select>
+        </div>
+        <a class="account-link" href="/auth/login">Sign out <span aria-hidden="true">↗</span></a>
+      </header>
+
+      <section class="hero" aria-labelledby="page-title">
+        <div class="hero-copy">
+          <p class="eyebrow" aria-hidden="true"><span class="eyebrow-line"></span></p>
+          <h1 id="page-title">The night<br><em>isn’t over.</em></h1>
+          <p class="intro">Load in with your crew. Hold the line, share the round, and see how long you last.</p>
+
+          <section class="launch-card" id="lobby-card" aria-labelledby="launch-title">
+            <div class="countbar" id="countbar" hidden><i id="countbar-fill"></i></div>
+            <div class="card-heading">
+              <div>
+                <p class="section-label" id="lobby-label">LOBBY</p>
+                <h2 id="launch-title">Join the lobby</h2>
+              </div>
+              <div class="server-state" id="server-state" data-state="checking" role="status" aria-live="polite">
+                <span class="state-dot" aria-hidden="true"></span>
+                <span id="state-label">Checking server</span>
+              </div>
+            </div>
+
+            <form id="join-form" class="join-form" novalidate>
+              <label class="field-label" for="player-name">Player name</label>
+              <div class="name-row">
+                <input id="player-name" name="player-name" type="text" maxlength="20" autocomplete="nickname" placeholder="Enter a name" aria-describedby="name-help name-error" required>
+                <button id="join-button" class="play-button" type="submit">
+                  <span id="join-label">Join</span><span class="play-arrow" aria-hidden="true">→</span>
+                </button>
+              </div>
+              <p class="field-hint" id="name-help">2–20 letters, numbers, spaces, _ or -</p>
+              <p class="inline-error" id="name-error" aria-live="polite"></p>
+            </form>
+
+            <div class="banner" id="banner" data-state="starting" role="status" aria-live="polite" hidden>
+              <span class="state-dot" aria-hidden="true"></span><span id="banner-text"></span>
+            </div>
+            <div class="roster" id="roster" aria-label="Players in the lobby"></div>
+            <section class="match-card" id="match-card" aria-label="Last match" hidden></section>
+            <p class="field-hint" id="my-files" hidden></p>
+            <div class="lobby-panel" id="panel" role="status" aria-live="polite" hidden>
+              <strong id="panel-title"></strong><span id="panel-text"></span>
+              <div class="bar" id="panel-bar" hidden><i id="panel-bar-fill"></i></div>
+            </div>
+            <div class="message-box" id="launch-message" role="status" aria-live="polite" hidden></div>
+            <div class="lobby-actions" id="actions"></div>
+            <p class="release-note" id="release-note">Checking the game server…</p>
+          </section>
+        </div>
+
+        <div class="hero-art" id="night-art" aria-hidden="true">
+          <div class="moon"></div>
+          <div class="grain"></div>
+          <div class="city city-back"><i></i><i></i><i></i><i></i><i></i></div>
+          <div class="city city-front"><i></i><i></i><i></i><i></i><i></i><i></i></div>
+          <div class="figure figure-one"><b></b><i></i></div>
+          <div class="figure figure-two"><b></b><i></i></div>
+          <span class="art-crosshair">+</span>
+        </div>
+        <div class="map-art" id="map-art" hidden>
+          <img id="map-image" alt="">
+          <div class="grain" aria-hidden="true"></div>
+          <div class="map-caption"><small id="map-label">NEXT MATCH</small><strong id="map-title"></strong><span id="map-author"></span></div>
+        </div>
+      </section>
+
+      <section id="game-view" class="game-view" hidden aria-label="NZP game">
+        <div class="game-topline">
+          <span id="game-status" role="status" aria-live="polite">Preparing the game…</span>
+          <div class="game-controls">
+            <button id="fill-button" class="text-button" type="button">Fill window</button>
+            <button id="fullscreen-button" class="text-button" type="button">Full screen</button>
+            <button id="back-button" class="text-button" type="button">Back to launcher</button>
+          </div>
+        </div>
+        <div class="canvas-wrap"><canvas id="game-canvas" aria-label="NZP game canvas" tabindex="0"></canvas></div>
+        <p class="game-footnote">Click the game to fill the window and capture your mouse. Press Escape to release it.</p>
+      </section>
+
+      <footer class="footer">
+        <span>NAZI ZOMBIES: PORTABLE</span><span class="footer-divider">/</span><span>COMMUNITY CO-OP</span>
+        <a href="https://github.com/nzp-team/nzportable" target="_blank" rel="noopener noreferrer">About NZP <span aria-hidden="true">↗</span></a>
+      </footer>
+    </main>
+  </body>
+</html>

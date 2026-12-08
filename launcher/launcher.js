@@ -1,0 +1,1048 @@
+(() => {
+  'use strict';
+
+  // The launcher lobby. The page joins the lobby on nzp-auth (/api/lobby),
+  // downloads the game files at once, and checks in every 1-2 s with its own
+  // state (gathering / connecting / playing, read from the engine console).
+  // The lobby decides when this browser may connect (the join line); see
+  // web/lobby.py and GLOSSARY.md.
+
+  const $ = (id) => document.getElementById(id);
+  const els = {
+    state: $('server-state'), stateLabel: $('state-label'), card: $('lobby-card'),
+    countbar: $('countbar'), countbarFill: $('countbar-fill'), label: $('lobby-label'), title: $('launch-title'),
+    form: $('join-form'), name: $('player-name'), join: $('join-button'), joinLabel: $('join-label'), nameError: $('name-error'),
+    banner: $('banner'), bannerText: $('banner-text'), roster: $('roster'), myFiles: $('my-files'),
+    panel: $('panel'), panelTitle: $('panel-title'), panelText: $('panel-text'), panelBar: $('panel-bar'), panelBarFill: $('panel-bar-fill'),
+    message: $('launch-message'), actions: $('actions'), release: $('release-note'),
+    nightArt: $('night-art'), mapArt: $('map-art'), mapImage: $('map-image'), mapLabel: $('map-label'), mapTitle: $('map-title'), mapAuthor: $('map-author'),
+    game: $('game-view'), gameStatus: $('game-status'), canvas: $('game-canvas'), back: $('back-button'),
+    fill: $('fill-button'), fullscreen: $('fullscreen-button'), matchCard: $('match-card')
+  };
+  const filePaths = { 'default.fmf': 'default.fmf', 'nzp/game.pk3': 'nzp/game.pk3', 'nzp/progs.pk3': 'nzp/progs.pk3' };
+  const fileWeights = { 'default.fmf': 0, 'nzp/game.pk3': 98, 'nzp/progs.pk3': 2 };
+  const ASSET_CACHE_PREFIX = 'nzp-assets-';
+  const SESSION_KEY = 'nzp-lobby';
+  const NAME_KEY = 'nzp-name';
+  const serverWords = {
+    ready: ['Ready to play', 'ready'], starting: ['Starting', 'starting'], stopping: ['Stopping', 'stopping'],
+    stopped: ['Offline', 'offline'], failed: ['Unavailable', 'failed']
+  };
+
+  const me = {
+    token: null, name: '', fresh: true, joining: false,
+    files: { state: 'idle', pct: 0, error: '', data: null, releaseId: '' },
+    game: { started: false, state: 'gathering', connected: false, run: '', dashes: 0, disconnected: false, stats: [], over: null }
+  };
+  const GAME_OVER_SHOWN = 4000;   // keep "GAME OVER" on screen this long, then back to the lobby
+  const CARD_KEY = 'nzp-card-hidden';
+  // After a Game Over the page keeps its spent engine and shows the lobby; it
+  // reloads only when this player's next match starts, and this marker tells
+  // the reloaded page to carry on into that match (not a fresh arrival).
+  const RESUME_KEY = 'nzp-resume';
+  let view = null;          // the last /api/lobby response
+  let pollTimer = null;
+  let countdownTimer = null;
+  let countdownEnd = 0;
+  let inflight = null;
+  let pending = null;
+  let pendingGameOver = null;
+  let leavingOnPurpose = false;
+  const engine = { sockets: [], audio: [] };   // the engine's connections and sound, to stop them after Game Over
+  let problemShown = false;
+
+  // The engine adds a capture-phase beforeunload listener that always blocks
+  // leaving. This one is registered first, so it can let an intentional
+  // "Back to launcher" through while accidental tab closes still prompt.
+  window.addEventListener('beforeunload', (event) => {
+    if (leavingOnPurpose || me.game.spent) event.stopImmediatePropagation();
+  }, true);
+
+  // ----- small helpers -----------------------------------------------------
+  const storage = {
+    get(area, key) { try { return window[area].getItem(key); } catch { return null; } },
+    set(area, key, value) { try { window[area].setItem(key, value); } catch { /* private mode */ } },
+    remove(area, key) { try { window[area].removeItem(key); } catch { /* private mode */ } }
+  };
+
+  function el(tag, className, text) {
+    const node = document.createElement(tag);
+    if (className) node.className = className;
+    if (text !== undefined) node.textContent = text;
+    return node;
+  }
+
+  function ordinal(n) {
+    const s = ['th', 'st', 'nd', 'rd'], v = n % 100;
+    return n + (s[(v - 20) % 10] || s[v] || s[0]);
+  }
+
+  function validateName(value) {
+    const name = value.trim().replace(/\s+/g, ' ');
+    // Passed to the engine as a single argv item, but keep the alphabet narrow
+    // so no engine command syntax can enter through it.
+    return /^[A-Za-z0-9 _-]{2,20}$/.test(name) ? name : null;
+  }
+
+  function showNameError(text) {
+    els.nameError.textContent = text;
+    els.name.setAttribute('aria-invalid', text ? 'true' : 'false');
+  }
+
+  function message(text, kind = 'info', withLogin = false) {
+    els.message.replaceChildren(document.createTextNode(text));
+    if (withLogin) {
+      const link = el('a', '', 'Sign in');
+      link.href = '/auth/login';
+      els.message.append(' ', link, ' to continue.');
+    }
+    els.message.dataset.kind = kind;
+    els.message.hidden = false;
+  }
+
+  function clearMessage() {
+    els.message.hidden = true;
+    els.message.replaceChildren();
+    delete els.message.dataset.kind;
+  }
+
+  function firstText(...values) {
+    for (const value of values) if (typeof value === 'string' && value.trim()) return value.trim().slice(0, 320);
+    return '';
+  }
+
+  // ----- theme -------------------------------------------------------------------
+  // Five paint-only looks (style.css, :root[data-theme]). Choosing one sets the <html>
+  // attribute, the browser's theme colour and the stored choice, and nothing else: no
+  // lobby request and no re-render, so a typed name, focus, the roster, a running
+  // countdown and the game carry on untouched. Only a listed name is applied or stored.
+  const THEMES = ['dust', 'optic', 'dossier', 'signal', 'briefing'];
+  const THEME_KEY = 'nzp-theme';
+  const themeSelect = $('theme-select');
+  const themeColour = document.querySelector('meta[name="theme-color"]');
+
+  function applyTheme(name) {
+    const theme = THEMES.includes(name) ? name : THEMES[0];
+    document.documentElement.dataset.theme = theme;
+    if (themeSelect && themeSelect.value !== theme) themeSelect.value = theme;
+    const bg = getComputedStyle(document.documentElement).getPropertyValue('--bg').trim();
+    if (themeColour && bg) themeColour.content = bg;
+    return theme;
+  }
+
+  applyTheme(storage.get('localStorage', THEME_KEY));
+  if (themeSelect) {
+    themeSelect.addEventListener('change', () => {
+      storage.set('localStorage', THEME_KEY, applyTheme(themeSelect.value));
+    });
+  }
+
+  // ----- talking to the lobby ----------------------------------------------
+  function report() {
+    const f = me.files.state;
+    return {
+      state: me.game.state, connected: me.game.connected, run: pendingGameOver?.run ?? me.game.run, left: me.game.disconnected,
+      game_release: pendingGameOver?.release ?? me.game.release,
+      game_match: pendingGameOver?.match ?? me.game.match,
+      files: f === 'done' ? 'done' : f === 'failed' ? 'failed' : 'downloading',
+      progress: Math.round(me.files.pct), fresh: me.fresh,
+      ...(pendingGameOver ? { game_over: pendingGameOver.result, game_over_release: pendingGameOver.release } : {})
+    };
+  }
+
+  function joinRequest() {
+    const joining = report();
+    if (pendingGameOver) {
+      // Restore the connection before reporting its ending, including retries after a lost join response.
+      joining.state = pendingGameOver.state;
+      delete joining.game_over;
+      delete joining.game_over_release;
+    }
+    return { op: 'join', name: me.name, report: joining };
+  }
+
+  async function post(body) {
+    const response = await fetch('/api/lobby', {
+      method: 'POST', credentials: 'same-origin', cache: 'no-store', signal: AbortSignal.timeout(6000),
+      headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+      body: JSON.stringify(body)
+    });
+    if (response.status === 401 || response.status === 403) {
+      const error = new Error('Sign in is required to join the lobby.');
+      error.loginRequired = true;
+      throw error;
+    }
+    let data = null;
+    try { data = await response.json(); } catch { /* handled below */ }
+    if (response.status === 409 && data && data.error === 'unknown_member') return data;
+    if ([404, 502, 503, 504].includes(response.status)) {
+      // The public link is open only while the game runs.
+      const error = new Error('Can’t reach the lobby right now. The game server may be restarting; this page reconnects by itself, keeping your place.');
+      error.unreachable = true;
+      throw error;
+    }
+    if (!response.ok || !data || typeof data !== 'object' || !data.lobby || !data.status) {
+      throw new Error(`The lobby did not answer (HTTP ${response.status}).`);
+    }
+    return data;
+  }
+
+  // One request at a time; an action pressed meanwhile goes next.
+  function send(op = 'checkin', extra = {}) {
+    if (inflight) {
+      if (op !== 'checkin' || !pending) pending = { op, extra };
+      return inflight;
+    }
+    inflight = (async () => {
+      clearTimeout(pollTimer);
+      try {
+        let body;
+        if (!me.token) {
+          body = me.name && (op === 'join' || op === 'checkin') ? joinRequest() : { op: 'peek' };
+        } else {
+          body = { op, token: me.token, report: report(), ...extra };
+        }
+        const sentFresh = body.report && body.report.fresh;
+        const sentGameOver = body.report?.game_over && pendingGameOver;
+        let data = await post(body);
+        if (data.error === 'unknown_member') {
+          // nzp-auth restarted (or this tab was dropped): rejoin with the same name, Ready cleared.
+          me.token = null;
+          me.fresh = true;
+          data = await post(joinRequest());
+        }
+        if (data.token) {
+          me.token = data.token;
+          storage.set('sessionStorage', SESSION_KEY, JSON.stringify({ token: me.token, name: me.name }));
+          if (pendingGameOver) send('checkin');
+        }
+        if (data.lobby.you) {
+          if (data.game_over_ack && sentGameOver && pendingGameOver === sentGameOver) pendingGameOver = null;
+          if (sentFresh || body.op === 'join') me.fresh = false;
+          me.name = data.lobby.you.name;
+        } else if (me.name && data.error === 'name_taken') {
+          // Our name was taken while we were away (or by someone else just now).
+          me.name = '';
+          me.token = null;
+          storage.remove('sessionStorage', SESSION_KEY);
+          showNameError('That name is taken.');
+        } else if (data.error === 'invalid_name' || data.error === 'lobby_full') {
+          me.name = '';
+          showNameError(data.error === 'lobby_full' ? 'The lobby is full.' : 'Use 2–20 letters, numbers, spaces, _ or -.');
+        }
+        view = data;
+        if (problemShown) { problemShown = false; clearMessage(); }
+        if (data.error && data.error !== 'name_taken' && data.lobby.you) actionError(data.error);
+        apply();
+        schedule(data.lobby.poll);
+      } catch (error) {
+        connectionProblem(error);
+        schedule(error.loginRequired ? 15 : 3);
+      } finally {
+        inflight = null;
+        me.joining = false;
+        els.join.disabled = false;
+        if (pending) {
+          const next = pending;
+          pending = null;
+          send(next.op, next.extra);
+        }
+      }
+    })();
+    return inflight;
+  }
+
+  function schedule(seconds) {
+    clearTimeout(pollTimer);
+    if (leavingOnPurpose) return;   // the page is reloading: no more check-ins from it
+    const delay = Math.max(0.5, Number(seconds) || 2) * 1000;
+    pollTimer = setTimeout(() => send('checkin'), delay);
+  }
+
+  function actionError(code) {
+    const words = {
+      match_full: 'The match is full (4 of 4).',
+      not_allowed: 'That isn’t possible right now.',
+      unknown_action: 'The lobby did not understand that.'
+    };
+    message(words[code] || 'The lobby refused that.', 'error');
+  }
+
+  function connectionProblem(error) {
+    els.stateLabel.textContent = error.loginRequired ? 'Sign in required' : error.unreachable ? 'Reconnecting' : 'Connection problem';
+    els.state.dataset.state = 'failed';
+    // Whatever the lobby last said may be out of date: don't keep counting down.
+    clearInterval(countdownTimer);
+    els.countbar.hidden = true;
+    if (/^Starting in/.test(els.title.textContent)) els.title.textContent = 'Reconnecting…';
+    if (els.game.hidden) {
+      problemShown = true;
+      message(error.message || 'Could not reach the lobby.', 'error', Boolean(error.loginRequired));
+    }
+  }
+
+  // ----- downloads -----------------------------------------------------------
+  async function openAssetCache(releaseId) {
+    // The HTTP cache drops entries this large (game.pk3 is ~94 MB), so keep
+    // verified downloads in Cache Storage keyed by the immutable
+    // release-qualified URL. Older releases' caches are removed.
+    try {
+      if (!window.caches) return null;
+      const keep = ASSET_CACHE_PREFIX + releaseId;
+      for (const name of await window.caches.keys()) {
+        if (name.startsWith(ASSET_CACHE_PREFIX) && name !== keep) await window.caches.delete(name);
+      }
+      return await window.caches.open(keep);
+    } catch { return null; }
+  }
+
+  async function readFile(url, filename, progress, cache, key = url) {
+    if (cache) {
+      try {
+        const hit = await cache.match(key);
+        if (hit) {
+          const buffer = await hit.arrayBuffer();
+          const expected = Number(hit.headers.get('content-length')) || 0;
+          if (!expected || expected === buffer.byteLength) { progress(100); return buffer; }
+          await cache.delete(key);
+        }
+      } catch { /* fall through to the network */ }
+    }
+    const response = await fetch(url, { credentials: 'same-origin', cache: 'default' });
+    if (response.status === 401 || response.status === 403) {
+      const error = new Error(`Sign in is required to download ${filename}.`);
+      error.loginRequired = true;
+      throw error;
+    }
+    if (!response.ok) throw new Error(`${filename} download failed (HTTP ${response.status}).`);
+    const type = (response.headers.get('content-type') || '').toLowerCase();
+    if (type.includes('text/html')) throw new Error(`${filename} returned a web page instead of a game file. Check your sign-in and retry.`);
+    if (!response.body || !response.body.getReader) return response.arrayBuffer();
+    const reader = response.body.getReader();
+    const chunks = [];
+    let total = 0;
+    const expected = Number(response.headers.get('content-length')) || 0;
+    try {
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        chunks.push(value);
+        total += value.byteLength;
+        if (expected) progress(Math.min(99, total * 100 / expected));
+      }
+    } catch (error) {
+      try { await reader.cancel(); } catch { /* already closed */ }
+      throw new Error(`${filename} could not be downloaded completely: ${error.message || 'network error'}`);
+    }
+    if (expected && total !== expected) throw new Error(`${filename} download was incomplete.`);
+    const bytes = new Uint8Array(total);
+    let offset = 0;
+    for (const chunk of chunks) { bytes.set(chunk, offset); offset += chunk.byteLength; }
+    progress(100);
+    if (cache) {
+      try {
+        await cache.put(key, new Response(bytes, { headers: { 'Content-Type': type || 'application/octet-stream', 'Content-Length': String(total) } }));
+      } catch { /* quota or private mode: play without caching */ }
+    }
+    return bytes.buffer;
+  }
+
+  const releaseRoot = (releaseId) => `/releases/${encodeURIComponent(releaseId)}/`;
+  // Patched server releases share the download cache for their client ID.
+  const clientId = (releaseId) => releaseId.split('.qc-')[0];
+
+  async function download(releaseId) {
+    if (me.files.state === 'downloading' || (me.files.state === 'done' && me.files.releaseId === releaseId)) return;
+    me.files = { state: 'downloading', pct: 0, error: '', data: null, releaseId };
+    render();
+    const root = releaseRoot(releaseId);
+    try {
+      const cache = await openAssetCache(clientId(releaseId));
+      const files = {};
+      let before = 0;
+      for (const [name, relativePath] of Object.entries(filePaths)) {
+        const path = relativePath.split('/').map(encodeURIComponent).join('/');
+        files[name] = await readFile(root + path, name, (pct) => {
+          me.files.pct = Math.min(99, before + fileWeights[name] * pct / 100);
+          renderFiles();
+        }, cache, releaseRoot(clientId(releaseId)) + path);
+        before += fileWeights[name];
+      }
+      // Warm the HTTP cache for the engine itself, so starting it later is quick.
+      await Promise.all(['ftewebgl.js', 'ftewebgl.wasm'].map((f) => fetch(root + f, { credentials: 'same-origin' }).then((r) => r.arrayBuffer()).catch(() => null)));
+      if (me.files.releaseId !== releaseId) return;
+      me.files = { state: 'done', pct: 100, error: '', data: files, releaseId };
+    } catch (error) {
+      me.files = { state: 'failed', pct: 0, error: error.message || 'The download failed.', data: null, releaseId, loginRequired: Boolean(error.loginRequired) };
+    }
+    render();
+    send('checkin');
+  }
+
+  // ----- the game ------------------------------------------------------------
+  async function releaseTag(releaseId, status) {
+    // First 12 hex digits of SHA-256(release id); matches web/auth.py release_tag.
+    // The server sends it, because WebCrypto only exists in secure contexts
+    // (HTTPS or localhost) and a plain-HTTP LAN address has none.
+    if (status && status.release_id === releaseId && /^[0-9a-f]{12}$/.test(status.release_tag || '')) return status.release_tag;
+    if (!window.crypto || !window.crypto.subtle) throw new Error('The server did not send its release tag. Reload the page and retry.');
+    const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(releaseId));
+    return Array.from(new Uint8Array(digest).slice(0, 6), (b) => b.toString(16).padStart(2, '0')).join('');
+  }
+
+  function installReleaseCache(releaseId) {
+    if (!('caches' in window) || !window.caches || typeof window.caches.open !== 'function') return;
+    const cacheStorage = window.caches;
+    const nativeOpen = cacheStorage.open.bind(cacheStorage);
+    try {
+      const isolatedOpen = (name) => nativeOpen(name === 'user' ? `nzp-fte-user-${releaseId}` : name);
+      cacheStorage.open = isolatedOpen;
+      if (cacheStorage.open !== isolatedOpen) throw new Error('Cache API could not be isolated.');
+    } catch {
+      throw new Error('This browser cannot safely isolate cached game files by release. Use a current browser and retry.');
+    }
+  }
+
+  function setGameState(state, extra = {}) {
+    Object.assign(me.game, { state }, extra);
+    send('checkin');
+  }
+
+  function disconnected(text) {
+    if (me.game.disconnected) return;
+    me.game.disconnected = true;
+    els.gameStatus.textContent = `Disconnected: ${text.replace(/\s+/g, ' ').trim().slice(0, 160)}. Use “Back to launcher” to rejoin.`;
+    els.gameStatus.dataset.kind = 'error';
+    setGameState('gathering', { connected: false });
+  }
+
+  // Our game code (prep/quakec/game-over.patch) broadcasts one stats line per
+  // player, then the Game Over line, in one frame. Whole lines only, and only
+  // the stats block directly before the Game Over line counts. A player who
+  // renames themselves in the engine could still imitate them; the lobby trusts
+  // its members here.
+  const STATS_LINE = /^\[STATS\] (\d{1,9}) (\d{1,9}) (\d{1,9}) (\d{1,9}) (\d{1,9}) (.{1,31})$/;
+  const STATS_COUNT_LINE = /^\[STATS COUNT\] ([0-8])$/;
+  const GAME_OVER_LINE = /^\[INFO\]: (Game over|Escaped) at round (\d{1,5})\.$/;
+
+  // The engine's sockets and sound are tracked so a Game Over can stop it
+  // without unloading the page: unloading a page that ran the engine blocked
+  // it for 4-10 s on the test host (verification/game-over-browser-test.md).
+  function trackEngine() {
+    try {
+      const NativeSocket = window.WebSocket;
+      if (typeof NativeSocket === 'function') {
+        window.WebSocket = class extends NativeSocket { constructor(...args) { super(...args); engine.sockets.push(this); } };
+      }
+      for (const name of ['AudioContext', 'webkitAudioContext']) {
+        const NativeAudio = window[name];
+        if (typeof NativeAudio === 'function') {
+          window[name] = class extends NativeAudio { constructor(...args) { super(...args); engine.audio.push(this); } };
+        }
+      }
+    } catch { /* untracked: the engine is still paused */ }
+  }
+
+  // Everything the engine (ftewebgl.js, FTEC.handleevent) listens to on the window, the document and the canvas.
+  const ENGINE_EVENTS = ['keypress', 'keydown', 'keyup', 'mousedown', 'mouseup', 'mousemove', 'wheel', 'mousewheel', 'mouseout',
+    'touchstart', 'touchend', 'touchcancel', 'touchleave', 'touchmove', 'dragenter', 'dragover', 'drop', 'message', 'resize',
+    'pointerlockerror', 'pointerlockchange', 'mozpointerlockchange', 'webkitpointerlockchange', 'visibilitychange',
+    'gamepadconnected', 'gamepaddisconnected', 'beforeunload', 'focus', 'blur'];
+
+  function stopEngine() {
+    // FTE runs its own frame loop (FTEC.step), not Emscripten's main loop: its
+    // "aborted" flag stops it. Its input handlers come off too, so they can't
+    // swallow keys in the lobby.
+    const fte = window.FTEC;
+    if (fte && typeof fte === 'object') {
+      fte.aborted = true;
+      if (typeof fte.handleevent === 'function') {
+        for (const target of [window, document, els.canvas]) {
+          for (const type of ENGINE_EVENTS) target.removeEventListener(type, fte.handleevent, true);
+        }
+      }
+      // Set as properties by ftewebgl.js, not as listeners.
+      if (window.onresize) window.onresize = null;
+      if (window.onhashchange) window.onhashchange = null;
+    }
+    try { if (window.Module && typeof window.Module.pauseMainLoop === 'function') window.Module.pauseMainLoop(); } catch { /* not started */ }
+    for (const socket of engine.sockets) { try { socket.close(); } catch { /* already closed */ } }
+    for (const audio of engine.audio) { try { Promise.resolve(audio.suspend()).catch(() => {}); } catch { /* closed */ } }
+    // The WebGL context is left alone: giving it up (WEBGL_lose_context) blocked
+    // the page for ~10 s on the test host, as freeing it at unload does.
+  }
+
+  // After the Game Over line: back to the lobby in this page, at once: stop the engine, hide the game and
+  // check in as a reloaded page would (fresh: not Ready, out of the match). The
+  // engine can't start twice in one page, so the page reloads when this
+  // player's next match starts (resumeInFreshPage).
+  function leaveToLobby() {
+    if (me.game.spent) return;
+    console.info('[launcher] back to the lobby');
+    stopEngine();
+    clearTimeout(me.game.loadedTimer);
+    try { if (document.pointerLockElement) document.exitPointerLock(); } catch { /* not locked */ }
+    setFill(false);
+    document.body.classList.remove('in-game');
+    els.game.hidden = true;
+    me.game = { started: true, spent: true, state: 'gathering', connected: false, run: '', dashes: 0, disconnected: false, stats: [], over: null };
+    me.fresh = true;
+    // Show the lobby now from the last answer (the match has ended there); the check-in refreshes it.
+    if (view && view.lobby.you) Object.assign(view.lobby.you, { go: false, ended: false, ready: false, phase: 'gathering' });
+    render();
+    // Focus to the lobby's title (the action buttons are rebuilt on every answer, so they can't hold it).
+    els.title.tabIndex = -1;
+    try { els.title.focus({ preventScroll: true }); } catch { /* not focusable */ }
+    send('checkin');
+  }
+
+  function resumeInFreshPage() {
+    if (leavingOnPurpose) return;
+    leavingOnPurpose = true;
+    clearTimeout(pollTimer);
+    console.info('[launcher] fresh page for the next match');
+    storage.set('sessionStorage', RESUME_KEY, me.token || '');
+    els.title.textContent = 'Joining the match…';
+    location.reload();
+  }
+
+  function gameOver(kind, round) {
+    if (me.game.over) return;
+    me.game.over = { kind, round, stats: me.game.stats.slice(0, 8), expected: me.game.statsCount };
+    pendingGameOver = { result: me.game.over, run: me.game.run, release: me.game.release, match: me.game.match, state: me.game.state };
+    els.gameStatus.textContent = `${kind === 'escaped' ? 'Escaped' : 'Game over'} at round ${round}. Back to the lobby in a moment…`;
+    els.gameStatus.dataset.kind = '';
+    send('checkin');
+    setTimeout(leaveToLobby, GAME_OVER_SHOWN);
+  }
+
+  function engineLine(text) {
+    if (typeof text !== 'string' || me.game.disconnected || me.game.spent) return;
+    const line = text.trim();
+    const stats = STATS_LINE.exec(line);
+    if (stats) {
+      const [rounds, kills, downs, revives, points] = stats.slice(1, 6).map(Number);
+      me.game.stats.push({ name: stats[6], rounds, kills, downs, revives, points });
+      return;
+    }
+    const statsCount = STATS_COUNT_LINE.exec(line);
+    if (statsCount) { me.game.statsCount = Number(statsCount[1]); return; }
+    if (line.startsWith('[STATS] ')) return;   // a row we can't read (e.g. a long name) is left off; the others stay
+    const over = GAME_OVER_LINE.exec(line);
+    if (over) { gameOver(over[1] === 'Escaped' ? 'escaped' : 'over', Number(over[2])); return; }
+    if (line && !me.game.over) { me.game.stats = []; me.game.statsCount = undefined; }
+    if (me.game.over) return;
+    if (/Connected to wss?:/.test(text)) {   // wss:// behind HTTPS, ws:// on a plain-HTTP site
+      els.gameStatus.textContent = 'Connected. Loading the map…';
+      els.gameStatus.dataset.kind = '';
+      if (!me.game.connected) setGameState(me.game.state === 'playing' ? 'playing' : 'connecting', { connected: true });
+      return;
+    }
+    if (/Host_EndGame|oh noes/i.test(text) ||
+        (/disconnect|connection lost|timed out|server is full|banned/i.test(text) && !/websocket closure/i.test(text))) {
+      disconnected(text);
+      return;
+    }
+    if (me.game.state === 'playing') return;
+    // Fallback spawn signal. The first player into an empty server only gets
+    // the restart line when a restart was left pending by the last match (NZP
+    // queues it when the last player leaves, and it runs once the world
+    // simulates again); otherwise nothing at all is printed for them. The
+    // CSQC writes ach.dat 0.3-1 s before every spawn, and a pending restart
+    // fires at that spawn, so 3 s after ach.dat with no restart the player is in.
+    if (me.game.connected && !me.game.loadedTimer && /COM_WriteFile: ach\.dat/.test(text)) {
+      me.game.loadedTimer = setTimeout(() => {
+        if (!me.game.disconnected && me.game.state !== 'playing') markPlaying();
+      }, 3000);
+    }
+    // Spawn signals: own join line, the empty-server restart, or the second
+    // banner after "Connected" (the reconnect after that restart).
+    let spawned = text.includes(`${me.name} has joined the game`) || /\[INFO\]: Issuing server restart/.test(text);
+    if (me.game.connected && /-{10,}/.test(text)) {
+      me.game.dashes += 1;
+      if (me.game.dashes >= 2) spawned = true;
+    }
+    if (spawned) markPlaying();
+  }
+
+  function markPlaying() {
+    els.gameStatus.textContent = 'In the game. Click it to play.';
+    els.gameStatus.dataset.kind = '';
+    setGameState('playing');
+  }
+
+  function watchEngineOutput() {
+    // The engine writes its console straight to console.log (not
+    // Module.print), so observe that to follow the connection.
+    const original = console.log.bind(console);
+    console.log = (...args) => { original(...args); try { engineLine(args[0]); } catch { /* never break logging */ } };
+  }
+
+  function gameError(text, loginRequired = false) {
+    els.gameStatus.textContent = text;
+    els.gameStatus.dataset.kind = 'error';
+    if (loginRequired) {
+      const link = el('a', '', 'Sign in, then reload the launcher.');
+      link.href = '/auth/login';
+      els.gameStatus.replaceChildren(document.createTextNode(`${text} `), link);
+    }
+    if (!me.game.disconnected) {
+      me.game.disconnected = true;
+      setGameState('gathering', { connected: false });
+    }
+    els.back.focus();
+  }
+
+  async function startGame(run, release, match) {
+    if (me.game.started) return;
+    me.game.started = true;
+    me.game.state = 'connecting';
+    me.game.disconnected = false;   // a resumed page whose download failed (and was retried) had set it
+    me.game.run = run || '';
+    me.game.release = release;
+    me.game.match = match;
+    const releaseId = me.files.releaseId;
+    const root = releaseRoot(releaseId);
+    document.body.classList.add('in-game');
+    els.game.hidden = false;
+    els.gameStatus.textContent = 'Starting game engine…';
+    els.gameStatus.dataset.kind = '';
+    send('checkin');
+    try {
+      if (!view || view.status.release_id !== releaseId) throw new Error('The game was updated while you waited. Go back to the launcher to download it.');
+      installReleaseCache(releaseId);
+      // The gateway admits only clients whose loaded release matches the
+      // server's. A short tag, because the engine truncates addresses at 63 characters.
+      // ws:// when the page itself is plain HTTP (no proxy); the gateway checks the Origin either way.
+      const scheme = location.protocol === 'https:' ? 'wss' : 'ws';
+      const wsUrl = `${scheme}://${location.host}/socket?r=${await releaseTag(releaseId, view.status)}`;
+      const files = me.files.data;
+      me.files.data = null;   // the engine owns them now
+      const Module = {
+        canvas: els.canvas,
+        files,
+        // Setting arguments prevents the upstream engine from reading URL
+        // search/hash values for commands or a manifest.
+        arguments: ['+name', me.name, '+connect', wsUrl],
+        locateFile(path) { return root + path; },
+        print(text) { if (typeof text === 'string') console.log(text); },
+        printErr(text) { if (typeof text === 'string') console.warn(text); },
+        setStatus(text) {
+          if (typeof text === 'string' && text.trim() && !me.game.disconnected) els.gameStatus.textContent = text.slice(0, 220);
+        },
+        onRuntimeInitialized() {
+          els.gameStatus.textContent = 'Game loaded. Connecting to the co-op server…';
+          els.canvas.focus();
+        },
+        onAbort(reason) { gameError(`The game engine stopped: ${firstText(reason) || 'initialization failed'}`); },
+        monitorRunDependencies(left) {
+          if (left > 0) els.gameStatus.textContent = `Preparing game engine (${left} downloads remaining)…`;
+        }
+      };
+      window.Module = Module;
+      watchEngineOutput();
+      trackEngine();
+      const script = document.createElement('script');
+      script.src = `${root}ftewebgl.js`;
+      script.async = true;
+      script.onerror = () => gameError(`Could not load the game engine for release ${releaseId}. Go back to the launcher and retry.`);
+      document.head.append(script);
+    } catch (error) {
+      gameError(error.message || 'The game could not be started.', Boolean(error.loginRequired));
+    }
+  }
+
+  // ----- rendering -------------------------------------------------------------
+  function apply() {
+    if (!view) return;
+    const you = view.lobby.you;
+    if (view.status.release_id && me.token && me.files.state === 'idle') download(view.status.release_id);
+    // A new release while this page's engine is spent: reload now, as a fresh arrival, to download it while gathering.
+    if (me.game.spent && view.status.release_id && view.status.release_id !== me.files.releaseId) {
+      leavingOnPurpose = true;
+      location.reload();
+      return;
+    }
+    // Released into a match while this page's engine is spent (after a Game Over): reload and start it there.
+    if (you && you.go && me.game.spent && !pendingGameOver) { resumeInFreshPage(); return; }
+    // Reloaded for a match that has since gone (countdown cancelled, sent back): just gathering.
+    if (me.game.state === 'resuming' && !(you && you.go)) me.game.state = 'gathering';
+    // Reloaded for a match but the game files failed: leave it (the lobby ignores "resuming", so say so).
+    if (me.game.state === 'resuming' && me.files.state === 'failed') { me.game.state = 'gathering'; me.game.disconnected = true; send('checkin'); }
+    if (you && you.go && !me.game.started && me.files.state === 'done') startGame(you.run, you.release, you.match);
+    // Game Over ended the match while this browser hadn't seen it (still loading).
+    // An engine that is up is stopped in place; one still starting can't be, so that page reloads (a fresh arrival).
+    if (you && you.ended && me.game.started && !me.game.over && !me.game.spent) {
+      if (me.game.connected || me.game.state === 'playing') {
+        // Its own Game Over line hasn't come yet: still show the result for the usual time.
+        if (!me.game.leaving) {
+          me.game.leaving = true;
+          els.gameStatus.textContent = 'Game over. Back to the lobby in a moment…';
+          els.gameStatus.dataset.kind = '';
+          setTimeout(leaveToLobby, GAME_OVER_SHOWN);
+        }
+        render();
+        return;
+      }
+      leavingOnPurpose = true;
+      location.reload();
+      return;
+    }
+    render();
+  }
+
+  function statusText(m) {
+    if (m.phase === 'playing') return ['Playing', 'st-playing'];
+    if (m.phase === 'connecting') return ['Joining…', 'st-joining pulse'];
+    if (m.phase === 'line') return [m.pos ? `Joining… #${m.pos}` : 'Joining…', 'st-joining pulse'];
+    if (m.files === 'failed') return ['Download failed', 'st-bad'];
+    if (m.ready) return ['✓ Ready', 'st-ready'];
+    return ['Not ready', 'st-wait'];
+  }
+
+  function rosterRow(m) {
+    const li = el('li');
+    const who = el('span', m.you ? 'who me' : 'who', m.name);
+    if (m.host) who.append(el('span', 'tag', 'HOST'));
+    if (m.you) who.append(el('span', 'you', '(you)'));
+    const [text, cls] = statusText(m);
+    li.append(who, el('span', `st ${cls}`, text));
+    if (m.phase === 'gathering' && m.files === 'downloading' && m.progress < 100) {
+      const bar = el('div', 'bar');
+      const fill = el('i');
+      fill.style.width = `${m.progress}%`;
+      bar.append(fill);
+      li.append(bar);
+    }
+    return li;
+  }
+
+  function renderRoster(lobby) {
+    const nodes = [];
+    const members = lobby.members;
+    if (!members.length && !lobby.outside.length) {
+      nodes.push(el('p', 'roster-empty', 'Nobody is here yet.'));
+    } else if (lobby.match_running) {
+      const inMatch = members.filter((m) => m.phase !== 'gathering');
+      const gathering = members.filter((m) => m.phase === 'gathering');
+      nodes.push(el('p', 'roster-group', `IN THE MATCH · ${inMatch.length + lobby.outside.length}`));
+      const list = el('ul', 'roster-list');
+      inMatch.forEach((m) => list.append(rosterRow(m)));
+      lobby.outside.forEach((name) => {
+        const li = el('li');
+        const who = el('span', 'who', name);
+        who.append(el('span', 'you', '(not in lobby)'));
+        li.append(who, el('span', 'st st-playing', 'Playing'));
+        list.append(li);
+      });
+      nodes.push(list);
+      if (gathering.length) {
+        nodes.push(el('p', 'roster-group', `GATHERING · ${gathering.length}`));
+        const g = el('ul', 'roster-list');
+        gathering.forEach((m) => g.append(rosterRow(m)));
+        nodes.push(g);
+      }
+    } else {
+      const list = el('ul', 'roster-list');
+      members.forEach((m) => list.append(rosterRow(m)));
+      nodes.push(list);
+    }
+    els.roster.replaceChildren(...nodes);
+  }
+
+  // ----- the last-match card ----------------------------------------------------
+  function matchLength(seconds) {
+    if (typeof seconds !== 'number') return '';
+    const m = Math.floor(seconds / 60);
+    return `${m}:${String(seconds % 60).padStart(2, '0')}`;
+  }
+
+  function renderCard(card, you) {
+    if (!card) { els.matchCard.hidden = true; return; }
+    const hiddenKey = card.id || `${card.kind}:${card.round}:${card.length}`;
+    const hidden = storage.get('sessionStorage', CARD_KEY) === hiddenKey;
+    const head = el('div', 'match-card-head');
+    const titles = el('div');
+    titles.append(el('p', 'section-label', `${card.kind === 'escaped' ? 'ESCAPED' : 'GAME OVER'} AT ROUND ${card.round}`));
+    const sub = [card.map, matchLength(card.length)].filter(Boolean).join(' · ');
+    if (sub && !hidden) titles.append(el('p', 'match-card-sub', sub));
+    const toggle = el('button', 'text-button', hidden ? 'Show' : 'Hide');
+    toggle.type = 'button';
+    toggle.setAttribute('aria-expanded', String(!hidden));
+    toggle.id = 'match-card-toggle';
+    toggle.addEventListener('click', () => {
+      if (hidden) storage.remove('sessionStorage', CARD_KEY); else storage.set('sessionStorage', CARD_KEY, hiddenKey);
+      render();
+      const again = $('match-card-toggle');
+      if (again) again.focus();
+    });
+    head.append(titles, toggle);
+    const nodes = [head];
+    if (!hidden && card.players.length) {
+      const table = el('table', 'match-table');
+      const tr = el('tr');
+      ['Player', 'Rounds', 'Kills', 'Downs', 'Revives', 'Points'].forEach((h) => tr.append(el('th', '', h)));
+      const thead = el('thead');
+      thead.append(tr);
+      const tbody = el('tbody');
+      const mine = you ? you.name.toLowerCase() : '';
+      card.players.forEach((p) => {
+        const row = el('tr', p.name.toLowerCase() === mine ? 'me' : '');
+        row.append(el('td', 'who', p.name));
+        ['rounds', 'kills', 'downs', 'revives', 'points'].forEach((k) => row.append(el('td', '', String(p[k]))));
+        tbody.append(row);
+      });
+      table.append(thead, tbody);
+      nodes.push(table);
+    }
+    const refocus = document.activeElement && document.activeElement.id === 'match-card-toggle';
+    els.matchCard.replaceChildren(...nodes);
+    if (refocus) toggle.focus();
+    els.matchCard.dataset.hidden = String(hidden);
+    els.matchCard.hidden = false;
+  }
+
+  function renderFiles() {
+    const you = view && view.lobby.you;
+    const f = me.files;
+    const showLine = you && you.phase === 'gathering' && !you.autojoin && f.state === 'downloading';
+    els.myFiles.hidden = !showLine;
+    if (showLine) els.myFiles.textContent = `Your game files: ${Math.floor(f.pct)}%. You can press Ready now.`;
+    if (you && you.autojoin && f.state === 'downloading') {
+      els.panelText.textContent = `Game files ${Math.floor(f.pct)}%`;
+      els.panelBarFill.style.width = `${f.pct}%`;
+    }
+  }
+
+  function button(label, op, { cls = '', disabled = false, onClick = null } = {}) {
+    const b = el('button', `btn ${cls}`.trim(), label);
+    b.type = 'button';
+    b.disabled = disabled;
+    b.addEventListener('click', onClick || (() => { b.disabled = true; clearMessage(); send(op); }));
+    return b;
+  }
+
+  function panel(title, text, barPct = null) {
+    els.panel.hidden = false;
+    els.panelTitle.textContent = title;
+    els.panelText.textContent = text;
+    els.panelBar.hidden = barPct === null;
+    if (barPct !== null) els.panelBarFill.style.width = `${barPct}%`;
+  }
+
+  function setBanner(state, text) {
+    els.banner.hidden = !text;
+    if (text) { els.banner.dataset.state = state; els.bannerText.textContent = text; }
+  }
+
+  function serverBannerText(status) {
+    switch (status.state) {
+      case 'ready': return '';
+      case 'starting': return 'The game server is starting. You can still get ready; the countdown begins by itself once it’s up.';
+      case 'stopping': return 'The game server is shutting down.';
+      case 'stopped': return 'The game server is offline right now. You can still get ready.';
+      default: {
+        const reason = firstText(status.error, status.message, status.reason);
+        return reason ? `The game server could not start: ${reason}` : 'The game server could not start. The owner may need to review the server logs.';
+      }
+    }
+  }
+
+  function renderMap(map, running) {
+    const show = map && map.image;
+    els.mapArt.hidden = !show;
+    els.nightArt.hidden = Boolean(show);
+    if (!show) return;
+    const src = `/api/lobby/map/${encodeURIComponent(map.name)}.png`;
+    if (els.mapImage.getAttribute('src') !== src) els.mapImage.src = src;
+    els.mapLabel.textContent = running ? 'NOW PLAYING' : 'NEXT MATCH';
+    els.mapTitle.textContent = map.title;
+    els.mapAuthor.textContent = map.author ? `by ${map.author}` : '';
+  }
+
+  function tickCountdown() {
+    const left = Math.max(0, (countdownEnd - performance.now()) / 1000);
+    const total = (view && view.lobby.countdown_total) || 5;
+    els.countbarFill.style.width = `${Math.min(100, left / total * 100)}%`;
+    if (view && view.lobby.countdown !== null) els.title.textContent = `Starting in ${Math.max(1, Math.ceil(left))}`;
+  }
+
+  function render() {
+    if (!view) return;
+    const { lobby, status } = view;
+    const you = lobby.you || null;
+    const [stateLabel, stateKind] = serverWords[status.state] || serverWords.failed;
+    els.stateLabel.textContent = stateLabel;
+    els.state.dataset.state = stateKind;
+    els.label.textContent = `LOBBY · ${lobby.members.length} HERE`;
+    els.release.textContent = status.release_id ? `Client release ${status.release_id}` : '';
+    const inLine = you && you.phase === 'line';
+    renderMap(view.map, lobby.match_running || inLine || (you && you.autojoin));
+
+    // Before joining: the name form, with the roster already visible below it.
+    els.form.hidden = Boolean(you);
+    els.join.disabled = me.joining;
+    els.panel.hidden = true;
+    els.actions.replaceChildren();
+
+    // The server banner (state, waiting for the server, countdown called off).
+    let bannerText = lobby.notice || serverBannerText(status);
+    if (lobby.waiting_for_server) bannerText = 'Everyone’s ready, waiting for the server. The countdown begins by itself once it’s up.';
+    setBanner(status.state === 'stopped' ? 'stopped' : status.state, bannerText);
+
+    renderRoster(lobby);
+    renderCard(lobby.last_match, you);
+
+    // The countdown bar.
+    clearInterval(countdownTimer);
+    if (lobby.countdown !== null && lobby.countdown !== undefined) {
+      countdownEnd = performance.now() + lobby.countdown * 1000;
+      els.countbar.hidden = false;
+      tickCountdown();
+      countdownTimer = setInterval(tickCountdown, 200);
+    } else {
+      els.countbar.hidden = true;
+    }
+
+    if (!you) {
+      els.title.textContent = 'Join the lobby';
+      renderFiles();
+      return;
+    }
+
+    const f = me.files;
+    const actions = [];
+    let title = 'Gathering';
+    if (f.state === 'failed' && you.phase === 'gathering') {
+      title = 'Download failed';
+      message(`Download failed: ${f.error}`, 'error', Boolean(f.loginRequired));
+      actions.push(button('Retry download ↻', null, { onClick: () => { clearMessage(); me.files.state = 'idle'; download(status.release_id); } }));
+    } else if (inLine) {
+      const ahead = you.ahead;
+      if (you.index === 0) {
+        title = (you.via !== 'release' && ahead) ? `Joining after ${ahead}…` : 'You’re next';
+        let text = ahead ? `${ahead} is connecting. You go in after them.` : 'Connecting you in a moment.';
+        if (you.ahead_first) text = you.first_wait >= 5 ? `Still waiting for ${ahead} to load… (${you.first_wait} s)` : `${ahead} is loading the map.`;
+        if (you.via !== 'release' && ahead) text = `A match is starting. You’ll connect once ${ahead} is in.`;
+        panel(title, text);
+      } else {
+        title = `You’re ${ordinal(you.pos)} in line`;
+        panel(title, ahead ? `${ahead} goes in before you.` : 'You’ll connect when it’s your turn.');
+      }
+      actions.push(button('Don’t join', 'dontjoin', { cls: 'ghost' }));
+    } else if (you.autojoin) {
+      title = 'Match started';
+      panel('You’ll join when your download finishes', `Game files ${Math.floor(f.pct)}%`, f.pct);
+      actions.push(button('✓ Ready (cancel join)', 'unready', { cls: 'on' }));
+    } else if (you.go) {
+      title = 'Joining the match…';
+    } else if (lobby.match_running) {
+      title = 'Match in progress';
+      const playing = lobby.playing;
+      const mapTitle = (view.map && view.map.title) || status.map_title || 'The match';
+      panel(lobby.full ? 'Match full' : 'Match in progress', `${mapTitle} · ${playing}/${lobby.max_players} playing`);
+      if (lobby.full) actions.push(button('Match full', 'dropin', { disabled: true }));
+      else actions.push(button(f.state === 'done' ? 'Drop in →' : 'Drop in (downloading…)', 'dropin', { disabled: f.state !== 'done' }));
+    } else {
+      if (lobby.countdown !== null && lobby.countdown !== undefined) title = `Starting in ${Math.max(1, Math.ceil(lobby.countdown))}`;
+      else if (lobby.waiting_for_server) title = 'Waiting for the server';
+      actions.push(you.ready
+        ? button('✓ Ready', 'unready', { cls: 'on' })
+        : button('Ready', 'ready'));
+      if (you.host) actions.push(button('Start now', 'start', { cls: 'ghost', disabled: status.state !== 'ready' }));
+    }
+    els.title.textContent = title;
+    els.actions.replaceChildren(...actions);
+    if (f.state !== 'failed' && els.message.dataset.kind === 'error' && /^Download failed/.test(els.message.textContent)) clearMessage();
+    renderFiles();
+  }
+
+  // ----- wiring ------------------------------------------------------------------
+  els.form.addEventListener('submit', (event) => {
+    event.preventDefault();
+    const name = validateName(els.name.value);
+    if (!name) {
+      showNameError('Use 2–20 letters, numbers, spaces, _ or -.');
+      els.name.focus();
+      return;
+    }
+    showNameError('');
+    clearMessage();
+    storage.set('localStorage', NAME_KEY, name);
+    me.name = name;
+    me.fresh = true;
+    me.joining = true;
+    els.join.disabled = true;
+    send('join');
+  });
+  els.name.addEventListener('input', () => { if (els.nameError.textContent) showNameError(''); });
+  els.back.addEventListener('click', () => { leavingOnPurpose = true; location.reload(); });
+
+  // ----- game window: fill the browser window, or real full screen -----------
+  // The engine sizes its canvas only from window "resize" events, so announce
+  // every layout change as one.
+  const fullscreenElement = () => document.fullscreenElement || document.webkitFullscreenElement || null;
+  function relayoutGame() { requestAnimationFrame(() => window.dispatchEvent(new Event('resize'))); }
+
+  function setFill(on) {
+    if (!on && fullscreenElement()) exitFullscreen();
+    if (els.game.classList.contains('fill') === on) return;
+    els.game.classList.toggle('fill', on);
+    document.body.classList.toggle('game-fill', on);
+    els.fill.textContent = on ? 'Shrink' : 'Fill window';
+    relayoutGame();
+  }
+
+  function exitFullscreen() {
+    const exit = document.exitFullscreen || document.webkitExitFullscreen;
+    try { Promise.resolve(exit && exit.call(document)).catch(() => {}).finally(() => els.canvas.focus()); } catch { /* already out */ }
+  }
+
+  function toggleFullscreen() {
+    if (fullscreenElement()) { exitFullscreen(); return; }
+    setFill(true);
+    const request = els.game.requestFullscreen || els.game.webkitRequestFullscreen;
+    try {
+      Promise.resolve(request.call(els.game, { navigationUI: 'hide' }))
+        .catch(() => {}).finally(() => els.canvas.focus());
+    } catch { els.canvas.focus(); }
+  }
+
+  function fullscreenChanged() {
+    const on = Boolean(fullscreenElement());
+    els.fullscreen.textContent = on ? 'Exit full screen' : 'Full screen';
+    if (on) setFill(true);
+    relayoutGame();
+  }
+
+  els.fullscreen.hidden = !(document.fullscreenEnabled || document.webkitFullscreenEnabled);
+  els.fullscreen.addEventListener('click', toggleFullscreen);
+  // The engine cancels mousedown, so focus would stay on a clicked button.
+  els.fill.addEventListener('click', () => { setFill(!els.game.classList.contains('fill')); els.canvas.focus(); });
+  els.canvas.addEventListener('pointerdown', () => { setFill(true); els.canvas.focus(); });
+  document.addEventListener('fullscreenchange', fullscreenChanged);
+  document.addEventListener('webkitfullscreenchange', fullscreenChanged);
+  // Hide the controls while the mouse is captured; Escape brings them back.
+  document.addEventListener('pointerlockchange', () => {
+    els.game.classList.toggle('locked', document.pointerLockElement === els.canvas);
+  });
+
+  // A reload ("Back to launcher") keeps this tab's place in the lobby; the
+  // first check-in says so (fresh), which clears Ready.
+  try {
+    const saved = JSON.parse(storage.get('sessionStorage', SESSION_KEY) || 'null');
+    if (saved && typeof saved.token === 'string' && validateName(saved.name || '')) {
+      me.token = saved.token;
+      me.name = saved.name;
+      if (storage.get('sessionStorage', RESUME_KEY) === saved.token) {
+        // Reloaded to start the next match after a Game Over: not a fresh
+        // arrival. The lobby gives the replacement page time to start.
+        me.fresh = false;
+        me.game.state = 'resuming';
+      }
+    }
+  } catch { /* ignore */ }
+  storage.remove('sessionStorage', RESUME_KEY);
+  els.name.value = me.name || storage.get('localStorage', NAME_KEY) || '';
+  send('checkin');
+})();

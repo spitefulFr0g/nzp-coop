@@ -1,0 +1,69 @@
+# NZP Co-op
+
+A private, browser-played Nazi Zombies: Portable co-op server for a group of friends, reached through a password-protected launcher page.
+
+## Language
+
+**Lobby**:
+Everyone with the launcher open, each either gathering for the next match or in the match that's running. Going into a match doesn't take a player out of the lobby or cost them their place in it.
+_Avoid_: Queue, waiting list, pregame
+
+**Match**:
+One stretch of play on the game server, from the first player spawning on an empty server until Game Over or the last player leaving.
+_Avoid_: Game, session, round
+
+**Game Over**:
+The moment every player in the match is down, or the players reach the map's ending. It ends the match, and its players go back to the lobby.
+_Avoid_: Match end, wipe, death
+
+**Down**:
+A player knocked to the ground by zombies; a teammate can revive them until they bleed out.
+_Avoid_: Death, knocked out, dead
+
+**Bleed out**:
+A down player not revived in time; they sit out the rest of the round and come back at the start of the next one.
+_Avoid_: Death, respawn
+
+**Host**:
+The player who has been in the lobby longest; when they leave, the next-longest becomes host.
+_Avoid_: Owner, leader, admin
+
+**Ready**:
+A lobby player who has said they're set to start; their game files may still be downloading.
+_Avoid_: Loaded, waiting
+
+**Countdown**:
+The short wait after the lobby decides to start a match and before its Ready players connect. Everyone being Ready or the host's Start now begins it, and it is called off if anyone stops being Ready or the game server stops being up.
+_Avoid_: Timer, pregame
+
+**Drop in**:
+Joining a match that's already running.
+_Avoid_: Late join, rejoin, spectate
+
+**Join line**:
+The order in which lobby players connect to the game server, one at a time. When a match starts, the first player goes in alone and the rest follow once they're in; anyone dropping in meanwhile waits their turn.
+_Avoid_: Queue, waiting list, stagger
+
+**Owner**:
+The person who runs the server and controls it from the owner panel (start, stop, map choice, password).
+_Avoid_: Admin, host
+
+**Owner panel**:
+The owner's page, on its own port, where the owner signs in with the owner password to start, stop and restart the game, choose the map and manage the player password.
+_Avoid_: Admin page, dashboard, control panel
+
+**Player password**:
+The one shared password every player signs in with. The owner can show it, copy it and rotate it.
+_Avoid_: Access code, invite, key
+
+**Rotate**:
+Replace the player password with a new one, which signs every player out and restarts a running game.
+_Avoid_: Reset, regenerate, revoke
+
+**Release**:
+One exact set of game files (browser engine, game content, server and server game code), named by its release id. Browsers and the game server always use the same release.
+_Avoid_: Version, build, update
+
+**Origin**:
+An address people type to reach the player site or the owner panel, as scheme, host and port (`http://192.168.1.20:8080`). Only listed origins may sign in or connect to the game.
+_Avoid_: URL, domain, host

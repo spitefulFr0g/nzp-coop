@@ -1,0 +1,12 @@
+.cache/
+.venv/
+__pycache__/
+*.pyc
+.env
+.env.*
+!.env.example
+*.secret
+secrets/
+verification/out/
+verification/lobby-browsers/out/
+verification/lobby-browsers/profiles/
