@@ -1,19 +1,14 @@
 // Owner panel: "Copy password" button. Served from the panel's own origin
 // (CSP script-src 'self'); no inline script. Before reveal, the password is
 // fetched through the same owner + Origin + CSRF protected POST as "Show
-// password" and is never inserted into the page. After reveal, the visible
-// text is copied.
+// password". Plain HTTP uses a temporary field, removed immediately after
+// copying. After reveal, the visible text is copied.
 (() => {
   'use strict';
   const button = document.getElementById('copy-password');
   const note = document.getElementById('copy-status');
   if (!button || !note) return;
-  // The Clipboard API only exists in secure contexts (HTTPS or localhost). On a
-  // plain-HTTP panel address, say so instead of offering a button that fails.
-  if (!window.isSecureContext || !navigator.clipboard) {
-    note.textContent = 'Copy needs HTTPS or localhost here; use Show password.';
-    return;
-  }
+  const clipboard = window.isSecureContext && navigator.clipboard;
   const shown = document.getElementById('password-value');
   const csrf = document.querySelector('input[name="csrf_token"]')?.value || '';
 
@@ -34,15 +29,28 @@
     button.disabled = true;
     note.textContent = 'Copying…';
     try {
-      if (shown) {
-        await navigator.clipboard.writeText(shown.textContent);
-      } else if (window.ClipboardItem && navigator.clipboard.write) {
+      if (!clipboard) {
+        // The Clipboard API is unavailable on plain HTTP owner-panel origins.
+        const text = shown ? shown.textContent : await fetchPassword();
+        const field = document.createElement('textarea');
+        field.value = text;
+        field.setAttribute('readonly', '');
+        document.body.appendChild(field);
+        try {
+          field.select();
+          if (!document.execCommand('copy')) throw new Error('copy refused');
+        } finally {
+          field.remove();
+        }
+      } else if (shown) {
+        await clipboard.writeText(shown.textContent);
+      } else if (window.ClipboardItem && clipboard.write) {
         // Hand the clipboard a promise so the copy still counts as part of
         // the click while the password is being fetched (Safari requires it).
         const blob = fetchPassword().then((text) => new Blob([text], { type: 'text/plain' }));
-        await navigator.clipboard.write([new ClipboardItem({ 'text/plain': blob })]);
+        await clipboard.write([new ClipboardItem({ 'text/plain': blob })]);
       } else {
-        await navigator.clipboard.writeText(await fetchPassword());
+        await clipboard.writeText(await fetchPassword());
       }
       note.textContent = 'Copied to clipboard.';
     } catch (error) {
