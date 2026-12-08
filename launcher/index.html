@@ -1,9 +1,9 @@
 <!doctype html>
-<html lang="en" data-theme="dust">
+<html lang="en" data-theme="dispatch">
   <head>
     <meta charset="utf-8">
     <meta name="viewport" content="width=device-width, initial-scale=1">
-    <meta name="theme-color" content="#14130e">
+    <meta name="theme-color" content="#1d201a">
     <title>NZP · Co-op</title>
     <link rel="stylesheet" href="/launcher/style.css">
     <script src="/launcher/launcher.js" defer></script>
@@ -12,38 +12,25 @@
     <main class="page-shell">
       <header class="topbar">
         <a class="brand" href="/" aria-label="NZP home">
-          <span class="brand-mark" aria-hidden="true">N</span>
-          <span class="brand-copy"><strong>NZP</strong><small>CO-OP SERVER</small></span>
+          <span class="dispatch-brand"><strong>NZ:P</strong><small>Online co-op</small></span>
         </a>
-        <div class="theme-picker">
-          <label class="theme-label" for="theme-select">Theme</label>
-          <select id="theme-select" name="theme" autocomplete="off">
-            <option value="dust">Dust Grid</option>
-            <option value="optic">Night Optic</option>
-            <option value="dossier">Dossier</option>
-            <option value="signal">Signal Room</option>
-            <option value="briefing">Cold Briefing</option>
-          </select>
+        <div class="server-state" id="server-state" data-state="checking" role="status" aria-live="polite">
+          <span class="state-dot" aria-hidden="true"></span>
+          <span id="state-label">Checking server</span>
         </div>
-        <a class="account-link" href="/auth/login">Sign out <span aria-hidden="true">↗</span></a>
       </header>
 
       <section class="hero" aria-labelledby="page-title">
-        <div class="hero-copy">
-          <p class="eyebrow" aria-hidden="true"><span class="eyebrow-line"></span></p>
-          <h1 id="page-title">The night<br><em>isn’t over.</em></h1>
-          <p class="intro">Load in with your crew. Hold the line, share the round, and see how long you last.</p>
+        <h1 id="page-title"><span class="dispatch-title">Survival Lobby</span><span class="dispatch-kind">Private match</span></h1>
 
-          <section class="launch-card" id="lobby-card" aria-labelledby="launch-title">
+        <section class="launch-card" id="lobby-card" aria-labelledby="launch-title">
+          <div class="lobby-overview">
+            <h2 class="dispatch-heading">Lobby controls</h2>
             <div class="countbar" id="countbar" hidden><i id="countbar-fill"></i></div>
             <div class="card-heading">
               <div>
                 <p class="section-label" id="lobby-label">LOBBY</p>
                 <h2 id="launch-title">Join the lobby</h2>
-              </div>
-              <div class="server-state" id="server-state" data-state="checking" role="status" aria-live="polite">
-                <span class="state-dot" aria-hidden="true"></span>
-                <span id="state-label">Checking server</span>
               </div>
             </div>
 
@@ -62,8 +49,8 @@
             <div class="banner" id="banner" data-state="starting" role="status" aria-live="polite" hidden>
               <span class="state-dot" aria-hidden="true"></span><span id="banner-text"></span>
             </div>
-            <div class="roster" id="roster" aria-label="Players in the lobby"></div>
-            <section class="match-card" id="match-card" aria-label="Last match" hidden></section>
+          </div>
+          <div class="lobby-controls">
             <p class="field-hint" id="my-files" hidden></p>
             <div class="lobby-panel" id="panel" role="status" aria-live="polite" hidden>
               <strong id="panel-title"></strong><span id="panel-text"></span>
@@ -71,9 +58,24 @@
             </div>
             <div class="message-box" id="launch-message" role="status" aria-live="polite" hidden></div>
             <div class="lobby-actions" id="actions"></div>
+            <nav class="dispatch-menu" aria-label="Lobby information">
+              <a href="#squad-title">Squad details <span aria-hidden="true">›</span></a>
+              <a href="#last-match-title">Last match <span aria-hidden="true">›</span></a>
+            </nav>
             <p class="release-note" id="release-note">Checking the game server…</p>
-          </section>
-        </div>
+          </div>
+          <div class="lobby-roster">
+            <h2 class="dispatch-heading" id="squad-title" tabindex="-1">Squad roster <span id="dispatch-capacity"></span></h2>
+            <div class="roster" id="roster" aria-label="Players in the lobby"></div>
+            <ul class="roster-list" id="dispatch-open-slots" aria-label="Open player slots"></ul>
+            <div class="dispatch-launch"><span id="dispatch-ready"></span><div id="dispatch-start"></div></div>
+            <div class="dispatch-last-match">
+              <h2 id="last-match-title" class="dispatch-heading" tabindex="-1">Last match</h2>
+              <section class="match-card" id="match-card" aria-label="Last match" hidden></section>
+              <p class="dispatch-no-match">No match played yet.</p>
+            </div>
+          </div>
+        </section>
 
         <div class="hero-art" id="night-art" aria-hidden="true">
           <div class="moon"></div>
@@ -105,8 +107,9 @@
       </section>
 
       <footer class="footer">
-        <span>NAZI ZOMBIES: PORTABLE</span><span class="footer-divider">/</span><span>COMMUNITY CO-OP</span>
+        <span class="dispatch-hints"><kbd>↵</kbd> Activate <kbd>Tab</kbd> Navigate</span>
         <a href="https://github.com/nzp-team/nzportable" target="_blank" rel="noopener noreferrer">About NZP <span aria-hidden="true">↗</span></a>
+        <a class="account-link" href="/auth/login">Sign out <span aria-hidden="true">↗</span></a>
       </footer>
     </main>
   </body>

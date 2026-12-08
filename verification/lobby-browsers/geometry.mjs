@@ -6,7 +6,7 @@
 //   - the decorative art (map picture or night art) stays inside the viewport;
 //   - every line of the map caption (label, title, author) is 8px clear of the viewport edges,
 //     inside the art box and its clip-path, not cut by its own box, and does not
-//     touch the tagline, the page title or the top bar.
+//     touch the page title or the top bar.
 export async function measure(page) {
   return page.evaluate(async () => {
     await document.fonts.ready;
@@ -27,14 +27,13 @@ export async function measure(page) {
     return {
       viewport: { width: innerWidth, height: innerHeight, clientWidth: vw, scrollX, scrollY },
       scrollWidth: document.documentElement.scrollWidth, bodyScrollWidth: document.body.scrollWidth,
-      fonts: { status: document.fonts.status, families: [...new Set(['h1', '#map-title', '.eyebrow'].map((s) => getComputedStyle(document.querySelector(s)).fontFamily))] },
+      fonts: { status: document.fonts.status, families: [...new Set(['h1', '#map-title'].map((s) => getComputedStyle(document.querySelector(s)).fontFamily))] },
       art: art ? { id: art.id, rect: box(art.getBoundingClientRect()), clip } : null,
       caption: art && art.id === 'map-art' ? parts.map((n) => ({
         id: n.id, text: n.textContent, rects: textRects(n),
         overflow: n.textContent ? n.scrollWidth - n.clientWidth : 0
       })) : [],
       avoid: {
-        tagline: textRects(document.querySelector('.eyebrow')),
         title: textRects(document.querySelector('#page-title')),
         topbar: [box(document.querySelector('.topbar').getBoundingClientRect())]
       },

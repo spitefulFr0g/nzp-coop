@@ -76,6 +76,7 @@ http {{
         # failed check answers 401 (JSON) or redirects to sign-in, never HTML.
         location = / {{ auth_request /_auth_check; error_page 401 = @nzp_login; root {launcher_root}; try_files /index.html =404; }}
         location = /launcher/style.css {{ auth_request /_auth_check; alias {launcher_root}/style.css; }}
+        location = /launcher/dispatch-yard.png {{ auth_request /_auth_check; alias {launcher_root}/dispatch-yard.png; }}
         location = /launcher/launcher.js {{ auth_request /_auth_check; alias {launcher_root}/launcher.js; }}
         location ~ ^/releases/([A-Za-z0-9][A-Za-z0-9._-]*)/(ftewebgl\\.js|ftewebgl\\.wasm|default\\.fmf|nzp/game\\.pk3|nzp/progs\\.pk3|nzportable\\.ico)$ {{
             auth_request /_auth_check;

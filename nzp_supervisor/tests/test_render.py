@@ -90,7 +90,7 @@ class NginxTests(unittest.TestCase):
 
     def test_launcher_and_release_files_require_a_session(self):
         player = blocks(self.render())["8080"]
-        for location in ("location = / ", "location = /launcher/launcher.js", "location ~ ^/releases/"):
+        for location in ("location = / ", "location = /launcher/launcher.js", "location = /launcher/dispatch-yard.png", "location ~ ^/releases/"):
             start = player.index(location)
             self.assertIn("auth_request /_auth_check;", player[start:player.index("}", start)])
         self.assertIn("/opt/nzp/releases/$1/client/$2", player)

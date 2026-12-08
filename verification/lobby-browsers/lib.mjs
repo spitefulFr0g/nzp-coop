@@ -90,7 +90,7 @@ export class Client {
         files: vis('#my-files') ? txt('#my-files') : '',
         panel: vis('#panel') ? `${txt('#panel-title')} | ${txt('#panel-text')}` : '',
         message: vis('#launch-message') ? txt('#launch-message') : '',
-        actions: [...document.querySelectorAll('#actions button')].map((b) => b.textContent.trim() + (b.disabled ? ' [disabled]' : '')),
+        actions: [...document.querySelectorAll('#actions button'), ...document.querySelectorAll('#dispatch-start button')].map((b) => b.textContent.trim() + (b.disabled ? ' [disabled]' : '')),
         countbar: vis('#countbar'), map: vis('#map-art') ? `${txt('#map-label')} ${txt('#map-title')} ${txt('#map-author')}` : 'night-art',
         inGame: document.body.classList.contains('in-game'), game: txt('#game-status')
       };
@@ -98,7 +98,7 @@ export class Client {
   }
 
   async click(label) {
-    const buttons = this.page.locator('#actions button', { hasText: label });
+    const buttons = this.page.locator('#actions button, #dispatch-start button', { hasText: label });
     await buttons.first().click();
   }
 

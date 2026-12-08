@@ -15,6 +15,7 @@
     banner: $('banner'), bannerText: $('banner-text'), roster: $('roster'), myFiles: $('my-files'),
     panel: $('panel'), panelTitle: $('panel-title'), panelText: $('panel-text'), panelBar: $('panel-bar'), panelBarFill: $('panel-bar-fill'),
     message: $('launch-message'), actions: $('actions'), release: $('release-note'),
+    dispatchOpenSlots: $('dispatch-open-slots'), dispatchStart: $('dispatch-start'), dispatchCapacity: $('dispatch-capacity'), dispatchReady: $('dispatch-ready'),
     nightArt: $('night-art'), mapArt: $('map-art'), mapImage: $('map-image'), mapLabel: $('map-label'), mapTitle: $('map-title'), mapAuthor: $('map-author'),
     game: $('game-view'), gameStatus: $('game-status'), canvas: $('game-canvas'), back: $('back-button'),
     fill: $('fill-button'), fullscreen: $('fullscreen-button'), matchCard: $('match-card')
@@ -109,32 +110,6 @@
   function firstText(...values) {
     for (const value of values) if (typeof value === 'string' && value.trim()) return value.trim().slice(0, 320);
     return '';
-  }
-
-  // ----- theme -------------------------------------------------------------------
-  // Five paint-only looks (style.css, :root[data-theme]). Choosing one sets the <html>
-  // attribute, the browser's theme colour and the stored choice, and nothing else: no
-  // lobby request and no re-render, so a typed name, focus, the roster, a running
-  // countdown and the game carry on untouched. Only a listed name is applied or stored.
-  const THEMES = ['dust', 'optic', 'dossier', 'signal', 'briefing'];
-  const THEME_KEY = 'nzp-theme';
-  const themeSelect = $('theme-select');
-  const themeColour = document.querySelector('meta[name="theme-color"]');
-
-  function applyTheme(name) {
-    const theme = THEMES.includes(name) ? name : THEMES[0];
-    document.documentElement.dataset.theme = theme;
-    if (themeSelect && themeSelect.value !== theme) themeSelect.value = theme;
-    const bg = getComputedStyle(document.documentElement).getPropertyValue('--bg').trim();
-    if (themeColour && bg) themeColour.content = bg;
-    return theme;
-  }
-
-  applyTheme(storage.get('localStorage', THEME_KEY));
-  if (themeSelect) {
-    themeSelect.addEventListener('change', () => {
-      storage.set('localStorage', THEME_KEY, applyTheme(themeSelect.value));
-    });
   }
 
   // ----- talking to the lobby ----------------------------------------------
@@ -884,6 +859,7 @@
     els.join.disabled = me.joining;
     els.panel.hidden = true;
     els.actions.replaceChildren();
+    els.dispatchStart.replaceChildren();
 
     // The server banner (state, waiting for the server, countdown called off).
     let bannerText = lobby.notice || serverBannerText(status);
@@ -891,6 +867,12 @@
     setBanner(status.state === 'stopped' ? 'stopped' : status.state, bannerText);
 
     renderRoster(lobby);
+    els.dispatchCapacity.textContent = lobby.match_running
+      ? `${lobby.playing} / ${lobby.max_players} playing`
+      : `${lobby.members.length} here`;
+    const openSlots = !lobby.match_running && lobby.members.length ? Math.max(0, lobby.max_players - lobby.members.length) : 0;
+    els.dispatchOpenSlots.replaceChildren(...Array.from({ length: openSlots }, () => el('li', '', 'Open slot')));
+    els.dispatchReady.textContent = `${lobby.members.filter((member) => member.ready).length} / ${lobby.members.length} ready`;
     renderCard(lobby.last_match, you);
 
     // The countdown bar.
@@ -947,9 +929,11 @@
       if (lobby.countdown !== null && lobby.countdown !== undefined) title = `Starting in ${Math.max(1, Math.ceil(lobby.countdown))}`;
       else if (lobby.waiting_for_server) title = 'Waiting for the server';
       actions.push(you.ready
-        ? button('✓ Ready', 'unready', { cls: 'on' })
-        : button('Ready', 'ready'));
-      if (you.host) actions.push(button('Start now', 'start', { cls: 'ghost', disabled: status.state !== 'ready' }));
+        ? button('✓ Ready', 'unready', { cls: 'on ready-action' })
+        : button('Ready', 'ready', { cls: 'ready-action' }));
+      if (you.host) {
+        els.dispatchStart.append(button('Start now', 'start', { cls: 'ghost', disabled: status.state !== 'ready' }));
+      }
     }
     els.title.textContent = title;
     els.actions.replaceChildren(...actions);

@@ -319,18 +319,10 @@ class LauncherPageTests(unittest.TestCase):
 
 
 LAUNCHER = Path(__file__).resolve().parents[2] / "launcher"
-# The five prototype themes, in selector order; the first is the default.
-THEMES = [
-    ("dust", "Dust Grid"),
-    ("optic", "Night Optic"),
-    ("dossier", "Dossier"),
-    ("signal", "Signal Room"),
-    ("briefing", "Cold Briefing"),
-]
 THEME_TOKENS = (
     "--scheme", "--bg", "--bg-glow", "--panel", "--panel-glass", "--field", "--ink", "--strong", "--muted",
     "--dim", "--line", "--hair", "--soft", "--accent", "--accent-hover", "--caption-accent", "--accent-ink", "--good", "--good-ink",
-    "--bad", "--warn", "--focus", "--font-display", "--font-body", "--font-mono", "--radius",
+    "--bad", "--warn", "--focus", "--font-display", "--font-body", "--radius",
     "--grain-opacity", "--art-filter", "--art-sky", "--art-glow", "--art-shade",
 )
 # Every id launcher.js, the browser harness (lib.mjs, geometry.mjs, screenshots.mjs) and
@@ -349,15 +341,6 @@ ACTION_LABELS = (
     "'Don’t join'", "'✓ Ready (cancel join)'", "'Retry download ↻'", "'Shrink'", "'Fill window'",
     "'Exit full screen'", "'Full screen'",
 )
-# Properties that move or size a box. Theme rules may only paint (colour, font family,
-# filters, shadows, backgrounds); only their absolutely placed overlays may set these.
-DIMENSIONAL = re.compile(
-    r"^(width|height|(min|max)-(width|height)|margin(-\w+)?|padding(-\w+)?|top|right|bottom|left|inset|position|"
-    r"display|flex(-\w+)?|grid(-[\w-]+)?|gap|row-gap|column-gap|order|float|clip-path|aspect-ratio|font-size|"
-    r"line-height|letter-spacing|word-spacing|text-indent|white-space|border|border-(top|right|bottom|left)|"
-    r"border(-(top|right|bottom|left))?-width|outline-offset|box-sizing|overflow(-[xy])?|zoom|transform|font)$"
-)
-GAME_AND_ART = re.compile(r"\.game-view|\.canvas-wrap|#game-canvas|\.hero-art|\.map-art|#night-art|#map-art|#map-image")
 
 
 def _launcher(name: str) -> str:
@@ -408,31 +391,23 @@ def contrast(a: str, b: str) -> float:
 
 
 class LauncherThemeTests(unittest.TestCase):
-    """Five paint-only launcher themes, chosen with a native select; nothing else changes."""
+    """Theme selection and lobby behavior for the launcher."""
 
     def setUp(self):
         self.html = _launcher("index.html")
         self.css = _launcher("style.css")
         self.js = _launcher("launcher.js")
 
-    def test_the_selector_offers_exactly_the_five_themes_and_the_default_is_first(self):
+    def test_dispatch_is_the_only_presentation(self):
         root = re.search(r"<html\b[^>]*>", self.html).group(0)
-        self.assertIn('data-theme="dust"', root)
-        select = re.search(r'<select id="theme-select"[^>]*>(.*?)</select>', self.html, re.S)
-        self.assertIsNotNone(select, "a native <select id=theme-select>")
-        options = re.findall(r'<option value="([a-z]+)"[^>]*>([^<]+)</option>', select.group(1))
-        self.assertEqual(options, THEMES)
-        self.assertRegex(self.html, r'<label[^>]*for="theme-select"[^>]*>[^<]*Theme')
-
-    def test_the_selector_sits_in_the_header_outside_the_actions_and_any_submit_button(self):
-        header = re.search(r'<header class="topbar">(.*?)</header>', self.html, re.S).group(1)
-        self.assertIn('id="theme-select"', header)
-        self.assertNotRegex(header, r"<button")
-        self.assertEqual(self.html.count('type="submit"'), 1)
+        self.assertIn('data-theme="dispatch"', root)
+        self.assertNotIn('id="theme-select"', self.html)
+        self.assertEqual(set(_theme_tokens(self.css)), {"dispatch"})
+        self.assertNotIn("nzp-theme", self.js)
 
     def test_every_theme_defines_every_token(self):
         tokens = _theme_tokens(self.css)
-        self.assertEqual(sorted(tokens), sorted(t for t, _ in THEMES))
+        self.assertEqual(set(tokens), {"dispatch"})
         for theme, values in tokens.items():
             with self.subTest(theme=theme):
                 self.assertEqual(sorted(set(THEME_TOKENS) - set(values)), [])
@@ -450,25 +425,12 @@ class LauncherThemeTests(unittest.TestCase):
                 for text in ("--ink", "--strong", "--muted"):
                     self.assertGreater(_luminance(values[text]), 0.3, text)
 
-    def test_launcher_js_knows_the_same_themes_and_stores_only_an_allowed_one(self):
-        known = re.search(r"const THEMES = \[([^\]]*)\]", self.js)
-        self.assertIsNotNone(known)
-        self.assertEqual(re.findall(r"'([a-z]+)'", known.group(1)), [t for t, _ in THEMES])
-        self.assertIn("const THEME_KEY = 'nzp-theme'", self.js)
-        theme_code = re.search(r"// ----- theme -+\n(.*?)// ----- ", self.js, re.S)
-        self.assertIsNotNone(theme_code, "the theme code is one marked section")
-        code = theme_code.group(1)
-        self.assertIn("THEMES.includes(", code)
-        # Paint only: the switch never renders, talks to the lobby, or touches the session.
-        for forbidden in ("render(", "send(", "sessionStorage", "NAME_KEY", "SESSION_KEY", "CARD_KEY", "me.", "view"):
-            self.assertNotIn(forbidden, code)
-
     def test_every_id_the_scripts_and_harness_read_is_still_there_once(self):
-        for ident in PARITY_IDS + ("theme-select",):
+        for ident in PARITY_IDS + ("dispatch-start", "dispatch-ready", "dispatch-capacity", "last-match-title"):
             with self.subTest(id=ident):
                 self.assertEqual(len(re.findall(rf'\bid="{ident}"', self.html)), 1)
         self.assertIn("toggle.id = 'match-card-toggle'", self.js)
-        for cls in ('class="topbar"', 'class="eyebrow"', 'class="hero-art"', 'class="map-art"', 'class="lobby-actions"'):
+        for cls in ('class="topbar"', 'class="hero-art"', 'class="map-art"', 'class="lobby-actions"'):
             self.assertIn(cls, self.html)
 
     def test_action_and_game_control_labels_are_unchanged(self):
@@ -485,30 +447,6 @@ class LauncherThemeTests(unittest.TestCase):
         self.assertEqual(re.findall(r'href="(https?://[^"]+)"', self.html), ["https://github.com/nzp-team/nzportable"])
         self.assertNotRegex(self.js, r"https?://")
         self.assertNotRegex(self.html, r"<img [^>]*src=|<style|style=\"|<script>")
-
-    def test_theme_rules_only_paint(self):
-        for selector, decls in _css_rules(self.css):
-            if "data-theme" not in selector or selector.startswith(":root[data-theme"):
-                continue
-            overlay = all(re.search(r"::(before|after)\s*$", s.strip()) for s in selector.split(","))
-            for prop in decls:
-                with self.subTest(selector=selector, prop=prop):
-                    if overlay:
-                        # Decorative overlays are taken out of the flow and never catch the pointer.
-                        self.assertIn(decls.get("position"), ("absolute", "fixed"))
-                        self.assertEqual(decls.get("pointer-events"), "none")
-                    else:
-                        self.assertIsNone(DIMENSIONAL.match(prop), f"{selector} sets {prop}")
-
-    def test_no_theme_changes_the_game_view_or_art_box(self):
-        for selector, decls in _css_rules(self.css):
-            if "data-theme" in selector and GAME_AND_ART.search(selector) and "::" not in selector:
-                with self.subTest(selector=selector):
-                    self.assertEqual([p for p in decls if DIMENSIONAL.match(p)], [])
-
-    def test_only_the_existing_breakpoints(self):
-        media = sorted(set(re.findall(r"@media\s*([^{]+?)\s*\{", self.css)))
-        self.assertEqual(media, ["(max-width: 420px)", "(max-width: 760px)", "(min-width: 1250px)", "(prefers-reduced-motion: reduce)"])
 
     def test_text_colours_come_from_theme_tokens(self):
         for selector, decls in _css_rules(self.css):
@@ -538,155 +476,14 @@ class LauncherThemeTests(unittest.TestCase):
         rules = [(s, d) for s, d in _css_rules(self.css) if ":focus-visible" in s]
         self.assertTrue(any(d.get("outline", "").startswith("3px solid var(--focus)") for _, d in rules))
 
-    def test_the_odd_taglines_are_gone_without_replacement(self):
-        for gone in ("ONE ROOM", "SURVIVE TOGETHER", "NIGHTFALL", "art-caption", "PRIVATE CO-OP LOBBY"):
-            with self.subTest(text=gone):
-                self.assertNotIn(gone, self.html)
-                self.assertNotIn(gone, self.css)
-        eyebrow = re.search(r'<p class="eyebrow"[^>]*>(.*?)</p>', self.html, re.S)
-        self.assertIsNotNone(eyebrow, "geometry.mjs measures .eyebrow, so the empty element stays")
-        self.assertEqual(re.sub(r"<[^>]+>", "", eyebrow.group(1)).strip(), "")
-        # Everything else on the page keeps its words.
-        for kept in ("The night<br><em>isn’t over.</em>", "Load in with your crew. Hold the line, share the round, and see how long you last.",
-                     "CO-OP SERVER", "NAZI ZOMBIES: PORTABLE", "COMMUNITY CO-OP", "NEXT MATCH", "Preparing the game…",
-                     "Click the game to fill the window and capture your mouse. Press Escape to release it."):
-            with self.subTest(text=kept):
-                self.assertIn(kept, self.html)
-
-
-ATMOSPHERE_TOKENS = ("--fog", "--frame", "--active", "--spine", "--spine-at")
-
-
-def _hsl(hex_colour: str) -> tuple:
-    r, g, b = (int(hex_colour.lstrip("#")[i:i + 2], 16) / 255 for i in (0, 2, 4))
-    hi, lo = max(r, g, b), min(r, g, b)
-    light = (hi + lo) / 2
-    if hi == lo:
-        return 0.0, 0.0, light
-    d = hi - lo
-    sat = d / (2 - hi - lo) if light > 0.5 else d / (hi + lo)
-    hue = (60 * ((g - b) / d) % 360) if hi == r else 60 * ((b - r) / d + 2) if hi == g else 60 * ((r - g) / d + 4)
-    return hue, sat, light
-
-
-class LauncherAtmosphereTests(unittest.TestCase):
-    """The second reference's cues as paint only: fog over the existing map art, a quiet
-    frame around the map preview, a restrained vertical spine, one warm active slot,
-    aligned roster slots and a quiet footer, each theme in its own material."""
-
-    def setUp(self):
-        self.css = _launcher("style.css")
-        self.html = _launcher("index.html")
-        self.tokens = _theme_tokens(self.css)
-        self.rules = _css_rules(self.css)
-
-    def _rule(self, selector: str) -> dict:
-        found = [d for s, d in self.rules if s == selector]
-        self.assertTrue(found, f"no rule for {selector}")
-        merged = {}
-        for decls in found:
-            merged.update(decls)
-        return merged
-
-    def test_every_theme_sets_the_atmosphere_tokens_in_its_own_way(self):
-        for theme, values in self.tokens.items():
-            with self.subTest(theme=theme):
-                self.assertEqual(sorted(set(ATMOSPHERE_TOKENS) - set(values)), [])
-                self.assertIn(values["--spine-at"], ("left", "right"))
-        for token in ("--fog", "--frame", "--spine"):
-            with self.subTest(token=token):
-                self.assertEqual(len({v[token] for v in self.tokens.values()}), len(THEMES), f"{token} is the same in two themes")
-
-    def test_the_fog_is_desaturated_and_the_map_art_is_subdued(self):
-        for theme, values in self.tokens.items():
-            with self.subTest(theme=theme):
-                self.assertRegex(values["--fog"], r"^#[0-9a-f]{6}$")
-                _, sat, light = _hsl(values["--fog"])
-                self.assertLessEqual(sat, 0.3, "fog is a grey, not a colour")
-                self.assertGreater(light, 0.5)
-                art = values["--art-filter"]
-                self.assertRegex(art, r"^(grayscale\((0?\.[5-9]\d*|1)\)|saturate\(0?\.[0-6]\d*\))", "the art loses colour first")
-                for amount in re.findall(r"contrast\(([\d.]+)\)", art):
-                    self.assertLessEqual(float(amount), 1.05, "fog lowers contrast, it never adds it")
-        for selector in (".map-art::after", ".hero-art::after"):
-            with self.subTest(selector=selector):
-                self.assertIn("var(--fog)", self._rule(selector).get("background", ""))
-        inline = re.findall(r'url\("data:[^"]*"\)', self.css)
-        self.assertEqual(len(inline), 1, "only the existing grain texture is a picture")
-        self.assertNotIn("url(", re.sub(r'url\("data:[^"]*"\)', "", self.css), "no new pictures: the fog is gradients over the existing art")
-
-    def test_the_map_preview_has_a_quiet_frame_that_never_catches_the_pointer(self):
-        frame = self._rule(".map-art::before")
-        self.assertEqual(frame.get("position"), "absolute")
-        self.assertEqual(frame.get("pointer-events"), "none")
-        self.assertIn("var(--frame)", frame.get("border", ""))
-        self.assertIn("mask-image", frame)
-        for theme, values in self.tokens.items():
-            with self.subTest(theme=theme):
-                self.assertRegex(values["--frame"], r"^#[0-9a-f]{8}$", "the frame is translucent")
-                self.assertLessEqual(int(values["--frame"][7:9], 16), 0x80)
-
-    def test_the_card_has_a_restrained_vertical_spine(self):
-        card = self._rule(".launch-card")
-        self.assertRegex(card.get("background", ""), r"linear-gradient\(180deg, var\(--spine\)[^)]*\) var\(--spine-at\) top / 2px 100% no-repeat")
-        sides = {v["--spine-at"] for v in self.tokens.values()}
-        self.assertEqual(sides, {"left", "right"}, "the spine sits where each theme's own card edge leaves room")
-        for theme, values in self.tokens.items():
-            with self.subTest(theme=theme):
-                self.assertRegex(values["--spine"], r"^#[0-9a-f]{8}$")
-                self.assertLessEqual(int(values["--spine"][7:9], 16), 0x70, "restrained")
-
-    def test_one_warm_highlight_marks_the_active_slot_only(self):
-        for theme, values in self.tokens.items():
-            with self.subTest(theme=theme):
-                hue, sat, _ = _hsl(values["--active"])
-                self.assertTrue(15 <= hue <= 50 and sat >= 0.5, f"--active {values['--active']} is not warm")
-                self.assertGreaterEqual(contrast(values["--active"], values["--panel"]), 3.0)
-        users = [s for s, d in self.rules if any("var(--active)" in v for v in d.values())]
-        self.assertTrue(users, "the active slot uses --active")
-        for selector in users:
-            with self.subTest(selector=selector):
-                self.assertIn(".who.me", selector)
-
-    def test_roster_rows_read_as_aligned_slots_with_tabular_status(self):
-        row = self._rule(".roster-list li")
-        self.assertIn("box-shadow", row, "every slot has its marker in the same column")
-        self.assertIn("background", row)
-        self.assertEqual(self._rule(".roster-list .st").get("font-variant-numeric"), "tabular-nums")
-        me = self._rule(".roster-list li:has(.who.me)")
-        self.assertIn("var(--active)", me.get("box-shadow", ""))
-
-    def test_the_footer_is_quiet(self):
-        footer = self._rule(".footer")
-        self.assertIn("background", footer)
-        self.assertEqual(self._rule(".footer-divider").get("color"), "var(--dim)")
-        self.assertEqual(self._rule(".footer a span").get("color"), "var(--dim)")
-        # The words stay.
-        for kept in ("NAZI ZOMBIES: PORTABLE", "COMMUNITY CO-OP", "About NZP"):
-            self.assertIn(kept, self.html)
-
-    def test_the_map_caption_is_never_inside_a_translucent_group(self):
-        # Opacity on .map-art fades every child with it, the caption too (about 2.6:1 on
-        # phones). The art is dimmed on its own layers instead; layout.mjs measures the result.
-        caption_or_its_box = re.compile(r"(^|[\s>])(\.map-art|#map-art|\.map-caption)(\s+[\w#.-]+)?$")
-        for selector, decls in self.rules:
-            for part in selector.split(","):
-                if caption_or_its_box.search(part.strip()) and "opacity" in decls:
-                    with self.subTest(selector=selector):
-                        self.assertEqual(decls["opacity"], "1", f"{selector} fades the caption")
-        # The art itself stays subdued on phones: a shade of the page colour over the picture.
-        shades = [d.get("box-shadow", "") for s, d in self.rules if s == ".map-art::after"]
-        self.assertTrue(any(re.search(r"inset .*var\(--bg\) 40%", v) for v in shades), shades)
-
-    def test_the_map_caption_has_its_own_opaque_backing(self):
-        # Real map art can be bright right behind the caption. An opaque plate of the page colour
-        # keeps the text at its page contrast whatever the picture (layout.mjs measures it over
-        # white and yellow fixtures). Paint only: a background and a shadow, no box changes.
-        caption = self._rule(".map-caption")
+    def test_dispatch_uses_local_art_and_an_opaque_map_caption(self):
+        embedded_grain = re.findall(r'url\("data:[^"]*"\)', self.css)
+        self.assertEqual(len(embedded_grain), 1)
+        urls = set(re.findall(r"url\(([^)]+)\)", self.css.replace(embedded_grain[0], "")))
+        self.assertEqual(urls, {"'/launcher/dispatch-yard.png'"})
+        self.assertTrue((LAUNCHER / "dispatch-yard.png").read_bytes().startswith(b"\x89PNG\r\n\x1a\n"))
+        caption = dict(_css_rules(self.css))[".map-caption"]
         self.assertEqual(caption.get("background"), "var(--bg)")
-        self.assertIn("var(--bg)", caption.get("box-shadow", ""))
-        self.assertEqual([p for p in caption if p.startswith(("padding", "margin", "border", "width", "height"))
-                          and p not in ("margin-left",)], [])
 
 
 class FakeControl:
