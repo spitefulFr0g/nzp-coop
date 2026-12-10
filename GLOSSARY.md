@@ -37,7 +37,7 @@ The lobby's decision to start the next match: everyone gathering being Ready, or
 _Avoid_: Start intent, trigger
 
 **Countdown**:
-The short wait after a start signal and before its Ready players connect. It is called off with its start signal; a restart the lobby asked for keeps its deadline, and the players connect once the server is back.
+The short wait after a start signal and before its Ready players connect. When the host has chosen the next map, it begins only once the server runs that map; a choice made during it keeps its deadline, and the players connect once the map is ready. It is called off with its start signal; a restart the lobby asked for keeps its deadline, and the players connect once the server is back.
 _Avoid_: Timer, pregame
 
 **Drop in**:

@@ -275,6 +275,7 @@ class Supervisor:
         self.services["auth"] = Service("auth", self.gunicorn("web.auth:app", AUTH_SOCKET), self.auth_user, self.app_env({
             "NZP_PLAYER_CREDENTIALS": str(self.paths.player_credentials),
             "NZP_PLAYER_COOKIE_SECURE": "1" if config.player_cookie_secure else "0",
+            "NZP_LOBBY_SOCKET": str(RUN / "lobby.sock"),
         }), str(APP))
         self.services["admin"] = Service("admin", self.gunicorn("web.admin:app", ADMIN_SOCKET), self.admin_user, self.app_env({
             "NZP_OWNER_HASH_FILE": str(self.paths.owner_hash),
@@ -347,6 +348,11 @@ class Supervisor:
         control = ControlServer(str(RUN / "control.sock"), game=self.game, rotate=self.rotate, restart_app=self.restart_app,
                                 owner_uids={self.admin_user.uid}, root_uids={0}, mode=0o660, gid=self.admin_user.gid)
         await control.start()
+        # The player app's own socket: its peer may only ask for the Lobby's next map.
+        lobby_control = ControlServer(str(RUN / "lobby.sock"), game=self.game, rotate=None, restart_app=None,
+                                      owner_uids=set(), root_uids={0}, lobby_uids={self.auth_user.uid},
+                                      mode=0o660, gid=self.auth_user.gid)
+        await lobby_control.start()
         try:
             await self.start_services()
             say("ready; the game stays stopped until the owner presses Start" if not self.config.autostart
@@ -360,6 +366,7 @@ class Supervisor:
         say("stopping")
         await self.game.shutdown()
         await control.close()
+        await lobby_control.close()
         nginx = self.services.get("nginx")
         if nginx:
             await nginx.stop(signal.SIGQUIT)

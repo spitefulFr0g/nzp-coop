@@ -15,12 +15,15 @@
 //     counterexample rings (transparent, faint, clipped away) must flag every stop;
 //   - the map caption's contrast as composited on screen (over the art, any opacity included),
 //     at every width, joined and as a visitor, over the dark fixture picture and over two
-//     bright synthetic ones (white, yellow) that stand in for light map art.
+//     bright synthetic ones (white, yellow) that stand in for light map art;
+//   - the Host's next-map control (mapchoice): reached and used with the keyboard alone, the
+//     pick and focus kept across polling updates, Enter sends the choice, then "Preparing" and
+//     "Waiting for" the map title shown, with no sideways scroll at phone and desktop widths.
 //
 // Run: PLAYWRIGHT_CORE=... CHROME=... node verification/lobby-browsers/layout.mjs
 // Environment: PLAYWRIGHT_CORE, CHROME as lib.mjs; NZP_OUT output directory (default ./out);
 // LAYOUT_WIDTHS to override the widths ("390x844,1200x800");
-// LAYOUT_PARTS to run only some parts ("layout,game,caption,dispatch,responsive",
+// LAYOUT_PARTS to run only some parts ("layout,game,caption,dispatch,responsive,mapchoice",
 // the default all; game is the game view, focus and contrast). Exit 1 when any check fails. Writes <NZP_OUT>/layout.json,
 // layout-<theme>-<state>-<w>x<h>.png for each failing state (every state with LAYOUT_SHOTS=1)
 // and, with THEME_SHOTS=1, theme-<theme>-<page>-<w>x<h>.png at 390x844 and 1200x800.
@@ -62,7 +65,7 @@ function png(width, height, [r, g, b]) {
   return Buffer.concat([Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]), chunk('IHDR', ihdr), chunk('IDAT', zlib.deflateSync(raw)), chunk('IEND', Buffer.alloc(0))]);
 }
 const BACKDROPS = { dark: png(640, 360, [74, 62, 48]), white: png(640, 360, [255, 255, 255]), yellow: png(640, 360, [255, 240, 0]) };
-const PARTS = new Set((process.env.LAYOUT_PARTS || 'layout,game,caption,dispatch,responsive').split(','));
+const PARTS = new Set((process.env.LAYOUT_PARTS || 'layout,game,caption,dispatch,responsive,mapchoice').split(','));
 
 // joined: this browser is Alice (host, Ready) with a countdown running; otherwise a visitor.
 function lobbyAnswer({ image, joined = false, poll = 2, lastMatch }) {
@@ -105,11 +108,12 @@ async function openPage(size, { image = true, joined = false, poll = 2, backdrop
       return route.fulfill({ status: 200, contentType, body: fs.readFileSync(path.join(ROOT, file)) });
     }
     if (url.pathname === '/api/lobby') {
-      let op = '?';
-      try { op = JSON.parse(route.request().postData() || '{}').op; } catch { /* not JSON */ }
-      lobbyOps.push({ op, at: Date.now() });
+      let body = {};
+      try { body = JSON.parse(route.request().postData() || '{}'); } catch { /* not JSON */ }
+      const op = body.op || '?';
+      lobbyOps.push({ op, map: body.map, at: Date.now() });
       const answer = lobbyAnswer({ image, joined, poll, lastMatch });
-      customize?.(answer);
+      customize?.(answer, body);
       return route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify(answer) });
     }
     if (url.pathname.startsWith('/api/lobby/map/')) return route.fulfill({ status: 200, contentType: 'image/png', body: BACKDROPS[backdrop] });
@@ -235,7 +239,7 @@ async function paintProblems(page) {
 // The surface is the page or card colour; for the game canvas (ring drawn inside it) that is
 // the empty canvas here, not gameplay imagery.
 const FOCUS_VIEWS = {
-  lobby: ['.brand', '.account-link', '#player-name', '#join-button', '#match-card-toggle', '#actions button:not(:disabled)', '#dispatch-start button:not(:disabled)', '.dispatch-menu a', '.footer a'],
+  lobby: ['.brand', '.account-link', '#player-name', '#join-button', '#match-card-toggle', '#actions button:not(:disabled)', '#map-select', '#map-set', '#dispatch-start button:not(:disabled)', '.dispatch-menu a', '.footer a'],
   game: ['.brand', '.account-link', '#fill-button', '#fullscreen-button', '#back-button', '#game-canvas', '.footer a']
 };
 async function focusProblems(page) {
@@ -557,6 +561,61 @@ try {
       });
       check(`responsive Dispatch 320px enlarged text ${joined ? 'host' : 'visitor'}`, enlarged.length === 0, { problems: enlarged });
       if (enlarged.length || process.env.LAYOUT_SHOTS) await page.screenshot({ path: path.join(OUT, `responsive-320-enlarged-${joined ? 'host' : 'visitor'}.png`), fullPage: true });
+      await page.close();
+    }
+  }
+  if (PARTS.has('mapchoice')) {
+    const MAPS = [{ name: 'ndu', title: 'Nacht der Untoten' }, { name: '4all', title: 'F4ll' }];
+    for (const size of [...KEY_SIZES, { width: 320, height: 800 }]) {
+      const key = `${size.width}x${size.height}`;
+      let selection = null;   // what the stubbed Lobby says about the next map
+      const page = await openPage(size, { joined: true, poll: 1, customize: (answer, body) => {
+        answer.lobby.countdown = null;
+        answer.lobby.maps = MAPS;
+        if (body.op === 'choose' && MAPS.some((m) => m.name === body.map)) selection = { map: body.map, title: MAPS.find((m) => m.name === body.map).title, state: 'preparing' };
+        answer.lobby.selection = selection;
+      } });
+      await page.waitForSelector('#map-choice:not([hidden])');
+      const fit = await page.evaluate(() => {
+        const vw = document.documentElement.clientWidth;
+        const controls = document.querySelector('.lobby-controls').getBoundingClientRect();
+        const parts = ['#map-select', '#map-set'].map((s) => document.querySelector(s).getBoundingClientRect());
+        return { sideways: document.documentElement.scrollWidth > vw,
+          inside: parts.every((b) => b.left >= controls.left - .5 && b.right <= controls.right + .5 && b.left >= 0 && b.right <= vw),
+          heights: parts.map((b) => Math.round(b.height)) };
+      });
+      check(`next-map control fits ${key}`, !fit.sideways && fit.inside && fit.heights.every((h) => h >= 44), fit);
+      // Keyboard only: Tab from Ready to the picker, pick with an arrow key, survive two polls.
+      await page.locator('#actions button').first().focus();
+      await page.keyboard.press('Tab');
+      const onSelect = await page.evaluate(() => document.activeElement?.id);
+      await page.keyboard.press('ArrowDown');
+      const polled = page.lobbyOps.length;
+      await page.waitForTimeout(2600);
+      const kept = await page.evaluate(() => ({ focus: document.activeElement?.id, value: document.querySelector('#map-select').value }));
+      const polls = page.lobbyOps.length - polled;
+      check(`next-map pick and focus survive polling ${key}`, onSelect === 'map-select' && kept.focus === 'map-select' && kept.value === '4all' && polls >= 2,
+        { onSelect, kept, polls });
+      await page.keyboard.press('Tab');
+      const onSet = await page.evaluate(() => document.activeElement?.id);
+      await page.keyboard.press('Enter');
+      await page.waitForFunction(() => /Preparing F4ll/.test(document.querySelector('#launch-title').textContent), null, { timeout: 5000 }).catch(() => {});
+      const sent = page.lobbyOps.filter((o) => o.op === 'choose').map((o) => o.map);
+      const preparing = await page.evaluate(() => ({ title: document.querySelector('#launch-title').textContent,
+        banner: document.querySelector('#banner').hidden ? '' : document.querySelector('#banner-text').textContent }));
+      check(`next-map choice is sent with Enter and shows Preparing ${key}`,
+        onSet === 'map-set' && sent.length === 1 && sent[0] === '4all' && preparing.title === 'Preparing F4ll' && preparing.banner === 'Preparing F4ll',
+        { onSet, sent, preparing });
+      selection = { ...selection, state: 'waiting' };
+      await page.waitForFunction(() => /Waiting for F4ll/.test(document.querySelector('#launch-title').textContent), null, { timeout: 5000 }).catch(() => {});
+      const waiting = await page.evaluate(() => ({ title: document.querySelector('#launch-title').textContent,
+        banner: document.querySelector('#banner-text').textContent, sideways: document.documentElement.scrollWidth > document.documentElement.clientWidth }));
+      check(`next-map expired Countdown shows Waiting for the map ${key}`,
+        waiting.title === 'Waiting for F4ll' && waiting.banner === 'Waiting for F4ll' && !waiting.sideways && page.errors.length === 0,
+        { waiting, errors: page.errors });
+      const focus = await focusProblems(page);
+      check(`next-map control focus rings ${key}`, focus.length === 0, { problems: [...focus], stops: focus.stops });
+      if (process.env.LAYOUT_SHOTS) await page.screenshot({ path: path.join(OUT, `mapchoice-${key}.png`), fullPage: true });
       await page.close();
     }
   }
