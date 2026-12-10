@@ -76,15 +76,29 @@ between Matches (after the auth app has checked the session, the Origin, that th
 is the current Host and that the map is in the Release's catalogue). The supervisor checks
 the arguments and the catalogue again, then answers at once:
 
-- `reused` when the running game is already on that map: no restart; this run's latest
-  ready evidence is published again with the selection and attempt.
-- `preparing`: the game is restarted on that map (the start budget is checked before the
-  running game is stopped), and the new run's evidence carries the selection and attempt.
+- `reused` when the running game is already on that map: no restart; the next probe of
+  this run (started after the request) publishes it ready for the selection and attempt.
+- `preparing`: the game is restarted on that map, and the new run's evidence carries the
+  selection and attempt. A server that has been ready is restarted only once a probe
+  started after the request finds nobody on it; until then the old game keeps running and
+  is probed every 3 s through the shared limiter. The start budget is checked on request
+  and again before the running game is stopped.
 - an error: `unknown_map`, `not_running` (a stopped game stays stopped) or
   `start-limit-hit`.
 
-A crash restart keeps the Lobby's map; an owner start, restart or stop goes back to the
-owner's choice (`map/choice`, which `prepare` never writes).
+One preparation is outstanding at a time and the latest request wins: a superseded one
+starts nothing, even when a refusal supersedes it. A repeat of the current selection and
+attempt starts nothing new: it gets the first answer, or the failure once that attempt
+has failed. `readiness.json` carries the latest request's progress as `preparation`
+(`map`, `selection`, `attempt`, `state`: `waiting`, `preparing`, `ready` or `failed`,
+with a `reason` on failure). A probe confirms only the selection and attempt bound when
+it started, so an earlier attempt's late result cannot complete a retry. A prepared run
+that exits or is not ready within the readiness timeout fails for its selection and
+attempt and is not restarted; `prepare` with a new attempt (or another map) may then
+start the game again, within the start budget.
+
+A crash restart keeps the Lobby's map; an owner start, restart or stop drops Lobby work
+and goes back to the owner's choice (`map/choice`, which `prepare` never writes).
 
 ## Game lifecycle and readiness
 

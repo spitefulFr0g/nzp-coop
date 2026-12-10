@@ -5,6 +5,7 @@ import asyncio
 import json
 import sys
 import tempfile
+import threading
 import time
 import unittest
 import zipfile
@@ -22,6 +23,8 @@ def make_pk3(path: Path) -> None:
         archive.writestr("maps/ndu.txt", "Nacht der Untoten\n")
         archive.writestr("maps/4all.bsp", b"bsp")
         archive.writestr("maps/4all.txt", "F4ll\n")
+        archive.writestr("maps/xmas.bsp", b"bsp")
+        archive.writestr("maps/xmas.txt", "Christmas\n")
 
 
 class ControllerTestCase(unittest.IsolatedAsyncioTestCase):
@@ -216,11 +219,15 @@ class LogAndBudgetTests(ControllerTestCase):
         self.assertEqual(set(status), {"active_state", "sub_state", "run_id", "result", "exit_status", "map", "starts_in_window"})
 
 
-SEL_A, SEL_B, TRY_1, TRY_2 = "a" * 16, "b" * 16, "1" * 16, "2" * 16
+SEL_A, SEL_B, SEL_C, TRY_1, TRY_2 = "a" * 16, "b" * 16, "c" * 16, "1" * 16, "2" * 16
 
 
 class LobbyPreparationTests(ControllerTestCase):
     """prepare: the Lobby's request to run a catalogue map for the next Match."""
+
+    async def asyncSetUp(self):
+        await super().asyncSetUp()
+        self.players = []          # between Matches: nobody is on the server
 
     async def prepared(self, name, selection, attempt):
         await self.until(lambda: self.readiness().get("selection") == selection and self.readiness()["state"] == "ready")
@@ -247,9 +254,14 @@ class LobbyPreparationTests(ControllerTestCase):
         await self.controller.start(wait=True, timeout=5)
         await self.until(lambda: self.readiness()["state"] == "ready")
         run_id = self.controller.status()["run_id"]
+        probes = len(self.probes)
         reply = await self.controller.prepare("4all", SEL_A, TRY_1)
         self.assertEqual((reply["ok"], reply["outcome"]), (True, "reused"))
-        evidence = self.readiness()          # published at once, from this run's own probe
+        self.assertNotIn("selection", self.readiness())   # earlier evidence is not rebound
+        # A probe of this run started after the request publishes it for the selection.
+        await self.until(lambda: self.readiness().get("selection") == SEL_A)
+        self.assertGreater(len(self.probes), probes)
+        evidence = self.readiness()
         self.assertEqual((evidence["state"], evidence["selection"], evidence["attempt"]), ("ready", SEL_A, TRY_1))
         self.assertEqual(evidence["invocation_id"], run_id)
         self.assertEqual(self.controller.status()["run_id"], run_id)
@@ -295,6 +307,243 @@ class LobbyPreparationTests(ControllerTestCase):
         evidence = self.readiness()
         self.assertEqual(evidence["map"], "ndu")
         self.assertNotIn("selection", evidence)
+
+
+class PreparationGuardTests(ControllerTestCase):
+    """prepare is safe to repeat and to supersede, and never disrupts an occupied server.
+
+    Probes go through the production budget (10 per 30 s) on a limiter clock the
+    test advances, and every probe the game receives is checked against it."""
+    timing = Timing(ready_timeout=3.0, starting_interval=0.05, ready_interval=60.0, restart_delay=0.05,
+                    stop_timeout=1.0, start_burst=6, start_window=300.0)
+
+    async def asyncSetUp(self):
+        await super().asyncSetUp()
+        self.now = 0.0
+        self.probe_times: list[float] = []
+        self.unready: set[str] = set()
+        self.modes: dict[str, str] = {}                  # fake game mode per map
+        self.hold: dict[str, threading.Event] = {}       # probes of these maps wait, then succeed
+        self.held = threading.Event()
+        self.controller = self.make(limiter=ProbeLimiter(max_probes=10, window=30.0, clock=lambda: self.now))
+
+    def make(self, **overrides):
+        overrides.setdefault("argv_for", lambda name: [sys.executable, FAKE, self.modes.get(name, self.mode),
+                                                       "-dedicated", "+map", name])
+        overrides.setdefault("limiter", ProbeLimiter(max_probes=10, window=30.0, clock=lambda: self.now))
+        return super().make(**overrides)
+
+    def probe(self, expected):
+        self.probe_times.append(self.now)
+        gate = self.hold.pop(expected, None)
+        if gate is not None:
+            self.held.set()
+            gate.wait(5)
+            self.probes.append(expected)
+            return list(self.players)
+        if expected in self.unready:
+            self.probes.append(expected)
+            raise ConnectionError("not ready on that map")
+        return super().probe(expected)
+
+    def assertProbesWithinLimiter(self):
+        for start in self.probe_times:
+            window = [t for t in self.probe_times if start <= t < start + 30.0]
+            self.assertLessEqual(len(window), 10, self.probe_times)
+
+    async def asyncTearDown(self):
+        for gate in self.hold.values():
+            gate.set()
+        self.assertProbesWithinLimiter()
+        await super().asyncTearDown()
+
+    def advance(self, seconds=30.0):
+        """Let the limiter's window pass."""
+        self.now += seconds
+
+    async def started(self, players):
+        self.players = list(players)
+        await self.controller.start(wait=True, timeout=5)
+        return self.controller.status()["run_id"]
+
+    def preparation(self):
+        return self.readiness().get("preparation")
+
+    async def test_an_occupied_server_keeps_running_until_fresh_evidence_shows_it_empty(self):
+        old = await self.started(["Alice"])
+        reply = await self.controller.prepare("4all", SEL_A, TRY_1)
+        self.assertEqual((reply["ok"], reply["outcome"]), (True, "preparing"))
+        await self.until(lambda: len(self.probe_times) >= 10)     # the limiter's budget is spent probing
+        await asyncio.sleep(0.2)
+        status = self.controller.status()
+        self.assertEqual((status["run_id"], status["active_state"], status["map"]), (old, "active", "ndu"))
+        self.assertEqual(status["starts_in_window"], 1)
+        self.assertEqual(self.preparation(), {"map": "4all", "selection": SEL_A, "attempt": TRY_1, "state": "waiting"})
+        self.assertEqual(len(self.probe_times), 10)                # 1 start + 9 while waiting; then the limiter holds
+        self.players = []
+        await asyncio.sleep(0.2)
+        self.assertEqual(self.controller.status()["run_id"], old)  # no probe allowed yet, so no evidence yet
+        self.advance()
+        await self.until(lambda: self.readiness().get("selection") == SEL_A and self.readiness()["state"] == "ready")
+        evidence = self.readiness()
+        self.assertEqual((evidence["map"], evidence["attempt"]), ("4all", TRY_1))
+        self.assertNotEqual(evidence["invocation_id"], old)
+        self.assertEqual(evidence["preparation"]["state"], "ready")
+        self.assertEqual(self.controller.status()["starts_in_window"], 2)
+
+    async def test_empty_evidence_from_before_the_request_does_not_count(self):
+        old = await self.started([])                    # empty when last probed ...
+        self.players = ["Alice"]                        # ... but someone has joined since
+        await self.controller.prepare("4all", SEL_A, TRY_1)
+        await self.until(lambda: len(self.probe_times) >= 3)
+        await asyncio.sleep(0.1)
+        self.assertEqual(self.controller.status()["run_id"], old)
+        self.assertEqual(self.preparation()["state"], "waiting")
+
+
+    async def test_repeated_requests_for_the_same_selection_and_attempt_start_one_preparation(self):
+        old = await self.started([])
+        replies = await asyncio.gather(*(self.controller.prepare("4all", SEL_A, TRY_1) for _ in range(4)))
+        self.assertEqual({(r["ok"], r["outcome"]) for r in replies}, {(True, "preparing")})
+        await self.until(lambda: self.readiness().get("selection") == SEL_A and self.readiness()["state"] == "ready")
+        run_id = self.controller.status()["run_id"]
+        self.assertNotEqual(run_id, old)
+        again = await self.controller.prepare("4all", SEL_A, TRY_1)      # a later check-in repeats it
+        self.assertEqual((again["ok"], again["outcome"]), (True, "preparing"))
+        await asyncio.sleep(0.3)
+        status = self.controller.status()
+        self.assertEqual((status["run_id"], status["starts_in_window"]), (run_id, 2))
+        self.assertEqual(self.probes.count("4all"), 1)
+
+    async def test_a_repeat_while_waiting_for_an_empty_server_does_not_start_another_wait(self):
+        old = await self.started(["Alice"])
+        await self.controller.prepare("4all", SEL_A, TRY_1)
+        await self.until(lambda: len(self.probe_times) >= 10)
+        reply = await self.controller.prepare("4all", SEL_A, TRY_1)
+        self.assertEqual((reply["ok"], reply["outcome"]), (True, "preparing"))
+        self.players = []
+        self.advance()
+        await self.until(lambda: self.readiness().get("selection") == SEL_A and self.readiness()["state"] == "ready")
+        await asyncio.sleep(0.3)
+        self.assertEqual(self.controller.status()["starts_in_window"], 2)
+        self.assertNotEqual(self.controller.status()["run_id"], old)
+
+
+    async def test_the_latest_selection_wins_through_a_to_b_to_a(self):
+        old = await self.started(["Alice"])
+        await self.controller.prepare("4all", SEL_A, TRY_1)     # A
+        await self.controller.prepare("xmas", SEL_B, TRY_1)     # B
+        reply = await self.controller.prepare("4all", SEL_C, TRY_1)   # A again: a new selection
+        self.assertEqual((reply["ok"], reply["outcome"]), (True, "preparing"))
+        self.assertEqual(self.preparation(), {"map": "4all", "selection": SEL_C, "attempt": TRY_1, "state": "waiting"})
+        self.players = []
+        self.advance()
+        await self.until(lambda: self.readiness().get("selection") == SEL_C and self.readiness()["state"] == "ready")
+        evidence = self.readiness()
+        self.assertEqual((evidence["map"], evidence["attempt"]), ("4all", TRY_1))
+        self.assertNotEqual(evidence["invocation_id"], old)
+        await asyncio.sleep(0.3)
+        self.assertEqual(self.controller.status()["starts_in_window"], 2)   # one restart, for the latest
+        self.assertNotIn("xmas", self.probes)
+
+    async def test_a_selection_superseded_while_its_run_starts_never_reads_ready(self):
+        await self.started([])
+        self.unready = {"4all"}
+        await self.controller.prepare("4all", SEL_A, TRY_1)
+        await self.until(lambda: self.controller.status()["map"] == "4all")
+        await self.until(lambda: "4all" in self.probes)
+        await self.controller.prepare("xmas", SEL_B, TRY_1)
+        self.unready = set()
+        await self.until(lambda: self.readiness().get("selection") == SEL_B and self.readiness()["state"] == "ready")
+        self.assertEqual(self.readiness()["map"], "xmas")
+        self.assertEqual(self.preparation()["state"], "ready")
+        self.assertEqual(self.controller.status()["starts_in_window"], 3)
+
+    async def test_choosing_the_running_map_again_supersedes_a_waiting_preparation(self):
+        old = await self.started(["Alice"])
+        await self.controller.prepare("4all", SEL_A, TRY_1)
+        reply = await self.controller.prepare("ndu", SEL_B, TRY_1)
+        self.assertEqual((reply["ok"], reply["outcome"]), (True, "reused"))
+        await self.until(lambda: self.readiness().get("selection") == SEL_B)
+        self.players = []
+        self.advance()
+        await asyncio.sleep(0.3)
+        status = self.controller.status()
+        self.assertEqual((status["run_id"], status["map"], status["starts_in_window"]), (old, "ndu", 1))
+        self.assertEqual(self.preparation(), {"map": "ndu", "selection": SEL_B, "attempt": TRY_1, "state": "ready"})
+
+
+    async def test_a_prepared_map_that_is_not_ready_in_time_fails_for_its_attempt_and_a_retry_recovers(self):
+        self.controller = self.make(timing=Timing(ready_timeout=0.5, starting_interval=0.05, ready_interval=60.0,
+                                                  restart_delay=0.05, stop_timeout=1.0, start_burst=6, start_window=300.0))
+        await self.started([])
+        self.unready = {"4all"}
+        await self.controller.prepare("4all", SEL_A, TRY_1)
+        await self.until(lambda: self.readiness()["state"] == "failed")
+        evidence = self.readiness()
+        self.assertEqual((evidence["map"], evidence["selection"], evidence["attempt"]), ("4all", SEL_A, TRY_1))
+        self.assertEqual(evidence["preparation"],
+                         {"map": "4all", "selection": SEL_A, "attempt": TRY_1, "state": "failed", "reason": "timeout"})
+        await asyncio.sleep(0.3)
+        status = self.controller.status()
+        self.assertEqual((status["active_state"], status["result"], status["starts_in_window"]), ("failed", "timeout", 2))
+        # The failed attempt repeated starts nothing; a new attempt does.
+        repeat = await self.controller.prepare("4all", SEL_A, TRY_1)
+        self.assertEqual((repeat["ok"], repeat["error"]), (False, "timeout"))
+        self.assertEqual(self.controller.status()["starts_in_window"], 2)
+        self.unready = set()
+        self.advance()
+        retry = await self.controller.prepare("4all", SEL_A, TRY_2)
+        self.assertEqual((retry["ok"], retry["outcome"]), (True, "preparing"))
+        await self.until(lambda: self.readiness()["state"] == "ready")
+        evidence = self.readiness()
+        self.assertEqual((evidence["selection"], evidence["attempt"], evidence["preparation"]["state"]), (SEL_A, TRY_2, "ready"))
+        self.assertEqual(self.controller.status()["starts_in_window"], 3)
+
+    async def test_a_prepared_map_that_exits_before_it_is_ready_fails_for_its_attempt(self):
+        await self.started([])
+        self.modes = {"4all": "crash"}
+        self.unready = {"4all"}
+        await self.controller.prepare("4all", SEL_A, TRY_1)
+        await self.until(lambda: self.readiness()["state"] == "failed")
+        self.assertEqual(self.preparation(),
+                         {"map": "4all", "selection": SEL_A, "attempt": TRY_1, "state": "failed", "reason": "exit-code"})
+        await asyncio.sleep(0.3)
+        self.assertEqual(self.controller.status()["starts_in_window"], 2)    # not restarted onto it
+
+    async def test_an_earlier_attempts_late_probe_cannot_complete_the_retry(self):
+        await self.started([])
+        first = self.hold["4all"] = threading.Event()
+        await self.controller.prepare("4all", SEL_A, TRY_1)
+        await self.until(self.held.is_set)               # TRY_1's run is being probed ...
+        self.held.clear()
+        retry = await self.controller.prepare("4all", SEL_A, TRY_2)
+        self.assertTrue(retry["ok"])
+        second = self.hold["4all"] = threading.Event()
+        first.set()                                      # ... and that probe answers after the retry
+        await self.until(self.held.is_set)               # the next probe has started
+        evidence = self.readiness()
+        self.assertEqual((evidence["state"], evidence["selection"], evidence["attempt"]), ("ready", SEL_A, TRY_1))
+        self.assertEqual((self.preparation()["attempt"], self.preparation()["state"]), (TRY_2, "preparing"))
+        second.set()
+        await self.until(lambda: self.readiness().get("attempt") == TRY_2 and self.readiness()["state"] == "ready")
+        self.assertEqual(self.preparation()["state"], "ready")
+        self.assertEqual(self.controller.status()["starts_in_window"], 2)
+
+    async def test_a_start_budget_refusal_is_published_and_supersedes_a_waiting_preparation(self):
+        self.controller = self.make(timing=Timing(ready_timeout=3.0, starting_interval=0.05, ready_interval=60.0,
+                                                  restart_delay=0.05, stop_timeout=1.0, start_burst=1, start_window=300.0))
+        old = await self.started(["Alice"])
+        reply = await self.controller.prepare("4all", SEL_A, TRY_1)
+        self.assertEqual((reply["ok"], reply["error"]), (False, "start-limit-hit"))
+        self.assertEqual(self.preparation(),
+                         {"map": "4all", "selection": SEL_A, "attempt": TRY_1, "state": "failed", "reason": "start-limit-hit"})
+        self.players = []
+        self.advance()
+        await asyncio.sleep(0.3)
+        status = self.controller.status()
+        self.assertEqual((status["run_id"], status["active_state"], status["starts_in_window"]), (old, "active", 1))
+        self.assertEqual(self.readiness()["state"], "ready")
 
 
 if __name__ == "__main__":

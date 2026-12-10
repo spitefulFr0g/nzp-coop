@@ -13,9 +13,16 @@ log reader did on the systemd host, inside one asyncio process.
   the state directory, world-readable, for the two web apps.
 * prepare (from the player app's Lobby) runs a catalogue map for the next
   Match under a selection and attempt identity, which readiness.json carries
-  for the run on that map. The map already running is reused without a
-  restart; a stopped game stays stopped. An Owner start, restart or stop goes
-  back to the Owner's choice.
+  for the run on that map, bound by a probe of that run started after the
+  request. The map already running is reused without a restart; a stopped game
+  stays stopped. A server that has been ready is restarted only once a probe
+  started after the request finds it empty. One preparation is outstanding at
+  a time: the latest request supersedes the rest, and a repeat of the current
+  one does nothing new. Its progress ("preparation" in readiness.json) is
+  waiting, preparing, ready or failed. A prepared run that is not ready in
+  time, or exits first, fails for that selection and attempt and is not
+  restarted; the Lobby may try again under a new attempt. An Owner start,
+  restart or stop goes back to the Owner's choice and drops Lobby work.
 """
 from __future__ import annotations
 
@@ -119,6 +126,8 @@ class _Run:
     tasks: list[asyncio.Task] = field(default_factory=list)
     selection: str | None = None      # the Lobby selection and attempt this run was prepared for
     attempt: str | None = None
+    prepared: bool = False            # started by a Lobby preparation (its failure is not restarted)
+    was_ready: bool = False           # a probe has found it ready, so players may be on it
 
 
 @dataclass(frozen=True)
@@ -166,8 +175,16 @@ class GameController:
         self._stopping = False
         self._restart_task: asyncio.Task | None = None
         self._lobby: _LobbyMap | None = None        # the Lobby's map, until an Owner start, restart or stop
+        self._pending: _LobbyMap | None = None      # the preparation waiting to restart the game
+        self._prep: dict[str, Any] | None = None    # the latest preparation's published progress
+        self._prep_outcome = "preparing"            # what that request was answered
+        self._lobby_down = False                    # stopped by a failed preparation: the Lobby may retry
         self._prepare_task: asyncio.Task | None = None
-        self._ready_record: dict[str, Any] | None = None
+        self._record: dict[str, Any] | None = None  # the last readiness.json written
+        self._probe_seq = 0                         # probes started so far
+        self._last_probe: tuple[_Run, int, list[str] | None] | None = None
+        self._changed = asyncio.Event()             # set (and replaced) whenever a waiter should look again
+        self._wake = asyncio.Event()                # asks the probe loop to probe now
 
     # ----- reporting ----------------------------------------------------------
     @property
@@ -214,17 +231,48 @@ class GameController:
             "updated": int(time.time()),
         })
 
-    def _evidence(self, state: str, reason: str, **extra: Any) -> None:
+    def _evidence(self, state: str, reason: str, binding: tuple[str | None, str | None] | None = None,
+                  **extra: Any) -> None:
         run = self._run
         record = {"state": state, "invocation_id": run.run_id if run else None, "updated": int(time.time()),
                   "map_loaded": False, "fteqw_upgrade": False, "reason": reason}
         if run:
             record.update(map=run.map, map_title=run.title)
-            if run.selection:
-                record.update(selection=run.selection, attempt=run.attempt)
+            selection, attempt = binding if binding is not None else (run.selection, run.attempt)
+            if selection:
+                record.update(selection=selection, attempt=attempt)
         record.update(extra)
-        self._ready_record = record if state == "ready" else None
+        self._record = record
+        self._write_record()
+
+    def _write_record(self) -> None:
+        record = dict(self._record or {})
+        record.pop("preparation", None)
+        if self._prep is not None:
+            record["preparation"] = dict(self._prep)
         _atomic_json(self.paths.state_dir / "readiness.json", record)
+
+    def _set_prep(self, request: _LobbyMap, state: str, reason: str | None = None) -> None:
+        self._prep = {"map": request.map, "selection": request.selection, "attempt": request.attempt, "state": state}
+        if reason:
+            self._prep["reason"] = reason
+        if self._record is not None:
+            self._write_record()
+
+    def _prep_is(self, selection: str | None, attempt: str | None) -> bool:
+        return self._prep is not None and (self._prep["selection"], self._prep["attempt"]) == (selection, attempt)
+
+    def _notify(self) -> None:
+        self._changed.set()
+        self._changed = asyncio.Event()
+
+    def _drop_lobby_work(self) -> None:
+        """An Owner action: the Owner's choice again, and no Lobby work left."""
+        self._lobby = None
+        self._pending = None
+        self._prep = None
+        self._lobby_down = False
+        self._notify()
 
     async def publish_initial(self) -> None:
         self._publish()
@@ -237,7 +285,7 @@ class GameController:
                 outcome = self._run.outcome
             else:
                 self._cancel_restart()
-                self._lobby = None
+                self._drop_lobby_work()
                 error = await self._launch()
                 if error:
                     return {"ok": False, "error": error, "status": self.status()}
@@ -246,7 +294,7 @@ class GameController:
 
     async def restart(self, wait: bool = False, timeout: float | None = None) -> dict[str, Any]:
         async with self._lock:
-            self._lobby = None
+            self._drop_lobby_work()
             await self._stop_locked()
             error = await self._launch()
             if error:
@@ -263,40 +311,93 @@ class GameController:
         request = _LobbyMap(name, title, selection, attempt)
         async with self._lock:
             run = self._run
-            alive = (run is not None and run.process is not None and run.process.returncode is None
-                     and self._active in {"activating", "active"} and not self._stopping)
-            if not alive:
+            if self._prep is not None and self._prep_is(selection, attempt) and self._prep["map"] == name:
+                # A repeat of the current request: nothing new is started.
+                if self._prep["state"] == "failed":
+                    return {"ok": False, "error": self._prep.get("reason", "failed"), "status": self.status()}
+                return {"ok": True, "outcome": self._prep_outcome, "status": self.status()}
+            alive = self._alive()
+            if not alive and not self._lobby_down:
                 return {"ok": False, "error": "not_running", "status": self.status()}
-            if run.map == name:
+            if alive and run.map == name:
+                # The map is running: bind this run to the selection. Only a probe
+                # of it started from now on publishes it ready for this request.
+                self._pending = None
                 self._lobby = request
                 run.selection, run.attempt = selection, attempt
-                if self._ready_record is not None and self._ready_record.get("invocation_id") == run.run_id:
-                    # This run's latest probe already found the map: bind it to the selection.
-                    self._evidence("ready", self._ready_record["reason"], **{
-                        k: v for k, v in self._ready_record.items()
-                        if k not in {"state", "invocation_id", "reason", "map", "map_title", "selection", "attempt"}})
+                self._prep_outcome = "reused"
+                self._set_prep(request, "preparing")
+                self._notify()
+                self._wake.set()
                 self._note(f"Lobby selection uses the running map {name}")
                 return {"ok": True, "outcome": "reused", "status": self.status()}
             self._prune_starts()
             if len(self._starts) >= self.timing.start_burst:
                 self._note(f"Lobby map {name} refused: {self.timing.start_burst} starts in {int(self.timing.start_window)} s")
+                self._pending = None          # the latest selection wins, even when refused
+                self._set_prep(request, "failed", "start-limit-hit")
+                self._notify()
                 return {"ok": False, "error": "start-limit-hit", "status": self.status()}
-            self._lobby = request
-            # An earlier task still waiting for the lock sees it was superseded and does nothing.
-            self._prepare_task = asyncio.create_task(self._prepare_run(request))
+            self._pending = request
+            self._prep_outcome = "preparing"
+            self._set_prep(request, "waiting" if self._occupiable(run) else "preparing")
+            self._notify()
+            self._wake.set()
+            if self._prepare_task is None or self._prepare_task.done():
+                self._prepare_task = asyncio.create_task(self._prepare_loop())
         return {"ok": True, "outcome": "preparing", "status": self.status()}
 
-    async def _prepare_run(self, request: _LobbyMap) -> None:
+    def _alive(self) -> bool:
+        run = self._run
+        return (run is not None and run.process is not None and run.process.returncode is None
+                and self._active in {"activating", "active"} and not self._stopping)
+
+    def _occupiable(self, run: _Run | None) -> bool:
+        """Players may be on this run: it is up and a probe has found it ready."""
+        return run is not None and run is self._run and self._alive() and run.was_ready
+
+    async def _prepare_loop(self) -> None:
+        """Carry out the latest preparation request, one at a time."""
         try:
-            async with self._lock:
-                if self._lobby is not request:
-                    return     # an Owner action or a later selection came first
-                self._note(f"preparing Lobby map {request.map}")
-                await self._stop_locked()
-                self._cancel_restart()
-                await self._launch()
+            while self._pending is not None:
+                request, run = self._pending, self._run
+                if self._occupiable(run) and not await self._await_empty(request, run):
+                    continue      # superseded, or the run changed: look again
+                async with self._lock:
+                    if self._pending is not request or self._run is not run:
+                        continue
+                    self._pending = None
+                    if not self._alive() and not self._lobby_down and self._sub != "auto-restart":
+                        self._set_prep(request, "failed", "not_running")
+                        continue
+                    self._prune_starts()
+                    if len(self._starts) >= self.timing.start_burst:
+                        self._note(f"Lobby map {request.map} refused: start limit reached")
+                        self._set_prep(request, "failed", "start-limit-hit")
+                        continue
+                    self._note(f"preparing Lobby map {request.map}")
+                    self._lobby = request
+                    self._set_prep(request, "preparing")
+                    await self._stop_locked()
+                    self._cancel_restart()
+                    error = await self._launch(prepared=True)
+                    if error:
+                        self._lobby_down = True
+                        self._set_prep(request, "failed", error)
         except asyncio.CancelledError:
             pass
+
+    async def _await_empty(self, request: _LobbyMap, run: _Run) -> bool:
+        """Wait for a probe of this run, started after now, that finds no players."""
+        since = self._probe_seq
+        self._wake.set()
+        while self._pending is request and self._occupiable(run):
+            changed = self._changed
+            last = self._last_probe
+            if last is not None and last[0] is run and last[1] > since and last[2] == []:
+                return True
+            await changed.wait()
+        return False
 
     async def _await_outcome(self, outcome: asyncio.Future | None, wait: bool, timeout: float | None) -> dict[str, Any]:
         if not wait or outcome is None:
@@ -309,7 +410,7 @@ class GameController:
             return {"ok": True, "status": self.status()}
         return {"ok": False, "error": self._result if self._result != "success" else "exited", "status": self.status()}
 
-    async def _launch(self) -> str | None:
+    async def _launch(self, prepared: bool = False) -> str | None:
         """Start one run (lock held). Returns an error code or None."""
         self._prune_starts()
         if len(self._starts) >= self.timing.start_burst:
@@ -323,8 +424,11 @@ class GameController:
         name, title = (lobby.map, lobby.title) if lobby else choose_map(self.paths, self._note)
         run = _Run(run_id=secrets.token_hex(16), map=name, title=title,
                    outcome=asyncio.get_running_loop().create_future(),
-                   selection=lobby.selection if lobby else None, attempt=lobby.attempt if lobby else None)
+                   selection=lobby.selection if lobby else None, attempt=lobby.attempt if lobby else None,
+                   prepared=prepared)
         self._run = run
+        self._lobby_down = False
+        self._notify()
         self._active, self._sub, self._result, self._exit_status = "activating", "start", "success", None
         _atomic_json(self.paths.state_dir / "map.json", {"map": name, "title": title})
         self._publish()
@@ -367,16 +471,27 @@ class GameController:
             while run is self._run and run.process and run.process.returncode is None:
                 starting = self._active == "activating"
                 if self._limiter.try_acquire():
+                    # The selection this probe can confirm is the one bound when it started.
+                    binding = (run.selection, run.attempt)
+                    self._probe_seq += 1
+                    seq = self._probe_seq
                     try:
                         players = await asyncio.to_thread(self._probe, run.map)
                     except Exception as exc:  # any failure only means "not ready yet"
                         if run is self._run and run.process and run.process.returncode is None and not self._stopping:
                             self._evidence("starting", f"waiting for the live status probe: {str(exc)[:160]}")
+                        self._last_probe = (run, seq, None)
+                        self._notify()
                     else:
                         if run is self._run and not self._stopping and run.process.returncode is None:
+                            run.was_ready = True
+                            if self._prep_is(*binding) and self._prep["map"] == run.map:
+                                self._prep["state"] = "ready"
                             self._evidence("ready", f"live fteqw WebSocket status reports map {run.map}",
-                                           map_loaded=True, fteqw_upgrade=True, players=players,
+                                           binding=binding, map_loaded=True, fteqw_upgrade=True, players=players,
                                            player_count=len(players))
+                            self._last_probe = (run, seq, players)
+                            self._notify()
                             if self._active == "activating":
                                 self._active, self._sub = "active", "running"
                                 self._publish()
@@ -389,10 +504,21 @@ class GameController:
                     run.failure_result = "timeout"
                     self._signal(run, signal.SIGKILL)
                     return
-                await asyncio.sleep(self.timing.starting_interval if self._active == "activating"
-                                    else self.timing.ready_interval)
+                # A preparation waiting for an empty server or for its confirmation
+                # is probed as often as a start; the limiter bounds both.
+                awaiting = self._prep is not None and self._prep["state"] in {"waiting", "preparing"}
+                await self._nap(self.timing.starting_interval if self._active == "activating" or awaiting
+                                else self.timing.ready_interval)
         except asyncio.CancelledError:
             pass
+
+    async def _nap(self, interval: float) -> None:
+        """Sleep until the next probe is due, or until a preparation asks for one."""
+        try:
+            await asyncio.wait_for(self._wake.wait(), interval)
+        except asyncio.TimeoutError:
+            pass
+        self._wake.clear()
 
     def _signal(self, run: _Run, sig: int) -> None:
         if run.process and run.process.returncode is None:
@@ -415,6 +541,19 @@ class GameController:
             return  # _stop_locked reports the outcome
         if not run.outcome.done():
             run.outcome.set_result(False)
+        self._notify()
+        if run.prepared and not run.was_ready:
+            # The selected map never became ready: fail this selection and attempt;
+            # the Lobby may try again under a new attempt.
+            self._result = run.failure_result or ("exit-code" if code > 0 else "signal" if code < 0 else "exited")
+            self._note(f"Lobby map {run.map} did not become ready ({self._result}, status {code})")
+            self._active, self._sub = "failed", "failed"
+            self._lobby_down = True
+            if self._prep_is(run.selection, run.attempt):
+                self._prep.update(state="failed", reason=self._result)
+            self._publish()
+            self._evidence("failed", "the selected map did not become ready")
+            return
         if code == 0 and run.failure_result is None:
             self._note("the game exited normally")
             self._active, self._sub, self._result = "inactive", "dead", "success"
@@ -452,7 +591,7 @@ class GameController:
     # ----- stop -----------------------------------------------------------------
     async def stop(self) -> dict[str, Any]:
         async with self._lock:
-            self._lobby = None
+            self._drop_lobby_work()
             await self._stop_locked()
         return {"ok": True, "status": self.status()}
 
