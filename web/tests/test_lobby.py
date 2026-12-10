@@ -689,5 +689,204 @@ class LobbyEndpoint(unittest.TestCase):
         self.assertEqual(anon.get("/api/lobby/map/ndu.png").status_code, 401)
 
 
+class LobbyRestartEndpoint(unittest.TestCase):
+    """A game restart the Lobby asked for (map preparation) versus an Owner stop or a crash,
+    seen through the authenticated Lobby API with a controlled clock and supervisor files."""
+
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.readiness = Path(self.temp.name) / "readiness.json"
+        self.state: dict[str, str] = {}
+        self.clock = Clock()
+        self.app = create_app({
+            "TESTING": True, "SECRET_KEY": "lobby-test", "PLAYER_PASSWORD_HASH": fixture_hash("pw"),
+            "PUBLIC_ORIGINS": ("https://nzp.example",), "READINESS_FILE": str(self.readiness), "READINESS_MAX_AGE": 1e12,
+            "GAME_STATE": lambda: dict(self.state), "STATUS_CACHE_SECONDS": 0.0,
+            "LOBBY_CLOCK": self.clock, "MAPS_PK3": str(Path(self.temp.name) / "missing.pk3"),
+        })
+        self.client = self.app.test_client()
+        with self.client.session_transaction() as sess:
+            sess["authenticated"] = True
+            sess.permanent = True
+        self.server("ready", "inv-1")
+        self.tokens: dict[str, str] = {}
+
+    def tearDown(self):
+        self.temp.cleanup()
+
+    def server(self, state: str, invocation: str) -> None:
+        """What the supervisor publishes: ready, stopping, stopped, starting (a new run) or failed."""
+        active = {"ready": "active", "stopping": "deactivating", "stopped": "inactive",
+                  "starting": "activating", "failed": "failed"}[state]
+        self.state = {"ActiveState": active, "SubState": "running", "InvocationID": invocation,
+                      "Result": "start-limit-hit" if state == "failed" else "success"}
+        self.readiness.write_text(json.dumps({
+            "state": "ready" if state == "ready" else "starting", "invocation_id": invocation, "updated": 4102444800,
+            "map_loaded": state == "ready", "fteqw_upgrade": state == "ready", "map": "ndu",
+            "map_title": "Nacht der Untoten", "players": [], "player_count": 0,
+        }))
+
+    def post(self, body):
+        return self.client.post("/api/lobby", json=body, headers={"Origin": "https://nzp.example"}).get_json()
+
+    def join(self, name):
+        reply = self.post({"op": "join", "name": name, "report": {"files": "done", "state": "gathering"}})
+        self.tokens[name] = reply["token"]
+        return reply["lobby"]
+
+    def say(self, name, op="checkin"):
+        return self.post({"op": op, "token": self.tokens[name], "report": {"files": "done", "state": "gathering"}})["lobby"]
+
+    def everyone_checks_in(self, seconds=0.0):
+        self.clock.now += seconds
+        return {name: self.say(name) for name in self.tokens}
+
+    def lobby_restarts_the_game(self):
+        lobby = self.app.extensions["nzp_lobby"]
+        with lobby.lock:
+            lobby.expect_restart()
+
+    def roster(self, view):
+        return [(m["name"], m["host"], m["ready"], m["phase"]) for m in view["members"]]
+
+    def test_a_restart_the_lobby_asked_for_keeps_places_ready_and_the_countdown(self):
+        self.join("Alice"); self.join("Bob")
+        self.say("Alice", "ready")
+        started = self.say("Bob", "ready")
+        self.assertEqual(started["countdown"], COUNTDOWN)
+        before = self.roster(started)
+        self.everyone_checks_in(2)
+
+        self.lobby_restarts_the_game()
+        for state, invocation in (("stopping", "inv-1"), ("starting", "inv-2")):
+            self.server(state, invocation)
+            seen = self.everyone_checks_in(1)
+            for view in seen.values():
+                self.assertEqual(self.roster(view), before)
+                self.assertIsNone(view["notice"])
+                self.assertIsNotNone(view["countdown"])
+        self.server("ready", "inv-2")
+        back = self.everyone_checks_in(0.5)["Alice"]
+        self.assertEqual(self.roster(back), before)
+        self.assertIsNone(back["notice"])
+        self.assertEqual(back["countdown"], 0.5)          # the original deadline, not a fresh Countdown
+        released = self.everyone_checks_in(0.5)
+        self.assertTrue(released["Alice"]["you"]["go"])
+        self.assertEqual(released["Bob"]["you"]["phase"], "line")
+
+    def test_a_restart_finished_between_check_ins_still_counts_as_requested(self):
+        self.join("Alice")
+        self.say("Alice", "ready")
+        self.lobby_restarts_the_game()
+        self.server("ready", "inv-2")
+        view = self.everyone_checks_in(1)["Alice"]
+        self.assertIsNone(view["notice"])
+        self.assertEqual(view["countdown"], COUNTDOWN - 1)
+
+    def test_host_start_now_survives_a_requested_restart(self):
+        self.join("Alice"); self.join("Bob"); self.join("Cara")
+        self.say("Bob", "ready")
+        started = self.say("Alice", "start")
+        self.assertEqual(started["countdown"], COUNTDOWN)
+        before = self.roster(started)
+        self.lobby_restarts_the_game()
+        self.server("stopping", "inv-1")
+        self.everyone_checks_in(1)
+        self.server("starting", "inv-2")
+        held = self.everyone_checks_in(1)["Cara"]
+        self.assertEqual(self.roster(held), before)
+        self.assertEqual(held["countdown"], COUNTDOWN - 2)
+        self.server("ready", "inv-2")
+        released = self.everyone_checks_in(COUNTDOWN)
+        self.assertTrue(released["Alice"]["you"]["go"])
+        self.assertEqual(released["Bob"]["you"]["phase"], "line")
+        self.assertEqual(released["Cara"]["you"]["phase"], "gathering")
+        self.assertFalse(released["Cara"]["you"]["ready"])
+
+    def test_turning_ready_off_during_a_requested_restart_cancels_the_start(self):
+        for start in ("ready", "start"):
+            with self.subTest(start=start):
+                self.setUp()
+                self.join("Alice"); self.join("Bob")
+                self.say("Bob", "ready")
+                self.say("Alice", start)
+                self.lobby_restarts_the_game()
+                self.server("starting", "inv-2")
+                self.everyone_checks_in(1)
+                cancelled = self.say("Bob", "unready")
+                self.assertIsNone(cancelled["countdown"])
+                self.server("ready", "inv-2")
+                after = self.everyone_checks_in(COUNTDOWN + 1)["Alice"]
+                self.assertIsNone(after["countdown"])
+                self.assertEqual(after["you"]["phase"], "gathering")
+                self.assertEqual(self.roster(after), [("Alice", True, True, "gathering"), ("Bob", False, False, "gathering")])
+                self.tearDown()
+
+    def test_a_ready_player_turning_ready_off_cancels_a_host_start_now(self):
+        self.join("Alice"); self.join("Bob"); self.join("Cara")
+        self.say("Bob", "ready")
+        self.assertEqual(self.say("Alice", "start")["countdown"], COUNTDOWN)
+        self.assertEqual(self.join("Dan")["countdown"], COUNTDOWN)   # a newcomer doesn't cancel Start now
+        self.assertIsNone(self.say("Bob", "unready")["countdown"])
+        self.assertIsNone(self.everyone_checks_in(COUNTDOWN + 1)["Alice"]["countdown"])
+
+    def test_a_newcomer_during_a_requested_restart_cancels_only_an_everyone_ready_start(self):
+        for start, kept in (("ready", False), ("start", True)):
+            with self.subTest(start=start):
+                self.setUp()
+                self.join("Alice"); self.join("Bob")
+                self.say("Bob", "ready")
+                self.say("Alice", start)
+                self.lobby_restarts_the_game()
+                self.server("starting", "inv-2")
+                self.everyone_checks_in(1)
+                arrived = self.join("Cara")
+                self.assertEqual(arrived["countdown"] is not None, kept)
+                self.tearDown()
+
+    def test_an_owner_stop_or_a_crash_still_calls_off_the_countdown(self):
+        stops = {
+            "owner stop": [("stopping", "inv-1"), ("stopped", "inv-1"), ("starting", "inv-2")],
+            "crash": [("starting", "inv-1"), ("starting", "inv-2")],
+            "restart between check-ins": [("ready", "inv-2")],
+        }
+        for requested in (False, True):
+            for kind, states in stops.items():
+                if requested and kind != "owner stop":
+                    continue
+                with self.subTest(kind=kind, requested=requested):
+                    self.setUp()
+                    self.join("Alice"); self.join("Bob"); self.join("Cara")
+                    self.say("Bob", "ready")
+                    started = self.say("Alice", "start")
+                    before = self.roster(started)
+                    if requested:
+                        self.lobby_restarts_the_game()
+                    for state, invocation in states:
+                        self.server(state, invocation)
+                        seen = self.everyone_checks_in(1)["Bob"]
+                    self.assertIsNone(seen["countdown"])
+                    self.assertIn("Countdown called off", seen["notice"])
+                    self.assertEqual(self.roster(seen), before)
+                    self.server("ready", "inv-2")
+                    back = self.everyone_checks_in(COUNTDOWN + 1)["Bob"]
+                    self.assertIsNone(back["countdown"])          # the Host's Start now was called off
+                    self.assertEqual(back["you"]["phase"], "gathering")
+                    self.assertEqual(self.roster(back), before)
+                    self.tearDown()
+
+    def test_a_failed_requested_restart_calls_off_the_countdown(self):
+        self.join("Alice")
+        self.say("Alice", "ready")
+        self.lobby_restarts_the_game()
+        self.server("stopping", "inv-1")
+        self.everyone_checks_in(1)
+        self.server("failed", "inv-1")          # a start-limit refusal makes no new run
+        failed = self.everyone_checks_in(1)["Alice"]
+        self.assertIsNone(failed["countdown"])
+        self.assertIn("Countdown called off: the server stopped", failed["notice"])
+        self.assertTrue(failed["you"]["ready"])
+
+
 if __name__ == "__main__":
     unittest.main()

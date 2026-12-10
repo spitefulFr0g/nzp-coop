@@ -8,6 +8,11 @@ thread. Vocabulary (Lobby, Match, Host, Ready, Countdown, Drop in, Join line)
 is in GLOSSARY.md; the rules come from .scratch/lobby/issues/0[1-8]*.md and,
 for Game Over and the last-match card, .scratch/game-over/issues/0[4-9]*.md.
 
+The start signal (everyone gathering Ready, or the Host's Start now) is kept
+apart from the Countdown deadline it leads to. A game restart the Lobby asked
+for itself (expect_restart) keeps membership, order, Host, Ready, the start
+signal and its deadline; an Owner stop or a failure calls them off as before.
+
 Each member's own browser is the authority on whether it is connecting,
 connected or playing (it reads the engine console). The lobby is the authority
 on the roster, the countdown and when each player may connect.
@@ -40,6 +45,7 @@ STAT_KEYS = ("rounds", "kills", "downs", "revives", "points")
 GAME_RELEASE = re.compile(r"[0-9a-f]{16}")
 
 GATHERING, LINE, CONNECTING, PLAYING = "gathering", "line", "connecting", "playing"
+READY_SIGNAL, HOST_SIGNAL = "ready", "host"
 IN_MATCH = (LINE, CONNECTING, PLAYING)
 FILES = ("downloading", "done", "failed")
 REPORTED = (GATHERING, CONNECTING, PLAYING)
@@ -87,8 +93,11 @@ class Lobby:
         self.lock = threading.Lock()
         self.members: dict[str, Member] = {}
         self.counter = 0
+        # The start signal (everyone gathering Ready, or the Host's Start now) is
+        # the intent to start; the Countdown is the deadline it leads to.
+        self.start_signal: str | None = None     # None | READY_SIGNAL | HOST_SIGNAL
         self.countdown_end: float | None = None
-        self.countdown_forced = False
+        self.restart_from: str | None = None     # the run a restart the Lobby asked for replaces
         self.line: list[str] = []
         self.gate: str | None = None       # the member released most recently
         self.last_release = float("-inf")
@@ -103,6 +112,10 @@ class Lobby:
         self.finished_matches: deque[str] = deque(maxlen=32)
 
     # ----- derived facts -------------------------------------------------
+    @property
+    def countdown_forced(self) -> bool:
+        return self.start_signal == HOST_SIGNAL
+
     def ordered(self) -> list[Member]:
         return sorted(self.members.values(), key=lambda m: m.order)
 
@@ -223,16 +236,19 @@ class Lobby:
                     and report.get("game_match") in (None, member.match_id)
                     and _card(report.get("game_over")) is not None)
 
-    def _cancel_countdown(self, notice: str | None = None) -> None:
+    def _cancel_start(self) -> None:
+        self.start_signal = None
         self.countdown_end = None
-        self.countdown_forced = False
-        if notice:
-            self.notice = notice
+
+    def expect_restart(self) -> None:
+        """The Lobby asked for a game restart (map preparation): the next server run
+        keeps membership, order, Host, Ready and a still-valid start signal. An Owner
+        stop or a failure before that run is ready ends the expectation."""
+        self.restart_from = self.seen_run
 
     def _release(self, now: float) -> None:
         """The countdown ended: Ready players with their files go into the join line."""
-        self.countdown_end = None
-        self.countdown_forced = False
+        self._cancel_start()
         self.notice = None
         self.force_first = False
         free = self.max_players - self.taken_slots()
@@ -284,6 +300,11 @@ class Lobby:
         # A restart can finish between two check-ins; a new game run means it happened.
         run = self.run()
         restarted = bool(self.seen_run and run and run != self.seen_run)
+        expected = self.restart_from is not None
+        if expected and status.get("state") in ("stopped", "failed"):
+            # An Owner stop or a failure, not the restart the Lobby asked for.
+            expected = False
+            self.restart_from = None
         if restarted:
             self.finished_matches.clear()
             self.match_id = None
@@ -303,13 +324,18 @@ class Lobby:
                 del self.members[member.token]
 
         if not self.server_ready() or restarted:
-            if self.countdown_end is not None or self.line:
-                state = "starting" if restarted else status.get("state")
-                why = {"stopping": "the server is shutting down", "starting": "the server is restarting",
-                       "stopped": "the server went offline", "failed": "the server stopped"}.get(state, "the server isn't ready")
-                self.notice = f"Countdown called off: {why}. It starts again by itself once the server is back." \
-                    if self.countdown_end is not None else f"Joining called off: {why}. You keep your Ready."
-            self._cancel_countdown()
+            if expected:
+                # The restart the Lobby asked for: a still-valid start signal and its deadline stay.
+                if self.start_signal == READY_SIGNAL and not self.everyone_ready():
+                    self._cancel_start()
+            else:
+                if self.countdown_end is not None or self.line:
+                    state = "starting" if restarted else status.get("state")
+                    why = {"stopping": "the server is shutting down", "starting": "the server is restarting",
+                           "stopped": "the server went offline", "failed": "the server stopped"}.get(state, "the server isn't ready")
+                    self.notice = f"Countdown called off: {why}. It starts again by itself once the server is back." \
+                        if self.countdown_end is not None else f"Joining called off: {why}. You keep your Ready."
+                self._cancel_start()
             # Players still waiting in the line go back to gathering, Ready kept.
             for token in list(self.line):
                 member = self.members[token]
@@ -322,6 +348,8 @@ class Lobby:
                 return
         elif not was_ready:
             self.notice = None     # the server is back
+        if expected and run != self.restart_from:
+            self.restart_from = None   # the requested restart is up
 
         # Automatic joins: a Ready player whose download finished after the start.
         for member in self.ordered():
@@ -331,16 +359,16 @@ class Lobby:
                     member.phase, member.via = LINE, "auto"
                     self.line.append(member.token)
 
-        if self.countdown_end is not None:
-            if not self.countdown_forced and not self.everyone_ready():
-                self._cancel_countdown()
-            elif now >= self.countdown_end:
-                self._release(now)
-        elif self.everyone_ready() and not self.match_running():
+        if self.start_signal == READY_SIGNAL and not self.everyone_ready():
+            self._cancel_start()           # ordinary automatic cancellation
+        elif self.start_signal is None and self.everyone_ready() and not self.match_running():
+            self.start_signal = READY_SIGNAL
+        if self.start_signal is not None and self.countdown_end is None:
             self.countdown_end = now + COUNTDOWN
-            self.countdown_forced = False
             self.notice = None
             self.last_match = None
+        elif self.countdown_end is not None and now >= self.countdown_end:
+            self._release(now)
         if not self.match_running():
             self.match_start = None
             self.match_id = None
@@ -484,8 +512,7 @@ class Lobby:
         elif action == "unready":
             member.ready = False
             member.autojoin = False
-            if self.countdown_end is not None:
-                self._cancel_countdown()
+            self._cancel_start()           # including a Host's Start now
         elif action == "start":
             if self.host() is not member or member.phase != GATHERING or member.files == "failed":
                 raise LobbyError("not_allowed")
@@ -496,9 +523,7 @@ class Lobby:
             if self.countdown_end is not None:
                 self.countdown_end = now          # skip the rest of the countdown
             else:
-                self.countdown_end = now + COUNTDOWN
-                self.countdown_forced = True
-                self.notice = None
+                self.start_signal = HOST_SIGNAL   # the Countdown begins on the next tick
         elif action == "dropin":
             if member.phase != GATHERING or member.files != "done" or not self.match_running():
                 raise LobbyError("not_allowed")

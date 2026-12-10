@@ -32,8 +32,12 @@ _Avoid_: Owner, leader, admin
 A lobby player who has said they're set to start; their game files may still be downloading.
 _Avoid_: Loaded, waiting
 
+**Start signal**:
+The lobby's decision to start the next match: everyone gathering being Ready, or the host's Start now. It leads to the countdown. It ends when anyone turns Ready off, when an everyone-Ready signal stops holding (a newcomer, say), or when the game server stops being up, except through a restart the lobby asked for itself.
+_Avoid_: Start intent, trigger
+
 **Countdown**:
-The short wait after the lobby decides to start a match and before its Ready players connect. Everyone being Ready or the host's Start now begins it, and it is called off if anyone stops being Ready or the game server stops being up.
+The short wait after a start signal and before its Ready players connect. It is called off with its start signal; a restart the lobby asked for keeps its deadline, and the players connect once the server is back.
 _Avoid_: Timer, pregame
 
 **Drop in**:
