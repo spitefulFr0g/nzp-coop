@@ -11,6 +11,11 @@ log reader did on the systemd host, inside one asyncio process.
 * The last 80 lines / 30 KiB of game output are kept for the owner panel.
 * state.json (systemd-like properties) and readiness.json are published in
   the state directory, world-readable, for the two web apps.
+* prepare (from the player app's Lobby) runs a catalogue map for the next
+  Match under a selection and attempt identity, which readiness.json carries
+  for the run on that map. The map already running is reused without a
+  restart; a stopped game stays stopped. An Owner start, restart or stop goes
+  back to the Owner's choice.
 """
 from __future__ import annotations
 
@@ -112,6 +117,29 @@ class _Run:
     outcome: asyncio.Future | None = None
     failure_result: str | None = None
     tasks: list[asyncio.Task] = field(default_factory=list)
+    selection: str | None = None      # the Lobby selection and attempt this run was prepared for
+    attempt: str | None = None
+
+
+@dataclass(frozen=True)
+class _LobbyMap:
+    map: str
+    title: str
+    selection: str
+    attempt: str
+
+
+def catalogue_title(paths: GamePaths, name: str) -> str | None:
+    """The map's title when it is in this release's catalogue, else None."""
+    if not isinstance(name, str) or not MAP_NAME.fullmatch(name):
+        return None
+    try:
+        with zipfile.ZipFile(paths.pk3) as archive:
+            if f"maps/{name}.bsp" not in set(archive.namelist()):
+                return None
+            return _title(archive, name) or name
+    except (OSError, zipfile.BadZipFile):
+        return None
 
 
 class GameController:
@@ -137,6 +165,9 @@ class GameController:
         self._run: _Run | None = None
         self._stopping = False
         self._restart_task: asyncio.Task | None = None
+        self._lobby: _LobbyMap | None = None        # the Lobby's map, until an Owner start, restart or stop
+        self._prepare_task: asyncio.Task | None = None
+        self._ready_record: dict[str, Any] | None = None
 
     # ----- reporting ----------------------------------------------------------
     @property
@@ -189,7 +220,10 @@ class GameController:
                   "map_loaded": False, "fteqw_upgrade": False, "reason": reason}
         if run:
             record.update(map=run.map, map_title=run.title)
+            if run.selection:
+                record.update(selection=run.selection, attempt=run.attempt)
         record.update(extra)
+        self._ready_record = record if state == "ready" else None
         _atomic_json(self.paths.state_dir / "readiness.json", record)
 
     async def publish_initial(self) -> None:
@@ -203,6 +237,7 @@ class GameController:
                 outcome = self._run.outcome
             else:
                 self._cancel_restart()
+                self._lobby = None
                 error = await self._launch()
                 if error:
                     return {"ok": False, "error": error, "status": self.status()}
@@ -211,12 +246,57 @@ class GameController:
 
     async def restart(self, wait: bool = False, timeout: float | None = None) -> dict[str, Any]:
         async with self._lock:
+            self._lobby = None
             await self._stop_locked()
             error = await self._launch()
             if error:
                 return {"ok": False, "error": error, "status": self.status()}
             outcome = self._run.outcome
         return await self._await_outcome(outcome, wait, timeout)
+
+    async def prepare(self, name: str, selection: str, attempt: str) -> dict[str, Any]:
+        """Run a catalogue map for the Lobby's next Match. Replies at once; the
+        outcome is published in readiness.json for this selection and attempt."""
+        title = catalogue_title(self.paths, name)
+        if title is None:
+            return {"ok": False, "error": "unknown_map"}
+        request = _LobbyMap(name, title, selection, attempt)
+        async with self._lock:
+            run = self._run
+            alive = (run is not None and run.process is not None and run.process.returncode is None
+                     and self._active in {"activating", "active"} and not self._stopping)
+            if not alive:
+                return {"ok": False, "error": "not_running", "status": self.status()}
+            if run.map == name:
+                self._lobby = request
+                run.selection, run.attempt = selection, attempt
+                if self._ready_record is not None and self._ready_record.get("invocation_id") == run.run_id:
+                    # This run's latest probe already found the map: bind it to the selection.
+                    self._evidence("ready", self._ready_record["reason"], **{
+                        k: v for k, v in self._ready_record.items()
+                        if k not in {"state", "invocation_id", "reason", "map", "map_title", "selection", "attempt"}})
+                self._note(f"Lobby selection uses the running map {name}")
+                return {"ok": True, "outcome": "reused", "status": self.status()}
+            self._prune_starts()
+            if len(self._starts) >= self.timing.start_burst:
+                self._note(f"Lobby map {name} refused: {self.timing.start_burst} starts in {int(self.timing.start_window)} s")
+                return {"ok": False, "error": "start-limit-hit", "status": self.status()}
+            self._lobby = request
+            # An earlier task still waiting for the lock sees it was superseded and does nothing.
+            self._prepare_task = asyncio.create_task(self._prepare_run(request))
+        return {"ok": True, "outcome": "preparing", "status": self.status()}
+
+    async def _prepare_run(self, request: _LobbyMap) -> None:
+        try:
+            async with self._lock:
+                if self._lobby is not request:
+                    return     # an Owner action or a later selection came first
+                self._note(f"preparing Lobby map {request.map}")
+                await self._stop_locked()
+                self._cancel_restart()
+                await self._launch()
+        except asyncio.CancelledError:
+            pass
 
     async def _await_outcome(self, outcome: asyncio.Future | None, wait: bool, timeout: float | None) -> dict[str, Any]:
         if not wait or outcome is None:
@@ -239,9 +319,11 @@ class GameController:
             self._evidence("failed", "start limit reached")
             return "start-limit-hit"
         self._starts.append(self._clock())
-        name, title = choose_map(self.paths, self._note)
+        lobby = self._lobby
+        name, title = (lobby.map, lobby.title) if lobby else choose_map(self.paths, self._note)
         run = _Run(run_id=secrets.token_hex(16), map=name, title=title,
-                   outcome=asyncio.get_running_loop().create_future())
+                   outcome=asyncio.get_running_loop().create_future(),
+                   selection=lobby.selection if lobby else None, attempt=lobby.attempt if lobby else None)
         self._run = run
         self._active, self._sub, self._result, self._exit_status = "activating", "start", "success", None
         _atomic_json(self.paths.state_dir / "map.json", {"map": name, "title": title})
@@ -370,6 +452,7 @@ class GameController:
     # ----- stop -----------------------------------------------------------------
     async def stop(self) -> dict[str, Any]:
         async with self._lock:
+            self._lobby = None
             await self._stop_locked()
         return {"ok": True, "status": self.status()}
 
@@ -413,3 +496,5 @@ class GameController:
     async def shutdown(self) -> None:
         await self.stop()
         self._cancel_restart()
+        if self._prepare_task and not self._prepare_task.done():
+            self._prepare_task.cancel()

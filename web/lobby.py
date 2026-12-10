@@ -13,6 +13,12 @@ apart from the Countdown deadline it leads to. A game restart the Lobby asked
 for itself (expect_restart) keeps membership, order, Host, Ready, the start
 signal and its deadline; an Owner stop or a failure calls them off as before.
 
+Between Matches the Host can choose the next map (choose). The Lobby gives the
+choice a selection and an attempt identity and asks the supervisor to prepare
+it (preparation, prepared). The Countdown starts, and an expired one releases
+its players, only once the supervisor's published evidence shows that map
+running for that selection and attempt on the current server run.
+
 Each member's own browser is the authority on whether it is connecting,
 connected or playing (it reads the engine console). The lobby is the authority
 on the roster, the countdown and when each player may connect.
@@ -57,6 +63,20 @@ class LobbyError(Exception):
     def __init__(self, code: str):
         super().__init__(code)
         self.code = code
+
+
+@dataclass
+class Selection:
+    """The Host's choice of map for the next Match."""
+    map: str
+    title: str
+    id: str = ""
+    attempt: str = ""
+    dispatched: bool = False
+
+    def __post_init__(self):
+        self.id = self.id or secrets.token_hex(8)
+        self.attempt = self.attempt or secrets.token_hex(8)
 
 
 @dataclass
@@ -110,6 +130,7 @@ class Lobby:
         self.last_match: dict[str, Any] | None = None
         self.match_id: str | None = None
         self.finished_matches: deque[str] = deque(maxlen=32)
+        self.selection: Selection | None = None  # the Host's map for the next Match, until it starts
 
     # ----- derived facts -------------------------------------------------
     @property
@@ -125,6 +146,15 @@ class Lobby:
 
     def server_ready(self) -> bool:
         return self.status.get("state") == "ready" and self.status.get("ready") is True
+
+    def selection_confirmed(self) -> bool:
+        """The supervisor's current run is ready on the selected map, prepared for this
+        exact selection and attempt. Nothing else (a start acknowledgement, the map
+        alone, a run prepared for another selection) counts."""
+        chosen = self.selection
+        return chosen is None or (self.server_ready() and self.status.get("map") == chosen.map
+                                  and self.status.get("selection") == chosen.id
+                                  and self.status.get("attempt") == chosen.attempt)
 
     def run(self) -> str:
         return str(self.status.get("run") or "")
@@ -249,6 +279,7 @@ class Lobby:
     def _release(self, now: float) -> None:
         """The countdown ended: Ready players with their files go into the join line."""
         self._cancel_start()
+        self.selection = None              # used by this Match
         self.notice = None
         self.force_first = False
         free = self.max_players - self.taken_slots()
@@ -329,6 +360,8 @@ class Lobby:
                 if self.start_signal == READY_SIGNAL and not self.everyone_ready():
                     self._cancel_start()
             else:
+                if restarted or status.get("state") in ("stopping", "stopped", "failed"):
+                    self.selection = None  # the server it was prepared on is gone
                 if self.countdown_end is not None or self.line:
                     state = "starting" if restarted else status.get("state")
                     why = {"stopping": "the server is shutting down", "starting": "the server is restarting",
@@ -363,11 +396,13 @@ class Lobby:
             self._cancel_start()           # ordinary automatic cancellation
         elif self.start_signal is None and self.everyone_ready() and not self.match_running():
             self.start_signal = READY_SIGNAL
+        confirmed = self.selection_confirmed()
         if self.start_signal is not None and self.countdown_end is None:
-            self.countdown_end = now + COUNTDOWN
-            self.notice = None
-            self.last_match = None
-        elif self.countdown_end is not None and now >= self.countdown_end:
+            if confirmed:
+                self.countdown_end = now + COUNTDOWN
+                self.notice = None
+                self.last_match = None
+        elif self.countdown_end is not None and now >= self.countdown_end and confirmed:
             self._release(now)
         if not self.match_running():
             self.match_start = None
@@ -375,6 +410,36 @@ class Lobby:
 
         if self.line and self._gate_open(now):
             self._release_next(now)
+
+    # ----- the next map ----------------------------------------------------
+    def choose(self, member: Member, name: str, title: str) -> None:
+        """The Host's choice of a catalogue map (validated by the caller) for the next Match."""
+        if self.host() is not member or self.match_running():
+            raise LobbyError("not_allowed")
+        self.selection = Selection(name, title)
+
+    def preparation(self) -> dict[str, str] | None:
+        """The preparation request still to send for the latest selection, at most once."""
+        chosen = self.selection
+        if chosen is None or chosen.dispatched:
+            return None
+        chosen.dispatched = True
+        self.expect_restart()
+        return {"cmd": "prepare", "map": chosen.map, "selection": chosen.id, "attempt": chosen.attempt}
+
+    def prepared(self, request: dict[str, str], reply: dict[str, Any]) -> None:
+        """The supervisor's answer to a preparation request: accepted (a restart is coming),
+        reused (no restart) or refused. Only its evidence later confirms the map."""
+        chosen = self.selection
+        if chosen is None or (chosen.id, chosen.attempt) != (request.get("selection"), request.get("attempt")):
+            return
+        if reply.get("ok") is True and reply.get("outcome") == "preparing":
+            return
+        self.restart_from = None
+        if reply.get("ok") is not True:
+            self.selection = None
+            self.notice = ("Server start limit reached. Try again in a few minutes."
+                           if reply.get("error") == "start-limit-hit" else f"Couldn't prepare {chosen.title}.")
 
     # ----- requests ------------------------------------------------------
     def join(self, name: str, now: float, report: dict[str, Any] | None = None) -> Member:
@@ -516,7 +581,7 @@ class Lobby:
         elif action == "start":
             if self.host() is not member or member.phase != GATHERING or member.files == "failed":
                 raise LobbyError("not_allowed")
-            if not self.server_ready() or self.match_running():
+            if (not self.server_ready() and self.selection is None) or self.match_running():
                 raise LobbyError("not_allowed")
             member.ready = True
             self.last_match = None
@@ -556,7 +621,17 @@ class Lobby:
         countdown = None
         if self.countdown_end is not None:
             countdown = max(0.0, round(self.countdown_end - now, 1))
-        busy = countdown is not None or bool(self.line) or any(m.phase == CONNECTING or m.autojoin for m in self.members.values())
+        selection = None
+        if self.selection is not None:
+            if self.selection_confirmed():
+                state = "ready"
+            elif self.countdown_end is not None and now >= self.countdown_end:
+                state, countdown = "waiting", None
+            else:
+                state = "preparing"
+            selection = {"map": self.selection.map, "title": self.selection.title, "state": state}
+        busy = (countdown is not None or bool(self.line) or (selection is not None and selection["state"] != "ready")
+                or any(m.phase == CONNECTING or m.autojoin for m in self.members.values()))
         data: dict[str, Any] = {
             "members": roster,
             "outside": self.outsiders(),
@@ -566,7 +641,9 @@ class Lobby:
             "max_players": self.max_players,
             "countdown": countdown,
             "countdown_total": COUNTDOWN,
-            "waiting_for_server": (not self.server_ready() and not running and self.everyone_ready()),
+            "waiting_for_server": (not self.server_ready() and not running and self.everyone_ready()
+                                   and selection is None),
+            "selection": selection,
             "notice": self.notice,
             "poll": 1 if busy else 2,
             "last_match": self.last_match,

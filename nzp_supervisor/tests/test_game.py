@@ -216,5 +216,86 @@ class LogAndBudgetTests(ControllerTestCase):
         self.assertEqual(set(status), {"active_state", "sub_state", "run_id", "result", "exit_status", "map", "starts_in_window"})
 
 
+SEL_A, SEL_B, TRY_1, TRY_2 = "a" * 16, "b" * 16, "1" * 16, "2" * 16
+
+
+class LobbyPreparationTests(ControllerTestCase):
+    """prepare: the Lobby's request to run a catalogue map for the next Match."""
+
+    async def prepared(self, name, selection, attempt):
+        await self.until(lambda: self.readiness().get("selection") == selection and self.readiness()["state"] == "ready")
+        evidence = self.readiness()
+        self.assertEqual((evidence["map"], evidence["attempt"]), (name, attempt))
+        self.assertEqual(evidence["invocation_id"], self.controller.status()["run_id"])
+        self.assertEqual(self.state_file()["InvocationID"], evidence["invocation_id"])
+        return evidence
+
+    async def test_a_different_map_restarts_the_game_on_it_and_publishes_the_selection(self):
+        await self.controller.start(wait=True, timeout=5)
+        before = self.controller.status()["run_id"]
+        reply = await self.controller.prepare("4all", SEL_A, TRY_1)
+        self.assertEqual((reply["ok"], reply["outcome"]), (True, "preparing"))
+        evidence = await self.prepared("4all", SEL_A, TRY_1)
+        self.assertNotEqual(evidence["invocation_id"], before)
+        self.assertEqual(evidence["map_title"], "F4ll")
+        self.assertEqual(json.loads((self.paths.state_dir / "map.json").read_text())["map"], "4all")
+        self.assertIn("4all", self.probes)
+        self.assertEqual(self.controller.status()["starts_in_window"], 2)
+
+    async def test_the_map_already_running_is_reused_without_a_restart(self):
+        self.paths.choice.write_text("4all\n")
+        await self.controller.start(wait=True, timeout=5)
+        await self.until(lambda: self.readiness()["state"] == "ready")
+        run_id = self.controller.status()["run_id"]
+        reply = await self.controller.prepare("4all", SEL_A, TRY_1)
+        self.assertEqual((reply["ok"], reply["outcome"]), (True, "reused"))
+        evidence = self.readiness()          # published at once, from this run's own probe
+        self.assertEqual((evidence["state"], evidence["selection"], evidence["attempt"]), ("ready", SEL_A, TRY_1))
+        self.assertEqual(evidence["invocation_id"], run_id)
+        self.assertEqual(self.controller.status()["run_id"], run_id)
+        self.assertEqual(self.controller.status()["starts_in_window"], 1)
+
+    async def test_only_maps_in_the_release_catalogue_are_prepared(self):
+        await self.controller.start(wait=True, timeout=5)
+        run_id = self.controller.status()["run_id"]
+        for name in ("missing_map", "../ndu", "+exec evil"):
+            reply = await self.controller.prepare(name, SEL_A, TRY_1)
+            self.assertEqual((reply["ok"], reply["error"]), (False, "unknown_map"), name)
+        await asyncio.sleep(0.2)
+        self.assertEqual(self.controller.status()["run_id"], run_id)
+        self.assertNotIn("selection", self.readiness())
+
+    async def test_a_stopped_game_is_not_started_by_the_lobby(self):
+        reply = await self.controller.prepare("4all", SEL_A, TRY_1)
+        self.assertEqual((reply["ok"], reply["error"]), (False, "not_running"))
+        await asyncio.sleep(0.2)
+        self.assertEqual(self.controller.status()["active_state"], "inactive")
+        self.assertEqual(self.controller.status()["starts_in_window"], 0)
+
+    async def test_the_start_budget_refuses_preparation_and_keeps_the_running_game(self):
+        self.controller = self.make(timing=Timing(ready_timeout=3.0, starting_interval=0.05, ready_interval=0.1,
+                                                  restart_delay=0.05, stop_timeout=1.0, start_burst=2, start_window=300.0))
+        await self.controller.start(wait=True, timeout=5)
+        await self.controller.prepare("4all", SEL_A, TRY_1)
+        await self.prepared("4all", SEL_A, TRY_1)
+        run_id = self.controller.status()["run_id"]
+        reply = await self.controller.prepare("ndu", SEL_B, TRY_2)
+        self.assertEqual((reply["ok"], reply["error"]), (False, "start-limit-hit"))
+        await asyncio.sleep(0.2)
+        status = self.controller.status()
+        self.assertEqual((status["run_id"], status["active_state"], status["starts_in_window"]), (run_id, "active", 2))
+        self.assertEqual(self.readiness()["selection"], SEL_A)
+
+    async def test_an_owner_restart_returns_to_the_owner_choice(self):
+        await self.controller.start(wait=True, timeout=5)
+        await self.controller.prepare("4all", SEL_A, TRY_1)
+        await self.prepared("4all", SEL_A, TRY_1)
+        await self.controller.restart(wait=True, timeout=5)
+        await self.until(lambda: self.readiness()["state"] == "ready")
+        evidence = self.readiness()
+        self.assertEqual(evidence["map"], "ndu")
+        self.assertNotIn("selection", evidence)
+
+
 if __name__ == "__main__":
     unittest.main()
