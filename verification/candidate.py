@@ -403,6 +403,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--steps", nargs="+", default=["s5"], help="browser scenarios (default: s5, Game Over -> Lobby)")
     ap.add_argument("--fixtures", type=Path, help="a verification fixture file (web/fixtures.py) for this run only")
     ap.add_argument("--budget-timeout", type=float, default=600.0, help="longest wait for start budget, seconds")
+    ap.add_argument("--summary", type=Path, help="also write summary.json here")
     ap.add_argument("--keep-profiles", action="store_true", help="keep the browser profiles in the run directory")
     args = ap.parse_args(argv)
     try:
@@ -472,6 +473,8 @@ def main(argv: list[str] | None = None) -> int:
         if run is not None:
             summary["container"] = {"name": run.name, "origin": run.origin, "fixtures": run.fixtures is not None}
         (out / "summary.json").write_text(json.dumps(summary, indent=1) + "\n")
+        if args.summary:
+            args.summary.write_text(json.dumps(summary, indent=1) + "\n")
         text = summary_text(summary) if "budget_wait_s" in summary else \
             f"candidate run: FAIL\n{summary.get('error', 'did not finish')}\n"
         (out / "summary.txt").write_text(text)

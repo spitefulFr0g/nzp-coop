@@ -354,6 +354,8 @@ def main(argv: list[str] | None = None) -> int:
                 "--budget-timeout", str(args.budget_timeout)]
         if args.fixtures:
             argv += ["--fixtures", args.fixtures]
+        if args.summary:
+            argv += ["--summary", args.summary]
         return subprocess.run(argv, cwd=ROOT).returncode
     if args.cmd == "integration" and args.fixtures:
         ap.error("--fixtures needs --candidate: fixtures are only for an isolated candidate container")

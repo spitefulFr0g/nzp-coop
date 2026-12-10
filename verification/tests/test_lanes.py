@@ -300,6 +300,10 @@ class CandidateIntegrationTests(unittest.TestCase):
         self.assertEqual(calls, [[sys.executable, "-B", "verification/candidate.py", "--steps", "s5",
                                   "--budget-timeout", "900.0"]])
 
+    def test_a_summary_file_is_passed_on(self):
+        code, calls = self.run_main("--candidate", "--steps", "s5", "--summary", "verification/out/run.json")
+        self.assertEqual(calls[0][-2:], ["--summary", "verification/out/run.json"])
+
     def test_fixtures_are_passed_on_only_with_a_candidate(self):
         code, calls = self.run_main("--candidate", "--steps", "s5", "--fixtures", "verification/out/f.json")
         self.assertEqual(calls[0][-2:], ["--fixtures", "verification/out/f.json"])
