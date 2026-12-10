@@ -86,6 +86,11 @@ class ContainerTests(unittest.TestCase):
         self.assertIn("no-new-privileges:true", argv)
         self.assertEqual(argv[argv.index("--platform") + 1], "linux/amd64")
 
+    def test_the_default_image_and_compose_files_never_set_the_fixture_switch(self):
+        for name in ("Dockerfile", "compose.yaml", ".env.example", "container/bin/nzp-supervisor",
+                     "container/bin/nzp-ctl"):
+            self.assertNotIn("NZP_VERIFICATION_FIXTURES", (ROOT / name).read_text(), name)
+
     def test_no_fixtures_unless_a_run_asks_for_them(self):
         argv = candidate.container_command(self.run_settings())
         self.assertFalse([a for a in argv if "fixtures" in a.lower()])

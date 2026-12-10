@@ -101,9 +101,10 @@ class RotationTests(unittest.TestCase):
 
 
 class VerificationFixtureSwitchTests(unittest.TestCase):
-    """The player app's verification fixtures (web/fixtures.py) are unreachable by default."""
+    """The player app's verification fixtures (web/fixtures.py) are unreachable by default.
 
-    ROOT = Path(__file__).resolve().parents[2]
+    That the image and Compose files never set the switch is checked in
+    verification/tests/test_candidate.py (they are not in the image's test stage)."""
 
     def env_for(self, environ: dict[str, str]) -> dict[str, str]:
         supervisor = main.Supervisor.__new__(main.Supervisor)
@@ -113,10 +114,6 @@ class VerificationFixtureSwitchTests(unittest.TestCase):
 
     def test_a_default_configuration_gives_the_apps_no_fixture_file(self):
         self.assertNotIn("NZP_VERIFICATION_FIXTURES", self.env_for({}))
-
-    def test_the_default_image_and_compose_files_never_set_the_switch(self):
-        for name in ("Dockerfile", "compose.yaml", ".env.example", "container/bin/nzp-supervisor"):
-            self.assertNotIn("NZP_VERIFICATION_FIXTURES", (self.ROOT / name).read_text(), name)
 
     def test_an_isolated_verification_instance_passes_its_fixture_file_to_the_apps(self):
         env = self.env_for({"NZP_VERIFICATION_FIXTURES": "/run/nzp-verification/fixtures.json"})
