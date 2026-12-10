@@ -13,6 +13,8 @@ Commands:
   select      --baseline MANIFEST.json|listing  or  --paths P...      print the lanes as JSON
   fast        (same path options) [--summary FILE]                 run the fast lane
   plan        --steps STEP...                                      integration order and start needs
+  integration --candidate --steps STEP... [--fixtures FILE]       build or reuse a candidate image, run
+              the browser steps against it in its own container and tear it down (candidate.py)
   integration --container NAME --steps STEP... [--summary FILE]    run integration steps in order,
               waiting for start budget first; browser steps take their settings from the
               environment (see lobby-browsers/lib.mjs) with NZP_CONTAINER set to NAME (a
@@ -68,6 +70,9 @@ RULES: list[tuple[str, list[str], list[str], bool, bool, list[str]]] = [
     ("verification/tests/*", ["verification"], [], False, False, []),
     ("verification/lanes.py", ["verification"], [], False, False, []),
     ("verification/__init__.py", ["verification"], [], False, False, []),
+    ("verification/candidate.py", ["verification"], ["py-compile"], False, False, []),
+    # The pinned browser runtime every scenario runs on.
+    ("verification/browser-runtime/*", ["verification"], [], False, False, BROWSER),
     ("verification/check_gateway.py", [], ["py-compile"], False, False, ["gateway"]),
     ("verification/check_owner.py", [], ["py-compile"], False, False, ["owner"]),
     ("verification/lobby-browsers/lib.mjs", ["verification"], ["node-check"], False, False, BROWSER),
@@ -159,17 +164,22 @@ def changed_paths(baseline: dict[str, str], current: dict[str, str]) -> list[str
 
 # ---- start budget and integration order ----------------------------------------------
 def wait_for_start_budget(need: int, status: Callable[[], dict], *, sleep=time.sleep, clock=time.monotonic,
-                          timeout: float = 600.0, poll: float = 5.0, burst: int = START_BURST) -> float:
+                          timeout: float = 600.0, poll: float = 5.0, burst: int = START_BURST,
+                          report: Callable[[str], None] = lambda note: None) -> float:
     """Wait until `need` more starts fit in the supervisor's window; returns seconds waited.
 
     Reads the supervisor's own count (nzp-ctl status: starts_in_window), never the game.
-    A need above the limit waits for an empty window."""
+    A need above the limit waits for an empty window. `report` hears once that a wait began."""
     need = min(need, burst)
     begin = clock()
+    reported = False
     while True:
         used = int(status().get("starts_in_window", 0))
         if used + need <= burst:
             return clock() - begin
+        if not reported:
+            report(f"start budget: {used} starts in the window, {need} needed; waiting up to {int(timeout)} s")
+            reported = True
         if clock() - begin >= timeout:
             raise TimeoutError(f"start budget: {used} starts in the window, {need} needed")
         sleep(poll)
@@ -304,7 +314,12 @@ def main(argv: list[str] | None = None) -> int:
         p.add_argument("--summary")
     p = sub.add_parser("plan"); p.add_argument("--steps", nargs="+", required=True)
     p = sub.add_parser("integration")
-    p.add_argument("--container", required=True); p.add_argument("--steps", nargs="+", required=True)
+    target = p.add_mutually_exclusive_group(required=True)
+    target.add_argument("--container", help="a running container to check")
+    target.add_argument("--candidate", action="store_true",
+                        help="build or reuse a candidate image and check it in its own container (candidate.py)")
+    p.add_argument("--steps", nargs="+", required=True)
+    p.add_argument("--fixtures", help="with --candidate: a verification fixture file (web/fixtures.py)")
     p.add_argument("--summary"); p.add_argument("--budget-timeout", type=float, default=600.0)
     p = sub.add_parser("build"); p.add_argument("--tag", required=True); p.add_argument("--summary")
     p.add_argument("--log", help="write the build output here")
@@ -325,7 +340,8 @@ def main(argv: list[str] | None = None) -> int:
         if "py-compile" in sel["static"]:
             records.append(measure("static:py-compile", ["python3", "-B", "-c",
                                    "import ast,sys\nfor f in sys.argv[1:]: ast.parse(open(f).read(), f)",
-                                   "verification/check_gateway.py", "verification/check_owner.py"]))
+                                   "verification/check_gateway.py", "verification/check_owner.py",
+                                   "verification/candidate.py"]))
         if "node-check" in sel["static"]:
             for f in sorted((ROOT / "verification/lobby-browsers").glob("*.mjs")):
                 records.append(measure(f"static:node-check:{f.name}", ["node", "--check", str(f.relative_to(ROOT))]))
@@ -333,6 +349,14 @@ def main(argv: list[str] | None = None) -> int:
         print(json.dumps({"selection": sel, "fast": [{k: r[k] for k in ("step", "exit", "elapsed_s")} for r in records],
                           "still_required": {k: sel[k] for k in ("image", "compose", "integration")}}, indent=1))
         return 1 if any(r["exit"] for r in records) else 0
+    if args.cmd == "integration" and args.candidate:
+        argv = [sys.executable, "-B", "verification/candidate.py", "--steps", *args.steps,
+                "--budget-timeout", str(args.budget_timeout)]
+        if args.fixtures:
+            argv += ["--fixtures", args.fixtures]
+        return subprocess.run(argv, cwd=ROOT).returncode
+    if args.cmd == "integration" and args.fixtures:
+        ap.error("--fixtures needs --candidate: fixtures are only for an isolated candidate container")
     if args.cmd == "integration":
         try:
             env = child_environment(args.container, dict(os.environ))
@@ -344,7 +368,9 @@ def main(argv: list[str] | None = None) -> int:
         status = lambda: _docker_status(args.container)
         for step in plan(args.steps):
             name = step["step"]
-            waited = wait_for_start_budget(step["starts"], status, timeout=args.budget_timeout) if step["starts"] else 0.0
+            waited = wait_for_start_budget(step["starts"], status, timeout=args.budget_timeout,
+                                           report=lambda note: print(f"lanes: {note}", file=sys.stderr, flush=True)) \
+                if step["starts"] else 0.0
             if name == "ensure-running":
                 if status().get("active_state") == "active":
                     records.append({"kind": "measured", "step": name, "exit": 0, "elapsed_s": 0.0, "attempt": 1,

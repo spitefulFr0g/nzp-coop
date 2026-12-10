@@ -1,0 +1,130 @@
+"""Verification fixtures: off unless an isolated verification instance names a fixture file.
+
+Seen through the authenticated Lobby API: the Countdown a fixture file sets is the one
+players get, and without the switch the real five-second Countdown applies.
+"""
+from __future__ import annotations
+
+import json
+import os
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+from web import fixtures
+from web.auth import create_app
+from web.tests.test_apps import fixture_hash
+from web.tests.test_lobby import Clock
+
+ORIGIN = "https://nzp.example"
+
+
+class FixtureSwitchEndpoint(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.readiness = Path(self.temp.name) / "readiness.json"
+        self.readiness.write_text(json.dumps({
+            "state": "ready", "invocation_id": "inv-1", "updated": 4102444800, "map_loaded": True,
+            "fteqw_upgrade": True, "map": "ndu", "map_title": "Nacht der Untoten", "players": [], "player_count": 0,
+        }))
+
+    def write(self, body) -> str:
+        path = Path(self.temp.name) / "fixtures.json"
+        path.write_text(json.dumps(body))
+        return str(path)
+
+    def app_with(self, environ: dict[str, str]):
+        """The player app as the supervisor starts it, with `environ` on top of a clean environment."""
+        clean = {k: v for k, v in os.environ.items() if k != fixtures.ENV}
+        self.clock = Clock()
+        with mock.patch.dict(os.environ, {**clean, **environ}, clear=True):
+            app = create_app({
+                "TESTING": True, "SECRET_KEY": "fixtures", "PLAYER_PASSWORD_HASH": fixture_hash("pw"),
+                "PUBLIC_ORIGINS": (ORIGIN,), "READINESS_FILE": str(self.readiness), "READINESS_MAX_AGE": 1e12,
+                "GAME_STATE": lambda: {"ActiveState": "active", "SubState": "running", "InvocationID": "inv-1",
+                                       "Result": "success"},
+                "STATUS_CACHE_SECONDS": 0.0, "LOBBY_CLOCK": self.clock,
+                "MAPS_PK3": str(Path(self.temp.name) / "missing.pk3"),
+            })
+        self.client = app.test_client()
+        with self.client.session_transaction() as sess:
+            sess["authenticated"] = True
+            sess.permanent = True
+
+    def post(self, body):
+        return self.client.post("/api/lobby", json=body, headers={"Origin": ORIGIN}).get_json()
+
+    def alice_ready_then(self, seconds: float) -> tuple[dict, dict]:
+        """Alice joins and marks Ready; returns the Lobby at once and `seconds` later."""
+        report = {"files": "done", "state": "gathering"}
+        token = self.post({"op": "join", "name": "Alice", "report": report})["token"]
+        started = self.post({"op": "ready", "token": token, "report": report})["lobby"]
+        self.clock.now += seconds
+        later = self.post({"op": "checkin", "token": token, "report": report})["lobby"]
+        return started, later
+
+    def test_without_the_switch_players_get_the_real_five_second_countdown(self):
+        self.assertIsNone(fixtures.from_environ({}))
+        self.app_with({})
+        started, later = self.alice_ready_then(2.5)
+        self.assertEqual((started["countdown"], started["countdown_total"]), (5.0, 5.0))
+        self.assertEqual(later["countdown"], 2.5)
+        self.assertEqual(later["you"]["phase"], "gathering")
+
+    def test_a_named_fixture_file_sets_the_countdown_players_get(self):
+        self.app_with({fixtures.ENV: self.write({"countdown_seconds": 2})})
+        started, later = self.alice_ready_then(2.5)
+        self.assertEqual((started["countdown"], started["countdown_total"]), (2.0, 2.0))
+        self.assertIsNone(later["countdown"])
+        self.assertNotEqual(later["you"]["phase"], "gathering", "the shortened Countdown released Alice")
+
+    def test_a_named_but_unusable_fixture_file_stops_the_app_instead_of_being_ignored(self):
+        with self.assertRaises(fixtures.FixtureError):
+            self.app_with({fixtures.ENV: self.write({"countdown_seconds": "fast"})})
+        with self.assertRaises(fixtures.FixtureError):
+            self.app_with({fixtures.ENV: str(Path(self.temp.name) / "absent.json")})
+
+
+class FixtureFileTests(unittest.TestCase):
+    """The file format the ballot and preparation features read their scripted timing from."""
+
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+
+    def load(self, body):
+        path = Path(self.temp.name) / "fixtures.json"
+        path.write_text(json.dumps(body))
+        return fixtures.from_environ({fixtures.ENV: str(path)})
+
+    def test_defaults_are_the_real_timings_with_no_scripted_preparation(self):
+        found = self.load({})
+        self.assertEqual((found.countdown_seconds, found.ballot_seconds), (5.0, 7.0))
+        self.assertIsNone(found.preparation_script().next())
+
+    def test_scripted_preparation_results_are_handed_out_in_order_then_the_real_preparation_runs(self):
+        found = self.load({"ballot_seconds": 3, "preparation": [
+            {"delay_s": 4, "result": "ok"}, {"delay_s": 0.5, "result": "failed"}, {"result": "start_limit"}]})
+        self.assertEqual(found.ballot_seconds, 3.0)
+        script = found.preparation_script()
+        # A long first delay and a short second one let the second attempt finish first:
+        # a reordered, stale completion.
+        self.assertEqual(script.next(), fixtures.PreparationStep(delay_s=4.0, result="ok"))
+        self.assertEqual(script.next(), fixtures.PreparationStep(delay_s=0.5, result="failed"))
+        self.assertEqual(script.next(), fixtures.PreparationStep(delay_s=0.0, result="start_limit"))
+        self.assertIsNone(script.next())
+
+    def test_invalid_settings_are_refused(self):
+        for body in ({"countdown_seconds": 0}, {"countdown_seconds": True}, {"ballot_seconds": 999},
+                     {"surprise": 1}, {"preparation": [{"result": "maybe"}]},
+                     {"preparation": [{"delay_s": -1, "result": "ok"}]}, {"preparation": {"result": "ok"}}, [1, 2]):
+            with self.assertRaises(fixtures.FixtureError, msg=body):
+                self.load(body)
+        with self.assertRaises(fixtures.FixtureError):
+            fixtures.from_environ({fixtures.ENV: "relative/fixtures.json"})
+
+
+if __name__ == "__main__":
+    unittest.main()

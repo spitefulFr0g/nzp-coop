@@ -26,6 +26,8 @@ const EXE = process.env.CHROME || undefined;
 const CONTAINER = process.env.NZP_CONTAINER || 'nzp-coop-nzp-1';
 const HERE = path.dirname(new URL(import.meta.url).pathname);
 export const OUT = process.env.NZP_OUT || path.join(HERE, 'out');
+// Each browser's console, connection and navigation record is kept as <scenario>-<label>.log.
+const SCENARIO = path.basename(process.argv[1] || 'scenario', '.mjs');
 fs.mkdirSync(OUT, { recursive: true });
 const PASSWORD = fs.readFileSync(need('NZP_PASSWORD_FILE'), 'utf8').trim();
 export const T0 = Date.now();
@@ -57,6 +59,8 @@ export class Client {
     this.page.on('console', (m) => { const text = m.text(); this.lines.push(`${t()} ${text}`); });
     this.page.on('pageerror', (e) => this.lines.push(`${t()} PAGEERROR ${e.message}`));
     this.page.on('dialog', (d) => d.accept().catch(() => {}));
+    this.page.on('framenavigated', (f) => { if (f === this.page.mainFrame()) this.lines.push(`${t()} NAVIGATED ${f.url()}`); });
+    this.page.on('load', () => this.lines.push(`${t()} LOADED`));
     // Test a launcher.js that isn't deployed yet against the live server.
     if (process.env.LAUNCHER_JS) {
       const body = fs.readFileSync(process.env.LAUNCHER_JS, 'utf8');
@@ -127,7 +131,10 @@ export class Client {
 
   gameLines() { return this.lines.filter((l) => /Connected to wss?:|has joined|Issuing server restart|-{10,}|Host_EndGame|oh noes|isconnect|server is full|dropped|connected\./.test(l)); }
 
-  async close() { try { await this.ctx.close(); } catch { /* gone */ } }
+  async close() {
+    try { fs.writeFileSync(path.join(OUT, `${SCENARIO}-${this.label}.log`), this.lines.join('\n') + '\n'); } catch { /* best effort */ }
+    try { await this.ctx.close(); } catch { /* gone */ }
+  }
 }
 
 // The supervisor's own start count (nzp-ctl status), never a game query. Waits until `need`

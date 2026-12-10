@@ -22,7 +22,8 @@ from itsdangerous import URLSafeTimedSerializer
 from werkzeug.security import check_password_hash
 
 from .control import DEFAULT_STATE_FILE, read_state
-from .lobby import MAX_PLAYERS, Lobby, LobbyError
+from . import fixtures
+from .lobby import COUNTDOWN, MAX_PLAYERS, Lobby, LobbyError
 from .maps import MAP_NAME as _MAP_FILE_NAME, available_maps, map_image
 
 _LOGIN_PAGE = """<!doctype html>
@@ -250,6 +251,8 @@ def create_app(config: dict[str, Any] | None = None) -> Flask:
         LOBBY_CLOCK=time.monotonic,
         STATUS_CACHE_SECONDS=1.0,
         MAX_PLAYERS=max_players,
+        # None unless an isolated verification instance names a fixture file (web/fixtures.py).
+        FIXTURES=fixtures.from_environ(os.environ),
     )
     if config:
         app.config.update(config)
@@ -281,7 +284,9 @@ def create_app(config: dict[str, Any] | None = None) -> Flask:
     app.extensions["nzp_session_key"] = session_key
     app.session_interface = _PlayerSessionInterface()
 
-    lobby = Lobby(clock=app.config["LOBBY_CLOCK"], max_players=app.config["MAX_PLAYERS"])
+    found = app.config["FIXTURES"]
+    lobby = Lobby(clock=app.config["LOBBY_CLOCK"], max_players=app.config["MAX_PLAYERS"],
+                  countdown=found.countdown_seconds if found else COUNTDOWN)
     app.extensions["nzp_lobby"] = lobby
     status_cache: dict[str, Any] = {"at": float("-inf"), "value": None}
 

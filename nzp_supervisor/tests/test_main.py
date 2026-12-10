@@ -98,3 +98,31 @@ class RotationTests(unittest.TestCase):
         game = FakeGame(start_reply={"ok": False, "error": "start-limit-hit"})
         self.assertEqual(self.rotate(game, broken), {"ok": False, "outcome": "unchanged", "restart_error": "start-limit-hit"})
         self.assertEqual(game.calls, ["stop", "start"])
+
+
+class VerificationFixtureSwitchTests(unittest.TestCase):
+    """The player app's verification fixtures (web/fixtures.py) are unreachable by default."""
+
+    ROOT = Path(__file__).resolve().parents[2]
+
+    def env_for(self, environ: dict[str, str]) -> dict[str, str]:
+        supervisor = main.Supervisor.__new__(main.Supervisor)
+        supervisor.config = load_config(environ)
+        supervisor.release = {"release_id": "rid", "game_pk3": "/opt/nzp/releases/rid/client/nzp/game.pk3"}
+        return supervisor.app_env({})
+
+    def test_a_default_configuration_gives_the_apps_no_fixture_file(self):
+        self.assertNotIn("NZP_VERIFICATION_FIXTURES", self.env_for({}))
+
+    def test_the_default_image_and_compose_files_never_set_the_switch(self):
+        for name in ("Dockerfile", "compose.yaml", ".env.example", "container/bin/nzp-supervisor"):
+            self.assertNotIn("NZP_VERIFICATION_FIXTURES", (self.ROOT / name).read_text(), name)
+
+    def test_an_isolated_verification_instance_passes_its_fixture_file_to_the_apps(self):
+        env = self.env_for({"NZP_VERIFICATION_FIXTURES": "/run/nzp-verification/fixtures.json"})
+        self.assertEqual(env["NZP_VERIFICATION_FIXTURES"], "/run/nzp-verification/fixtures.json")
+
+    def test_a_relative_fixture_path_stops_the_container(self):
+        from nzp_supervisor.config import ConfigError
+        with self.assertRaises(ConfigError):
+            load_config({"NZP_VERIFICATION_FIXTURES": "fixtures.json"})
