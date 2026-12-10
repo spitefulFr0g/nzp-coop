@@ -6,7 +6,7 @@ Lanes, cheapest first:
   image        docker build under a new tag; the build's test stage reruns both suites
   compose      docker compose config
   integration  checks against a running container: check_gateway.py, check_owner.py,
-               the browser scenarios s1-s5 and screenshots.mjs; minutes, and they use
+               the browser scenarios s1-s6 and screenshots.mjs; minutes, and they use
                the game's start limit (6 starts in 300 s)
 
 Commands:
@@ -43,7 +43,7 @@ from pathlib import Path
 from typing import Callable, Iterable
 
 ROOT = Path(__file__).resolve().parents[1]
-BROWSER = ["s1", "s2", "s3", "s4", "s5", "screenshots"]
+BROWSER = ["s1", "s2", "s3", "s4", "s5", "s6", "screenshots"]
 INTEGRATION = ["gateway", "owner", *BROWSER]
 UNIT_COMMANDS = {
     "web": ["python3", "-B", "-m", "unittest", "discover", "-s", "web/tests", "-t", "."],
@@ -53,8 +53,8 @@ UNIT_COMMANDS = {
 START_BURST, START_WINDOW = 6, 300.0
 # Supervisor starts each integration step makes (start, restart, map switch, rotation).
 STARTS = {"ensure-running": 1, "gateway": 0, "s1": 0, "s2": 0, "s4": 0, "s5": 0, "screenshots": 0,
-          "s3": 1, "owner": START_BURST}
-ORDER = ["ensure-running", "gateway", "s1", "s2", "s4", "s5", "s3", "screenshots", "owner"]
+          "s3": 1, "s6": 1, "owner": START_BURST}
+ORDER = ["ensure-running", "gateway", "s1", "s2", "s4", "s5", "s6", "s3", "screenshots", "owner"]
 
 # (pattern, unit suites, static checks, image, compose, integration); first match wins.
 RULES: list[tuple[str, list[str], list[str], bool, bool, list[str]]] = [
@@ -81,7 +81,7 @@ RULES: list[tuple[str, list[str], list[str], bool, bool, list[str]]] = [
     ("verification/lobby-browsers/geometry.mjs", [], ["node-check"], False, False, ["s5"]),
     # The container-free layout regression; run it by hand (docs/verification.md).
     ("verification/lobby-browsers/layout.mjs", [], ["node-check"], False, False, []),
-    ("verification/lobby-browsers/s[1-5].mjs", [], ["node-check"], False, False, None),  # the scenario itself
+    ("verification/lobby-browsers/s[1-6].mjs", [], ["node-check"], False, False, None),  # the scenario itself
     ("compose.yaml", [], [], False, True, []),
     (".env.example", [], [], False, True, []),
     ("Dockerfile", [], [], True, False, INTEGRATION),

@@ -476,6 +476,20 @@ class LauncherThemeTests(unittest.TestCase):
         rules = [(s, d) for s, d in _css_rules(self.css) if ":focus-visible" in s]
         self.assertTrue(any(d.get("outline", "").startswith("3px solid var(--focus)") for _, d in rules))
 
+    def test_the_host_map_control_is_a_labelled_keyboard_form(self):
+        for ident in ("map-choice", "map-select", "map-set"):
+            self.assertEqual(len(re.findall(rf'\bid="{ident}"', self.html)), 1, ident)
+        form = re.search(r'<form [^>]*id="map-choice"[^>]*>(.*?)</form>', self.html, re.S)
+        self.assertIsNotNone(form)
+        self.assertIn('<label class="field-label" for="map-select">Next map</label>', form.group(1))
+        self.assertRegex(form.group(1), r'<button [^>]*id="map-set"[^>]*type="submit"|<button [^>]*type="submit"[^>]*id="map-set"')
+        # Submitting (Enter or the button) sends the choice; picking an option alone does not.
+        self.assertIn("send('choose', { map:", self.js)
+        self.assertNotRegex(self.js, r"mapSelect\.addEventListener\('change', [^)]*send\(")
+        for text in ("`Preparing ${", "`Waiting for ${"):
+            self.assertIn(text, self.js)
+        self.assertIn("unknown_map", self.js)
+
     def test_dispatch_uses_local_art_and_an_opaque_map_caption(self):
         embedded_grain = re.findall(r'url\("data:[^"]*"\)', self.css)
         self.assertEqual(len(embedded_grain), 1)

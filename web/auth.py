@@ -21,8 +21,9 @@ from flask.sessions import SecureCookieSessionInterface
 from itsdangerous import URLSafeTimedSerializer
 from werkzeug.security import check_password_hash
 
-from .control import DEFAULT_STATE_FILE, read_state
 from . import fixtures
+from .control import DEFAULT_LOBBY_SOCKET, DEFAULT_STATE_FILE, ControlError, read_state
+from .control import request as control_request
 from .lobby import COUNTDOWN, MAX_PLAYERS, Lobby, LobbyError
 from .maps import MAP_NAME as _MAP_FILE_NAME, available_maps, map_image
 
@@ -49,6 +50,7 @@ _LOGIN_PAGE = """<!doctype html>
 _READINESS_MAX_BYTES = 4096
 _CREDENTIALS_KEY = "nzp.player_credentials"
 _MAP_NAME = re.compile(r"^[a-z0-9_-]{1,32}$")
+_LOBBY_ID = re.compile(r"[0-9a-f]{16}")
 
 
 def origins_from(value: str) -> tuple[str, ...]:
@@ -190,6 +192,10 @@ def read_game_status(
         base.update(state="starting", reason="game_readiness_incomplete")
         return base
     base.update(state="ready", ready=True, reason=None, probed=updated)
+    # The Lobby selection and attempt this run was prepared for (the Lobby's start gate).
+    selection, attempt = evidence.get("selection"), evidence.get("attempt")
+    if isinstance(selection, str) and _LOBBY_ID.fullmatch(selection) and isinstance(attempt, str) and _LOBBY_ID.fullmatch(attempt):
+        base.update(selection=selection, attempt=attempt)
     # Which co-op map is running (the map this run was started on).
     name, title = evidence.get("map"), evidence.get("map_title")
     if isinstance(name, str) and _MAP_NAME.match(name):
@@ -250,6 +256,8 @@ def create_app(config: dict[str, Any] | None = None) -> Flask:
         STARTED_MAP_FILE=os.environ.get("NZP_STARTED_MAP_FILE", "/run/nzp/game/map.json"),
         LOBBY_CLOCK=time.monotonic,
         STATUS_CACHE_SECONDS=1.0,
+        LOBBY_SOCKET=os.environ.get("NZP_LOBBY_SOCKET", DEFAULT_LOBBY_SOCKET),
+        PREPARE_MAP=None,   # tests replace the supervisor's lobby socket with a fake
         MAX_PLAYERS=max_players,
         # None unless an isolated verification instance names a fixture file (web/fixtures.py).
         FIXTURES=fixtures.from_environ(os.environ),
@@ -451,6 +459,20 @@ def create_app(config: dict[str, Any] | None = None) -> Flask:
             return {"name": name, "title": status.get("map_title") or name, "author": "", "image": False}
         return {"name": info.name, "title": info.title, "author": info.author, "image": info.image is not None}
 
+    def prepare_map(payload: dict[str, str]) -> dict[str, Any]:
+        """Ask the supervisor (lobby socket: prepare only) to run the selected map."""
+        if app.config["PREPARE_MAP"] is not None:
+            return app.config["PREPARE_MAP"](payload)
+        try:
+            return control_request(payload, path=app.config["LOBBY_SOCKET"], timeout=3.0)
+        except ControlError:
+            return {"ok": False, "error": "unavailable"}
+
+    def catalogue_map(name: Any):
+        if not isinstance(name, str) or not _MAP_FILE_NAME.fullmatch(name):
+            return None
+        return next((m for m in available_maps(app.config["MAPS_PK3"]) if m.name == name), None)
+
     @app.post("/api/lobby")
     def lobby_api():
         if session.get("authenticated") is not True or not session.permanent:
@@ -485,12 +507,25 @@ def create_app(config: dict[str, Any] | None = None) -> Flask:
                         error, code = "unknown_member", 409
                     else:
                         game_over_ack = lobby.report(member, report, now) is True
-                        lobby.act(member, op if isinstance(op, str) else "", now)
+                        if op == "choose":
+                            info = catalogue_map(body.get("map"))
+                            if info is None:
+                                raise LobbyError("unknown_map")
+                            lobby.choose(member, info.name, info.title)
+                        else:
+                            lobby.act(member, op if isinstance(op, str) else "", now)
             except LobbyError as refused:
                 error = refused.code
+            # The supervisor answers at once (the restart runs on its side), and this
+            # app has one worker, so the request is sent while the lobby is held.
+            preparation = lobby.preparation()
+            if preparation is not None:
+                lobby.prepared(preparation, prepare_map(preparation))
             lobby.tick(status, now)
             view = lobby.view(member, now)
-        public = {k: v for k, v in status.items() if k != "run"}
+            if view.get("you", {}).get("host"):
+                view["maps"] = [{"name": m.name, "title": m.title} for m in available_maps(app.config["MAPS_PK3"])]
+        public = {k: v for k, v in status.items() if k not in ("run", "selection", "attempt")}
         payload: dict[str, Any] = {"status": public, "map": next_map(status), "lobby": view, "error": error}
         if game_over_ack:
             payload["game_over_ack"] = True

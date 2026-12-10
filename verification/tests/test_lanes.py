@@ -12,7 +12,7 @@ from unittest import mock
 
 from verification import lanes
 
-ALL_BROWSER = ["s1", "s2", "s3", "s4", "s5", "screenshots"]
+ALL_BROWSER = ["s1", "s2", "s3", "s4", "s5", "s6", "screenshots"]
 ALL_INTEGRATION = ["gateway", "owner", *ALL_BROWSER]
 
 
@@ -61,7 +61,8 @@ class SelectionTests(unittest.TestCase):
         self.assertEqual(sel["static"], ["node-check"])
         self.assertEqual((sel["unit"], sel["image"], sel["integration"]), ([], False, ["s3"]))
         self.assertEqual(lanes.select(["verification/lobby-browsers/lib.mjs"])["integration"],
-                         ["s1", "s2", "s3", "s4", "s5", "screenshots"])
+                         ["s1", "s2", "s3", "s4", "s5", "s6", "screenshots"])
+        self.assertEqual(lanes.select(["verification/lobby-browsers/s6.mjs"])["integration"], ["s6"])
 
     def test_shared_harness_modules_run_their_unit_tests_and_every_scenario(self):
         for path in ("verification/lobby-browsers/lib.mjs", "verification/lobby-browsers/wait.mjs"):
@@ -234,6 +235,11 @@ class StartBudgetTests(unittest.TestCase):
 
 
 class PlanTests(unittest.TestCase):
+    def test_the_map_change_scenario_waits_for_one_start(self):
+        plan = lanes.plan(["s6", "s3", "s5"])
+        self.assertEqual([step["step"] for step in plan], ["ensure-running", "s5", "s6", "s3"])
+        self.assertEqual(plan[2]["starts"], 1)
+
     def test_plan_orders_checks_and_states_each_start_need(self):
         plan = lanes.plan(["owner", "s3", "s1", "gateway"])
         self.assertEqual([step["step"] for step in plan], ["ensure-running", "gateway", "s1", "s3", "owner"])

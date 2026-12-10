@@ -39,6 +39,7 @@ browser ──► :8080 nginx ─┬─ /auth/login, /auth/logout ────�
 owner   ──► :8081 nginx ─┬─ /login (rate limited), / and /api/* ► admin app (unix socket)
                          └─ /healthz ──────────────────────────► admin app
 admin app ─► /run/nzp/control.sock ─► supervisor (start, stop, restart, logs, rotate-password)
+auth app  ─► /run/nzp/lobby.sock ───► supervisor (prepare: the Lobby's next map, nothing else)
 ```
 
 - The game listens only on `tcp://127.0.0.1:27500` inside the container, WebSocket
@@ -68,6 +69,23 @@ use `ping`, `status`, `start`, `stop`, `restart`, `logs` and `rotate-password`; 
 root (that is, `docker exec … nzp-ctl`) may use `restart-app`. `nzp-ctl` is the
 command-line client.
 
+`/run/nzp/lobby.sock` (root:nzp-auth 0660) is the player app's own socket, served the
+same way. Its peer (nzp-auth) may use only `prepare`: `{"cmd": "prepare", "map": <name>,
+"selection": <16 hex>, "attempt": <16 hex>}`, sent when the Host chooses the next map
+between Matches (after the auth app has checked the session, the Origin, that the caller
+is the current Host and that the map is in the Release's catalogue). The supervisor checks
+the arguments and the catalogue again, then answers at once:
+
+- `reused` when the running game is already on that map: no restart; this run's latest
+  ready evidence is published again with the selection and attempt.
+- `preparing`: the game is restarted on that map (the start budget is checked before the
+  running game is stopped), and the new run's evidence carries the selection and attempt.
+- an error: `unknown_map`, `not_running` (a stopped game stays stopped) or
+  `start-limit-hit`.
+
+A crash restart keeps the Lobby's map; an owner start, restart or stop goes back to the
+owner's choice (`map/choice`, which `prepare` never writes).
+
 ## Game lifecycle and readiness
 
 The supervisor publishes the game's state in `/run/nzp/game/state.json`
@@ -76,7 +94,10 @@ The supervisor publishes the game's state in `/run/nzp/game/state.json`
 (over loopback, through a limiter of at most 10 queries per 30 s; FTE bans at more
 than 15) reports the expected map. It is probed every 3 s while starting and every
 15 s while ready. A start that is not ready within 100 s is stopped and reported as
-failed. More than 6 starts in 5 minutes are refused. The game always runs with the
+failed. A run prepared for the Lobby adds `selection` and `attempt` to its
+`readiness.json`; the Lobby starts its Countdown (or releases one whose deadline passed
+while it waited, "Waiting for" the map) only when the current run's ready evidence shows
+the selected map with the latest selection and attempt. More than 6 starts in 5 minutes are refused. The game always runs with the
 listener-rebind shim (`LD_PRELOAD=/opt/nzp/lib/nzp-reuseaddr.so`) so a restart can
 listen again at once.
 

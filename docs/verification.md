@@ -286,8 +286,8 @@ python3 verification/lanes.py summarize fast.json run.json build.json --bytes re
 - `integration --container NAME` runs the browser steps with `NZP_CONTAINER=NAME`. If
   `NZP_CONTAINER` is already set to another container, it stops before doing anything.
 - **Start budget:** the game refuses more than 6 starts in 300 s. `integration` runs
-  steps in a fixed order (start the game if stopped, gateway, s1, s2, s4, s5, s3,
-  screenshots, owner) and, before a step that starts the game (s3 one start,
+  steps in a fixed order (start the game if stopped, gateway, s1, s2, s4, s5, s6, s3,
+  screenshots, owner) and, before a step that starts the game (s6 and s3 one start each,
   `check_owner.py` six), waits until the supervisor's own count
   (`nzp-ctl status`: `starts_in_window`) leaves room. s3 does the same itself. Neither
   queries the game. A wait is reported (`lanes: start budget: ... waiting`) and recorded
@@ -409,6 +409,20 @@ not touch the tagline, the page title or the top bar.
 ```
 PLAYWRIGHT_CORE=... CHROME=... NZP_OUT=<dir> node verification/lobby-browsers/layout.mjs
 ```
+
+Its `mapchoice` part covers the Host's next-map control at 390×844, 1200×800 and
+320×800: it fits without sideways scroll, is reached from Ready with Tab, keeps the
+Host's arrow-key pick and focus across two polling updates, sends the choice with Enter,
+then shows "Preparing" and "Waiting for" the map title in the title and banner, and every
+Tab stop keeps a visible focus ring.
+
+s6 (one game start, run after s5) is the browser check for the next map: two players
+Ready, the Host changes the map with the keyboard in the Countdown's last second, both
+pages show "Waiting for" the map once the deadline passes during preparation, the order,
+Host and Ready stay as they were, and both enter on the new map in Join line order
+without pressing Play again, after the supervisor's evidence shows that map for a
+selection on a new run. The release needs a second co-op map. It leaves the game on that
+map; s3's owner start returns it to the owner's choice.
 
 Layout fix, test first (headless Chromium; Impact and Trebuchet MS were not installed, so
 the fallback fonts rendered; `document.fonts.status` was `loaded` in every check):

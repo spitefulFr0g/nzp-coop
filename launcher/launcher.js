@@ -18,7 +18,8 @@
     dispatchOpenSlots: $('dispatch-open-slots'), dispatchStart: $('dispatch-start'), dispatchCapacity: $('dispatch-capacity'), dispatchReady: $('dispatch-ready'),
     nightArt: $('night-art'), mapArt: $('map-art'), mapImage: $('map-image'), mapLabel: $('map-label'), mapTitle: $('map-title'), mapAuthor: $('map-author'),
     game: $('game-view'), gameStatus: $('game-status'), canvas: $('game-canvas'), back: $('back-button'),
-    fill: $('fill-button'), fullscreen: $('fullscreen-button'), matchCard: $('match-card')
+    fill: $('fill-button'), fullscreen: $('fullscreen-button'), matchCard: $('match-card'),
+    mapChoice: $('map-choice'), mapSelect: $('map-select'), mapSet: $('map-set')
   };
   const filePaths = { 'default.fmf': 'default.fmf', 'nzp/game.pk3': 'nzp/game.pk3', 'nzp/progs.pk3': 'nzp/progs.pk3' };
   const fileWeights = { 'default.fmf': 0, 'nzp/game.pk3': 98, 'nzp/progs.pk3': 2 };
@@ -51,6 +52,7 @@
   let leavingOnPurpose = false;
   const engine = { sockets: [], audio: [] };   // the engine's connections and sound, to stop them after Game Over
   let problemShown = false;
+  let mapPicked = false;    // the Host changed the map picker since it was last filled in
 
   // The engine adds a capture-phase beforeunload listener that always blocks
   // leaving. This one is registered first, so it can let an intentional
@@ -237,6 +239,7 @@
   function actionError(code) {
     const words = {
       match_full: 'The match is full (4 of 4).',
+      unknown_map: 'That map isn’t in this release.',
       not_allowed: 'That isn’t possible right now.',
       unknown_action: 'The lobby did not understand that.'
     };
@@ -835,6 +838,37 @@
     els.mapAuthor.textContent = map.author ? `by ${map.author}` : '';
   }
 
+  // The next map: what everyone sees while it is prepared, and the Host's picker.
+  function selectionText(selection) {
+    if (!selection) return '';
+    if (selection.state === 'waiting') return `Waiting for ${selection.title}`;
+    if (selection.state === 'preparing') return `Preparing ${selection.title}`;
+    return '';
+  }
+
+  function renderMapChoice(lobby, you) {
+    const maps = Array.isArray(lobby.maps) ? lobby.maps : [];
+    const show = Boolean(you && you.host && you.phase === 'gathering' && !lobby.match_running && maps.length);
+    els.mapChoice.hidden = !show;
+    if (!show) { mapPicked = false; return; }
+    // Updated in place, never rebuilt on a check-in: focus and the Host's pick survive polling.
+    const key = maps.map((m) => `${m.name}\n${m.title}`).join('\n');
+    if (els.mapSelect.dataset.catalogue !== key) {
+      const keep = els.mapSelect.value;
+      els.mapSelect.replaceChildren(...maps.map((m) => {
+        const option = el('option', '', m.title);
+        option.value = m.name;
+        return option;
+      }));
+      els.mapSelect.dataset.catalogue = key;
+      if (mapPicked && maps.some((m) => m.name === keep)) els.mapSelect.value = keep;
+    }
+    if (!mapPicked) {
+      const current = (lobby.selection && lobby.selection.map) || (view.map && view.map.name);
+      if (current && maps.some((m) => m.name === current)) els.mapSelect.value = current;
+    }
+  }
+
   function tickCountdown() {
     const left = Math.max(0, (countdownEnd - performance.now()) / 1000);
     const total = (view && view.lobby.countdown_total) || 5;
@@ -864,7 +898,10 @@
     // The server banner (state, waiting for the server, countdown called off).
     let bannerText = lobby.notice || serverBannerText(status);
     if (lobby.waiting_for_server) bannerText = 'Everyone’s ready, waiting for the server. The countdown begins by itself once it’s up.';
-    setBanner(status.state === 'stopped' ? 'stopped' : status.state, bannerText);
+    const preparing = selectionText(lobby.selection);
+    if (preparing && !lobby.notice) bannerText = preparing;
+    setBanner(preparing && !lobby.notice ? 'starting' : status.state === 'stopped' ? 'stopped' : status.state, bannerText);
+    renderMapChoice(lobby, you);
 
     renderRoster(lobby);
     els.dispatchCapacity.textContent = lobby.match_running
@@ -927,12 +964,13 @@
       else actions.push(button(f.state === 'done' ? 'Drop in →' : 'Drop in (downloading…)', 'dropin', { disabled: f.state !== 'done' }));
     } else {
       if (lobby.countdown !== null && lobby.countdown !== undefined) title = `Starting in ${Math.max(1, Math.ceil(lobby.countdown))}`;
+      else if (preparing) title = preparing;
       else if (lobby.waiting_for_server) title = 'Waiting for the server';
       actions.push(you.ready
         ? button('✓ Ready', 'unready', { cls: 'on ready-action' })
         : button('Ready', 'ready', { cls: 'ready-action' }));
       if (you.host) {
-        els.dispatchStart.append(button('Start now', 'start', { cls: 'ghost', disabled: status.state !== 'ready' }));
+        els.dispatchStart.append(button('Start now', 'start', { cls: 'ghost', disabled: status.state !== 'ready' && !lobby.selection }));
       }
     }
     els.title.textContent = title;
@@ -960,6 +998,14 @@
     send('join');
   });
   els.name.addEventListener('input', () => { if (els.nameError.textContent) showNameError(''); });
+  els.mapSelect.addEventListener('change', () => { mapPicked = true; });
+  els.mapChoice.addEventListener('submit', (event) => {
+    event.preventDefault();
+    if (!els.mapSelect.value) return;
+    clearMessage();
+    mapPicked = false;
+    send('choose', { map: els.mapSelect.value });
+  });
   els.back.addEventListener('click', () => { leavingOnPurpose = true; location.reload(); });
 
   // ----- game window: fill the browser window, or real full screen -----------
