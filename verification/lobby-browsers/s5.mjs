@@ -26,10 +26,7 @@ const NA = process.env.NA || 'Alice', NB = process.env.NB || 'Bob';
 // 1200x800: these captures are kept as the gameplay and lobby-card evidence.
 const a = await new Client('A', { width: 1200, height: 800 }).open();
 const b = await new Client('B', { width: 1200, height: 800 }).open();
-for (const c of [a, b]) {
-  c.page.on('framenavigated', (f) => { if (f === c.page.mainFrame()) c.lines.push(`${t()} NAVIGATED ${f.url()}`); });
-  c.page.on('load', () => c.lines.push(`${t()} LOADED`));
-}
+// Navigation (NAVIGATED/LOADED) is recorded for every client by lib.mjs.
 try {
   await a.waitFor((x) => /· 0 HERE/.test(x.label), 'an empty lobby', 120000);
   await a.join(NA);

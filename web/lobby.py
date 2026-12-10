@@ -106,8 +106,9 @@ class Member:
 
 class Lobby:
     def __init__(self, clock: Callable[[], float] = time.monotonic, wall: Callable[[], float] = time.time,
-                 max_players: int = MAX_PLAYERS):
+                 max_players: int = MAX_PLAYERS, countdown: float = COUNTDOWN):
         self.clock = clock
+        self.countdown = countdown         # COUNTDOWN except under verification fixtures (web/fixtures.py)
         self.max_players = max(1, min(MAX_PLAYERS, max_players))
         self.wall = wall
         self.lock = threading.Lock()
@@ -399,7 +400,7 @@ class Lobby:
         confirmed = self.selection_confirmed()
         if self.start_signal is not None and self.countdown_end is None:
             if confirmed:
-                self.countdown_end = now + COUNTDOWN
+                self.countdown_end = now + self.countdown
                 self.notice = None
                 self.last_match = None
         elif self.countdown_end is not None and now >= self.countdown_end and confirmed:
@@ -640,7 +641,7 @@ class Lobby:
             "full": self.taken_slots() >= self.max_players,
             "max_players": self.max_players,
             "countdown": countdown,
-            "countdown_total": COUNTDOWN,
+            "countdown_total": self.countdown,
             "waiting_for_server": (not self.server_ready() and not running and self.everyone_ready()
                                    and selection is None),
             "selection": selection,

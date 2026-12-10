@@ -1,0 +1,8 @@
+{
+  "name": "nzp-verification-browser-runtime",
+  "private": true,
+  "description": "The browser runtime the candidate harness installs into verification/out/browser-runtime (see docs/verification.md).",
+  "dependencies": {
+    "playwright-core": "1.65.1"
+  }
+}

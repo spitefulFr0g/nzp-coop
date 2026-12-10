@@ -258,6 +258,7 @@ verification suite runs with `node --test`).
 python3 verification/lanes.py select --paths web/lobby.py docs/architecture.md
 python3 verification/lanes.py select --baseline <candidate>/MANIFEST.json   # or a sha256sum listing
 python3 verification/lanes.py fast --baseline <candidate>/MANIFEST.json --summary fast.json
+python3 verification/lanes.py integration --candidate --steps s5                  # one command, below
 python3 verification/lanes.py integration --container <name> --steps s1 s2 --summary run.json
 python3 verification/lanes.py build --tag nzp-coop:<tag> --summary build.json --log build.log
 python3 verification/lanes.py summarize fast.json run.json build.json --bytes receipt=<file>
@@ -275,7 +276,9 @@ python3 verification/lanes.py summarize fast.json run.json build.json --bytes re
 - Runtime code under `web/` or `nzp_supervisor/` selects both unit suites (each imports
   the other's modules), the image and every integration step; the owner panel only
   `owner` and `screenshots`; one scenario file only that scenario; `lib.mjs` or
-  `wait.mjs` the verification suite and all of them; `geometry.mjs` only s5.
+  `wait.mjs` the verification suite and all of them; `geometry.mjs` only s5;
+  `candidate.py` the verification suite and a syntax check; the browser runtime pin
+  (`verification/browser-runtime/`) the verification suite and every scenario.
 - A change to `launcher/` should also run the container-free layout check by hand
   (`layout.mjs`, below); no lane runs it.
 - A tracked file deleted from the working tree counts as changed. Any other error
@@ -287,13 +290,84 @@ python3 verification/lanes.py summarize fast.json run.json build.json --bytes re
   screenshots, owner) and, before a step that starts the game (s6 and s3 one start each,
   `check_owner.py` six), waits until the supervisor's own count
   (`nzp-ctl status`: `starts_in_window`) leaves room. s3 does the same itself. Neither
-  queries the game.
+  queries the game. A wait is reported (`lanes: start budget: ... waiting`) and recorded
+  as the step's `budget_wait_s`; only a wait longer than `--budget-timeout` fails.
 - Each summary labels its numbers: `measured` in that run, `historical` copied from an
   earlier record, `estimate`, or `unavailable` (provider token usage and billing are
   not visible to these tools and are always listed as unavailable).
 - Runs of a step with another harness, viewport (`VW`/`VH`) or capture mode
   (`NZP_CAPTURE`) are separate variants in a summary, not retries of each other;
   `integration` records the viewport and capture mode it ran a browser step with.
+
+### One-command candidate runs (`integration --candidate`)
+
+From a clean checkout, with Docker, Git, Node and npm on `PATH`:
+
+```
+python3 verification/lanes.py integration --candidate --steps s5
+python3 verification/lanes.py integration --candidate --steps s5 --fixtures <file.json>
+```
+
+`verification/candidate.py` does the whole run and exits 0 only if every step and
+every scenario check passed (it can also be run directly with the same options):
+
+1. Checks its prerequisites and names each missing one with what it is for; exit 2.
+2. Installs the browser runtime pinned in `verification/browser-runtime/`
+   (`package-lock.json`: an exact playwright-core with its integrity hash) with
+   `npm ci` into `verification/out/browser-runtime/`, then the headless Chromium that
+   version pins, into the same directory (`PLAYWRIGHT_BROWSERS_PATH`). Both are reused
+   while the pin is unchanged. It never looks for a browser elsewhere: inherited
+   `CHROME`, `PLAYWRIGHT_CORE`, `PLAYWRIGHT_BROWSERS_PATH`, `NZP_CONTAINER` and
+   `LAUNCHER_JS` are dropped from the scenarios' environment.
+3. Builds the image as `nzp-coop:candidate-<12 hex>`, named after the Dockerfile and the
+   `.dockerignore` build context's contents, or reuses that tag when it exists.
+4. Starts it as `nzp-candidate-<run>` with Compose's hardening, its own volume, player
+   and owner ports on free loopback ports (`http://127.0.0.1:<port>`), and random
+   passwords written with mode 0600 to the run directory and mounted read-only as
+   `NZP_*_PASSWORD_FILE`. Waits for `nzp-ctl status` and `/healthz`.
+5. Runs `lanes.py integration --container nzp-candidate-<run>` with the steps, so the
+   usual order and start-budget wait apply (a new container starts with an empty
+   window).
+6. Keeps the evidence, removes the container, its volume and the password files, and
+   (unless `--keep-profiles`) the browser profiles.
+
+Everything lands in `verification/out/candidate/<run>/` (ignored by git):
+`summary.txt` and `summary.json` (pass/fail, per-step exit, time and budget wait,
+per-scenario check counts and failed check names), `harness.log`, `runtime.log`,
+`build.log`/`build.json` when it built, `scenarios.log`, `lanes.json`, each scenario's
+`<scenario>.json`, screenshots, `<scenario>-<browser>.log` (every console line plus
+`NAVIGATED`/`LOADED` records, kept by `lib.mjs`), `container.log`, and
+`supervisor/` (`nzp-ctl status`, `readiness.json`, `state.json`, `map.json`: the
+supervisor's own records, never a game query).
+
+The first scenario is **s5**: two players reach Game Over, return to the Lobby and go
+into the next Match.
+
+**Adding a scenario:** write `verification/lobby-browsers/<name>.mjs` with `lib.mjs`'s
+`Client`, record each check as `{name, ok, detail}` and write
+`{results, elapsed_s}` to `${OUT}/<name>.json` (a missing, empty or malformed record
+counts as a failure), set `process.exitCode = 1` on any failed check, and close every
+client in `finally` so its log is kept. Then add the name to `BROWSER`, `ORDER` and
+`STARTS` (the supervisor starts it causes) in `lanes.py`, and a selection rule if it
+is not `s<digit>.mjs`.
+
+**Verification fixtures** (`web/fixtures.py`) exist only in a candidate run given
+`--fixtures`: the file is mounted read-only and named by `NZP_VERIFICATION_FIXTURES`,
+which the supervisor passes to the web apps only when set. The Dockerfile, Compose and
+`.env.example` never set it (tested), and a named file that is missing or invalid stops
+the player app instead of being ignored. Settings, all optional:
+
+```json
+{"countdown_seconds": 2, "ballot_seconds": 3,
+ "preparation": [{"delay_s": 4, "result": "ok"}, {"delay_s": 0.5, "result": "failed"}]}
+```
+
+`countdown_seconds` and `ballot_seconds` take 0.5 to 60. `preparation` scripts the
+results (`ok`, `failed`, `start_limit`) of the next preparation attempts in order, each
+after its delay, so a later attempt can finish before an earlier one; past the script
+the real preparation runs. The Countdown setting is applied by the Lobby now; the
+ballot and preparation settings are read by those features when they are added.
+Different-map playback always uses the real game.
 
 ### Browser harness settings
 

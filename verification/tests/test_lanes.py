@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 import os
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -93,6 +94,14 @@ class SelectionTests(unittest.TestCase):
         sel = lanes.select(["compose.yaml", ".env.example"])
         self.assertTrue(sel["compose"])
         self.assertFalse(sel["image"])
+
+    def test_the_candidate_harness_and_its_browser_pin(self):
+        sel = lanes.select(["verification/candidate.py"])
+        self.assertEqual((sel["unit"], sel["static"], sel["image"], sel["integration"], sel["unknown"]),
+                         (["verification"], ["py-compile"], False, [], []))
+        sel = lanes.select(["verification/browser-runtime/package-lock.json"])
+        self.assertEqual((sel["unit"], sel["image"], sel["integration"], sel["unknown"]),
+                         (["verification"], False, ALL_BROWSER, []))
 
     def test_an_unknown_path_selects_everything(self):
         sel = lanes.select(["somewhere/new.txt"])
@@ -207,6 +216,23 @@ class StartBudgetTests(unittest.TestCase):
         with self.assertRaises(TimeoutError):
             self.run_budget([6] * 100, need=1, timeout=20)
 
+    def test_a_wait_is_reported_once_with_the_published_count(self):
+        notes, clock = [], {"now": 0.0}
+        seen = iter([6, 6, 4])
+        def sleep(seconds):
+            clock["now"] += seconds
+        waited = lanes.wait_for_start_budget(2, lambda: {"starts_in_window": next(seen)}, sleep=sleep,
+                                             clock=lambda: clock["now"], poll=5, report=notes.append)
+        self.assertEqual(waited, 10.0)
+        self.assertEqual(len(notes), 1)
+        self.assertIn("6 starts in the window", notes[0])
+        self.assertIn("2 needed", notes[0])
+
+    def test_nothing_is_reported_when_the_window_has_room(self):
+        notes = []
+        lanes.wait_for_start_budget(1, lambda: {"starts_in_window": 0}, report=notes.append)
+        self.assertEqual(notes, [])
+
 
 class PlanTests(unittest.TestCase):
     def test_the_map_change_scenario_waits_for_one_start(self):
@@ -259,6 +285,41 @@ class ContainerBindingTests(unittest.TestCase):
             self.assertEqual(code, 0)
             record = json.loads(summary.read_text())["records"][-1]
         self.assertEqual((record["step"], record["viewport"], record["capture"]), ("s1", "VW=1200 VH=800", "all"))
+
+
+class CandidateIntegrationTests(unittest.TestCase):
+    """`integration --candidate` hands the whole run to verification/candidate.py."""
+
+    def run_main(self, *argv):
+        calls = []
+        def fake_run(command, **kw):
+            calls.append(command)
+            return subprocess.CompletedProcess(command, 0)
+        with mock.patch.object(lanes.subprocess, "run", side_effect=fake_run), \
+             mock.patch("sys.stdout"), mock.patch("sys.stderr"):
+            code = lanes.main(["integration", *argv])
+        return code, calls
+
+    def test_one_command_runs_the_scenarios_against_a_new_candidate(self):
+        code, calls = self.run_main("--candidate", "--steps", "s5", "--budget-timeout", "900")
+        self.assertEqual(code, 0)
+        self.assertEqual(calls, [[sys.executable, "-B", "verification/candidate.py", "--steps", "s5",
+                                  "--budget-timeout", "900.0"]])
+
+    def test_a_summary_file_is_passed_on(self):
+        code, calls = self.run_main("--candidate", "--steps", "s5", "--summary", "verification/out/run.json")
+        self.assertEqual(calls[0][-2:], ["--summary", "verification/out/run.json"])
+
+    def test_fixtures_are_passed_on_only_with_a_candidate(self):
+        code, calls = self.run_main("--candidate", "--steps", "s5", "--fixtures", "verification/out/f.json")
+        self.assertEqual(calls[0][-2:], ["--fixtures", "verification/out/f.json"])
+        with self.assertRaises(SystemExit):
+            self.run_main("--container", "c", "--steps", "s5", "--fixtures", "verification/out/f.json")
+
+    def test_a_container_or_a_candidate_but_not_both(self):
+        for argv in (("--steps", "s5"), ("--candidate", "--container", "c", "--steps", "s5")):
+            with self.assertRaises(SystemExit):
+                self.run_main(*argv)
 
 
 class CostTests(unittest.TestCase):

@@ -262,6 +262,9 @@ class Supervisor:
             "NZP_MAPS_PK3": self.release["game_pk3"],
             "NZP_MAX_PLAYERS": str(config.max_players),
         }
+        if config.verification_fixtures:
+            # Only an isolated verification instance names one (verification/candidate.py).
+            env["NZP_VERIFICATION_FIXTURES"] = config.verification_fixtures
         env.update(extra)
         return env
 

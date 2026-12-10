@@ -1,0 +1,231 @@
+"""The one-command candidate harness (verification/candidate.py): its own logic, no containers."""
+from __future__ import annotations
+
+import json
+import re
+import subprocess
+import tempfile
+import unittest
+from pathlib import Path
+
+from verification import candidate
+
+ROOT = Path(__file__).resolve().parents[2]
+
+
+class CandidateImageTests(unittest.TestCase):
+    DOCKERIGNORE = "# allowlist\n*\n!pins/artifacts.json\n!web/\n**/__pycache__\n**/*.pyc\n"
+
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.root = Path(self.temp.name)
+        self.files = {"Dockerfile": "FROM scratch", "pins/artifacts.json": "{}", "web/auth.py": "a",
+                      "web/__pycache__/auth.pyc": "c", "web/tests/x.pyc": "c", "docs/notes.md": "d",
+                      "README.md": "r", "pins/other.json": "o"}
+        for name, text in self.files.items():
+            (self.root / name).parent.mkdir(parents=True, exist_ok=True)
+            (self.root / name).write_text(text)
+        (self.root / ".dockerignore").write_text(self.DOCKERIGNORE)
+
+    def tag(self):
+        return candidate.candidate_tag(self.root, list(self.files))
+
+    def test_only_the_allowlisted_build_context_counts(self):
+        self.assertEqual(candidate.build_context(self.DOCKERIGNORE, list(self.files)),
+                         ["pins/artifacts.json", "web/auth.py"])
+
+    def test_the_tag_follows_the_image_inputs_and_ignores_everything_else(self):
+        first = self.tag()
+        self.assertRegex(first, r"^nzp-coop:candidate-[0-9a-f]{12}$")
+        for unrelated in ("docs/notes.md", "README.md", "pins/other.json", "web/__pycache__/auth.pyc"):
+            (self.root / unrelated).write_text("changed")
+            self.assertEqual(self.tag(), first, f"{unrelated} does not reach the image")
+        (self.root / "Dockerfile").write_text("FROM scratch\nRUN true")
+        second = self.tag()
+        self.assertNotEqual(second, first, "the Dockerfile builds a new candidate")
+        (self.root / "web/auth.py").write_text("changed")
+        self.assertNotEqual(self.tag(), second, "a runtime change builds a new candidate")
+
+    def test_this_repositorys_context_matches_its_dockerignore(self):
+        context = candidate.build_context((ROOT / ".dockerignore").read_text(), candidate.source_files(ROOT))
+        self.assertIn("web/auth.py", context)
+        self.assertIn("nzp_supervisor/main.py", context)
+        self.assertIn("pins/artifacts.json", context)
+        self.assertNotIn("README.md", context)
+        self.assertFalse([p for p in context if p.startswith(("verification/", "docs/"))])
+
+
+class ContainerTests(unittest.TestCase):
+    def run_settings(self, fixtures=None):
+        out = Path("/work/verification/out/candidate/20261209-120000-abcd")
+        return candidate.Run(run_id="20261209-120000-abcd", image="nzp-coop:candidate-0123456789ab",
+                             player_port=41001, owner_port=41002, out=out, fixtures=fixtures)
+
+    def test_its_own_container_ports_volume_and_password_files(self):
+        run = self.run_settings()
+        argv = candidate.container_command(run)
+        self.assertEqual(argv[:3], ["docker", "run", "--detach"])
+        self.assertEqual(argv[argv.index("--name") + 1], "nzp-candidate-20261209-120000-abcd")
+        self.assertIn("nzp-candidate-20261209-120000-abcd:/data", argv)
+        self.assertIn("127.0.0.1:41001:8080", argv)
+        self.assertIn("127.0.0.1:41002:8081", argv)
+        self.assertIn("NZP_PUBLIC_ORIGIN=http://127.0.0.1:41001", argv)
+        self.assertIn("NZP_OWNER_ORIGIN=http://127.0.0.1:41002", argv)
+        self.assertIn(f"{run.out}/secrets:/run/nzp-verification/secrets:ro", argv)
+        self.assertIn("NZP_PLAYER_PASSWORD_FILE=/run/nzp-verification/secrets/player", argv)
+        self.assertIn("NZP_OWNER_PASSWORD_FILE=/run/nzp-verification/secrets/owner", argv)
+        self.assertEqual(argv[-1], run.image)
+        self.assertEqual(run.origin, "http://127.0.0.1:41001")
+
+    def test_the_same_hardening_as_compose(self):
+        argv = candidate.container_command(self.run_settings())
+        self.assertEqual(argv[argv.index("--cap-drop") + 1], "ALL")
+        added = [argv[i + 1] for i, a in enumerate(argv) if a == "--cap-add"]
+        self.assertEqual(sorted(added), ["CHOWN", "DAC_OVERRIDE", "FOWNER", "KILL", "SETGID", "SETUID"])
+        self.assertIn("no-new-privileges:true", argv)
+        self.assertEqual(argv[argv.index("--platform") + 1], "linux/amd64")
+
+    def test_the_default_image_and_compose_files_never_set_the_fixture_switch(self):
+        for name in ("Dockerfile", "compose.yaml", ".env.example", "container/bin/nzp-supervisor",
+                     "container/bin/nzp-ctl"):
+            self.assertNotIn("NZP_VERIFICATION_FIXTURES", (ROOT / name).read_text(), name)
+
+    def test_no_fixtures_unless_a_run_asks_for_them(self):
+        argv = candidate.container_command(self.run_settings())
+        self.assertFalse([a for a in argv if "fixtures" in a.lower()])
+        argv = candidate.container_command(self.run_settings(fixtures=Path("/work/fixtures.json")))
+        self.assertIn("NZP_VERIFICATION_FIXTURES=/run/nzp-verification/fixtures.json", argv)
+        self.assertIn("/work/fixtures.json:/run/nzp-verification/fixtures.json:ro", argv)
+
+
+class SummaryTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.out = Path(self.temp.name)
+
+    def write(self, name, body):
+        (self.out / f"{name}.json").write_text(body if isinstance(body, str) else json.dumps(body))
+
+    def test_a_passing_scenario(self):
+        self.write("s5", {"results": [{"name": "a", "ok": True}, {"name": "b", "ok": True}], "elapsed_s": 12.5})
+        self.assertEqual(candidate.scenario_result(self.out, "s5"),
+                         {"scenario": "s5", "ok": True, "passed": 2, "total": 2, "failed": [], "elapsed_s": 12.5})
+
+    def test_failed_checks_are_named(self):
+        self.write("s5", {"results": [{"name": "a", "ok": True}, {"name": "back in the Lobby", "ok": False}]})
+        result = candidate.scenario_result(self.out, "s5")
+        self.assertEqual((result["ok"], result["passed"], result["total"], result["failed"]),
+                         (False, 1, 2, ["back in the Lobby"]))
+
+    def test_a_missing_empty_or_broken_record_is_a_failure_not_a_pass(self):
+        self.assertFalse(candidate.scenario_result(self.out, "s5")["ok"])
+        self.write("s5", {"results": []})
+        self.assertFalse(candidate.scenario_result(self.out, "s5")["ok"])
+        for broken in ("{not json", json.dumps({"results": [{"name": "a", "ok": "yes"}]}), json.dumps([1])):
+            self.write("s5", broken)
+            result = candidate.scenario_result(self.out, "s5")
+            self.assertFalse(result["ok"], broken)
+            self.assertIn("error", result)
+
+    def test_the_run_passes_only_when_every_step_and_scenario_passed(self):
+        steps = [{"step": "ensure-running", "exit": 0, "budget_wait_s": 42.0},
+                 {"step": "s5", "exit": 0, "budget_wait_s": 0.0}]
+        good = [{"scenario": "s5", "ok": True, "passed": 3, "total": 3, "failed": []}]
+        summary = candidate.run_summary(steps, good)
+        self.assertTrue(summary["ok"])
+        self.assertEqual(summary["budget_wait_s"], 42.0)
+        self.assertFalse(candidate.run_summary(steps, [{**good[0], "ok": False, "failed": ["x"]}])["ok"])
+        self.assertFalse(candidate.run_summary([{**steps[0], "exit": 1}, steps[1]], good)["ok"])
+        self.assertFalse(candidate.run_summary([], [])["ok"], "a run that ran nothing did not pass")
+        self.assertFalse(candidate.run_summary(steps[:1], good)["ok"], "a scenario step that never ran")
+
+    def test_the_summary_text_states_the_result_counts_and_the_wait(self):
+        steps = [{"step": "ensure-running", "exit": 0, "budget_wait_s": 42.0}, {"step": "s5", "exit": 0, "budget_wait_s": 0.0}]
+        text = candidate.summary_text(candidate.run_summary(steps, [
+            {"scenario": "s5", "ok": False, "passed": 2, "total": 3, "failed": ["next match"]}]))
+        self.assertIn("FAIL", text)
+        self.assertIn("s5: 2/3", text)
+        self.assertIn("next match", text)
+        self.assertIn("waited 42 s for start budget", text)
+
+
+def ignored(path: Path) -> bool:
+    relative = Path(path).relative_to(ROOT)
+    return subprocess.run(["git", "-C", str(ROOT), "check-ignore", "-q", "--no-index", str(relative)]).returncode == 0
+
+
+class PrerequisiteTests(unittest.TestCase):
+    def test_missing_tools_are_named_with_what_they_are_for(self):
+        found = {"docker": "/usr/bin/docker", "git": "/usr/bin/git"}
+        problems = candidate.missing_prerequisites(found.get)
+        self.assertEqual(sorted(p.split(":")[0] for p in problems), ["node", "npm"])
+        self.assertTrue(all(len(p.split(":", 1)[1].strip()) > 10 for p in problems), problems)
+        self.assertEqual(candidate.missing_prerequisites(lambda name: f"/usr/bin/{name}"), [])
+
+
+class BrowserRuntimeTests(unittest.TestCase):
+    """The runtime comes from the committed pin, into an ignored directory, never from the host."""
+
+    def test_the_pin_is_exact_and_locked_with_an_integrity_hash(self):
+        package = json.loads((candidate.PIN_DIR / "package.json").read_text())
+        version = package["dependencies"]["playwright-core"]
+        self.assertRegex(version, r"^\d+\.\d+\.\d+$")
+        lock = json.loads((candidate.PIN_DIR / "package-lock.json").read_text())
+        locked = lock["packages"]["node_modules/playwright-core"]
+        self.assertEqual(locked["version"], version)
+        self.assertTrue(locked["integrity"].startswith("sha512-"))
+
+    def test_provisioning_installs_the_lock_and_its_browser_inside_the_runtime_directory(self):
+        runtime = candidate.RUNTIME_DIR
+        self.assertTrue(ignored(runtime / "node_modules" / "x"))
+        steps = candidate.runtime_steps(runtime)
+        npm, browser = steps
+        self.assertEqual(npm["argv"][:2], ["npm", "ci"])
+        self.assertIn("--ignore-scripts", npm["argv"])
+        self.assertEqual(npm["argv"][npm["argv"].index("--prefix") + 1], str(runtime))
+        self.assertEqual(browser["argv"][1:], [str(runtime / "node_modules/playwright-core/cli.js"),
+                                              "install", "chromium-headless-shell"])
+        self.assertEqual(browser["env"], {"PLAYWRIGHT_BROWSERS_PATH": str(runtime / "browsers")})
+
+    def test_scenarios_use_the_provisioned_runtime_not_one_from_the_environment(self):
+        run = candidate.Run(run_id="r1", image="nzp-coop:candidate-0123456789ab", player_port=41001,
+                            owner_port=41002, out=candidate.run_directory("r1"))
+        inherited = {"PATH": "/usr/bin", "CHROME": "/elsewhere/chrome", "PLAYWRIGHT_CORE": "/elsewhere/index.mjs",
+                     "PLAYWRIGHT_BROWSERS_PATH": "/elsewhere", "NZP_CONTAINER": "other", "LAUNCHER_JS": "/x.js",
+                     "NZP_ORIGIN": "http://192.168.1.20:8080", "NZP_PASSWORD_FILE": "/elsewhere/pw"}
+        env = candidate.scenario_environment(inherited, run, candidate.RUNTIME_DIR)
+        self.assertEqual(env["PATH"], "/usr/bin")
+        self.assertEqual(env["PLAYWRIGHT_CORE"], str(candidate.RUNTIME_DIR / "node_modules/playwright-core/index.mjs"))
+        self.assertEqual(env["PLAYWRIGHT_BROWSERS_PATH"], str(candidate.RUNTIME_DIR / "browsers"))
+        self.assertEqual(env["NZP_ORIGIN"], "http://127.0.0.1:41001")
+        self.assertEqual(env["NZP_PASSWORD_FILE"], str(run.secrets / "player"))
+        self.assertEqual(env["NZP_OUT"], str(run.out))
+        for gone in ("CHROME", "NZP_CONTAINER", "LAUNCHER_JS"):
+            self.assertNotIn(gone, env)
+
+
+class OutputPathTests(unittest.TestCase):
+    def test_runs_profiles_secrets_and_the_runtime_land_in_ignored_paths(self):
+        run = candidate.run_directory("20261209-120000-abcd")
+        for path in (run / "summary.json", run / "profiles" / "A" / "Cookies", run / "secrets" / "player",
+                     candidate.RUNTIME_DIR / "browsers" / "x"):
+            self.assertTrue(ignored(path), f"{path} is not ignored")
+
+    def test_run_ids_are_unique_and_safe_as_names(self):
+        ids = {candidate.new_run_id() for _ in range(20)}
+        self.assertEqual(len(ids), 20)
+        self.assertTrue(all(re.fullmatch(r"[0-9]{8}-[0-9]{6}-[0-9a-f]{6}", i) for i in ids), ids)
+
+
+class StepTests(unittest.TestCase):
+    def test_only_browser_scenarios_run_against_a_candidate(self):
+        self.assertEqual(candidate.check_steps(["s5"]), ["s5"])
+        for steps in (["owner"], ["gateway", "s5"], ["nope"], []):
+            with self.assertRaises(ValueError, msg=steps):
+                candidate.check_steps(steps)
+
+
+if __name__ == "__main__":
+    unittest.main()
