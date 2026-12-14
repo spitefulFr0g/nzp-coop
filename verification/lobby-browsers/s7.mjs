@@ -7,13 +7,19 @@
 // status queries.
 import { Client, keepRunningMap, log, readiness, sleep, startBudget, waitEmpty, OUT, t } from './lib.mjs';
 import fs from 'node:fs';
-import { people, placesKept } from './acceptance.mjs';
+import { people, placesKept, automaticEntry } from './acceptance.mjs';
 
 const results = [];
 const check = (name, ok, detail) => { results.push({ name, ok: Boolean(ok), detail }); log(ok ? 'PASS' : 'FAIL', name, detail ? JSON.stringify(detail) : ''); };
-const lineTime = (c, re) => { const l = c.lines.find((x) => re.test(x)); return l ? Number(l.split(' ')[0]) : null; };
+const lineTime = (c, re, after = -Infinity) => {
+  const l = c.lines.find((x) => Number(x.split(' ')[0]) > after && re.test(x));
+  return l ? Number(l.split(' ')[0]) : null;
+};
+const count = (c, re, after) => c.lines.filter((x) => Number(x.split(' ')[0]) > after && re.test(x)).length;
 const GO = /\[INFO\]: (Game over|Escaped) at round/;
 const BACK = /\[launcher\] back to the lobby/;
+const FRESH = /\[launcher\] fresh page for the next match/;
+const NAVIGATED = / NAVIGATED /;
 
 const NA = process.env.NA || 'Alice', NB = process.env.NB || 'Bob';
 const a = await new Client('A').open();
@@ -94,8 +100,11 @@ try {
   s = await a.waitFor((x) => x.roster.length === 2 && x.roster.every((r) => !/Not ready/.test(r)), 'both Ready', 10000);
   const order = people(s.roster);
   check('places and Host recorded before entry', order[0].startsWith(NA) && /HOST/.test(s.roster[0]), { order, roster: s.roster });
+  const readyAt = Number(t());
+  const views = [];
   const enter = await Promise.all([[a, 'A'], [b, 'B']].map(([c, label]) => c.waitFor((x) => {
     if (titles[label].at(-1) !== x.title) titles[label].push(x.title);
+    if (!x.inGame) views.push({ label, t: Number(t()), title: x.title, form: x.form });
     // Ready shows until entry starts; then the rows' status is the entry's (placesKept).
     if (!x.inGame && x.roster.length === 2 && !placesKept({ title: x.title, roster: people(x.roster) }, order)) {
       titles[label].push(`ORDER ${people(x.roster)}`);
@@ -103,7 +112,14 @@ try {
     return x.inGame && /In the game/.test(x.game);
   }, `${label} in the next Match`, 240000)));
   check('both enter the next Match without pressing Play again', enter.every((x) => x.inGame), titles);
-  check('places and Host kept through preparation', !titles.A.concat(titles.B).some((x) => /^ORDER /.test(x) || x === 'Join the lobby'), titles);
+  // Each page reloads once by itself for the Match; the reloaded page's first view is the
+  // name form until it resumes the player, so the form may show only from the reload until
+  // 5 s after it navigates (as in s10). Anywhere else it means the player was dropped.
+  const fresh = { A: lineTime(a, FRESH, readyAt), B: lineTime(b, FRESH, readyAt) };
+  const entry = automaticEntry(views, fresh, { A: count(a, FRESH, readyAt), B: count(b, FRESH, readyAt) },
+    { navigated: { A: lineTime(a, NAVIGATED, fresh.A ?? Infinity), B: lineTime(b, NAVIGATED, fresh.B ?? Infinity) } });
+  check('places and Host kept through preparation', !titles.A.concat(titles.B).some((x) => /^ORDER /.test(x)) && entry.ok,
+    { titles, entry: entry.detail });
   const now = readiness();
   check('the supervisor runs the staged map on a new run, for a Lobby selection',
     now?.state === 'ready' && now.map === target.name && now.invocation_id !== old?.invocation_id && /^[0-9a-f]{16}$/.test(now.selection || ''),
