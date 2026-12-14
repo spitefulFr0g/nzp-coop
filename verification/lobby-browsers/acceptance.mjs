@@ -64,15 +64,17 @@ export function inOrder(times, order) {
 }
 
 // views: [{ label, t, title, form }] of each page until it played; fresh: when each page
-// logged its automatic reload; reloads: how many it logged. Entry is automatic when each
-// page reloaded once, and the join form (the page's first view) showed only while that
-// reload resumed the player, within `grace` seconds.
-export function automaticEntry(views, fresh, reloads, { grace = 5 } = {}) {
+// logged its automatic reload; reloads: how many it logged; navigated: when that reload
+// navigated (unloading the old page can take many seconds). Entry is automatic when each
+// page reloaded once, and the join form (the new page's first view) showed only between
+// the reload and `grace` seconds after it navigated.
+export function automaticEntry(views, fresh, reloads, { navigated = {}, grace = 5 } = {}) {
   const labels = Object.keys(fresh);
   const prompts = views.filter((v) => v.form || v.title === 'Join the lobby');
-  const stray = prompts.filter((v) => !(Number.isFinite(fresh[v.label]) && v.t >= fresh[v.label] && v.t <= fresh[v.label] + grace));
+  const until = (label) => (Number.isFinite(navigated[label]) ? navigated[label] : fresh[label]) + grace;
+  const stray = prompts.filter((v) => !(Number.isFinite(fresh[v.label]) && v.t >= fresh[v.label] && v.t <= until(v.label)));
   const ok = labels.every((l) => Number.isFinite(fresh[l]) && reloads[l] === 1) && stray.length === 0;
-  return { ok, detail: { fresh, reloads, prompts: prompts.length, stray: stray.slice(0, 5) } };
+  return { ok, detail: { fresh, navigated, reloads, prompts: prompts.length, stray: stray.slice(0, 5) } };
 }
 
 const text = (line) => line.replace(/^\d+(?:\.\d+)? /, '');

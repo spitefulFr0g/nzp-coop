@@ -481,9 +481,9 @@ before any Countdown ends, so nobody enters the real game.
 
 s10 (two game starts, run after s9) is the spec's end-to-end acceptance check for the next
 Match on a different map. Two browser profiles join in a recorded order (Alice, then Bob;
-Alice is Host) and play a Match on the running map to Game Over. Then twice, once with the
-map settled by the ballot and once by the Host's picker during the next ballot (which ends
-it at once):
+Alice is Host) and play a Match on the running map to Game Over. Then twice, first with the
+map chosen by the Host's picker during the ballot (which ends it at once), then with the
+map settled by the next ballot:
 
 - both pages finish showing Game Over (about four seconds each) while every read of the
   supervisor's `readiness.json` (every 0.3 s, a file read) still shows the old run ready
@@ -494,17 +494,23 @@ it at once):
   (state `ready`, the map, a new 16-hex selection, a new run) is published after the
   choice and stays the same until the first page is released;
 - the Join line connects Alice, then Bob, each page reloading once by itself for the
-  Match; the join form shows only while that reload resumes the player (within 5 s);
+  Match; the join form shows only while that reload resumes the player (from the reload
+  until 5 s after it navigates: unloading the old page took up to 16.5 s on this host);
 - in the game, each player's own engine console, typed as text input, answers `mapname`
   with the selected map and `users` (the engine's own scoreboard) with both players. Three
   shots and a reload (`r`) lower the reserve ammunition (`echo $ammo`), which only happens
-  when the server applies that player's input. The supervisor's published player list
-  names both players on that map.
+  when the server applies that player's input. The shots come from a key the player binds
+  to `+attack` in the same console. A click on the canvas takes the pointer lock and the
+  full-window view, and after that this host answered the console 15–34 s late. The
+  supervisor's published player list names both players on that map.
 
 The judgements live in `acceptance.mjs` and are unit-tested on recorded examples by
 `verification/tests/test_acceptance.mjs` (run by the verification suite). An idle player
 is downed within about a minute, so each player's control check starts the moment that
-player is in. Whether each player can see the other's character on screen is not checked
+player is in. The Host's map has to end in Game Over before the ballot cycle can start, and
+not every catalogue map does (`weapon_test` has no zombies). So the Host picks
+`nzp_warehouse` when it is offered (`S10_HOST_MAP` overrides it), and the ballot, whose
+winner can be any map, comes last. Whether each player can see the other's character on screen is not checked
 by machine. The two gameplay pictures each player's page takes are kept as evidence.
 
 Layout fix, test first (headless Chromium; Impact and Trebuchet MS were not installed, so
@@ -787,6 +793,33 @@ The corrected final-image s5 run passes 16/16 and all five screenshot captures
 complete. The initial implementation also passed the full gateway, s1–s5 and
 screenshots integration lane.
 Results and screenshots are kept under ignored `verification/out/` paths.
+
+## Next-Match acceptance (s10)
+
+Each run used `python3 verification/lanes.py integration --candidate --steps s10` on image
+`nzp-coop:candidate-e245c5bb7a97`, built from integration/spec-8 at 5985c0f (the scenario
+files are not in the image). Each run had its own container with an empty start window, so
+no budget wait was needed (0 s). It used three starts: the first start, then one per
+preparation. Output is in `verification/out/candidate/<run>/`.
+
+| Run | Exit | Checks | Result |
+|---|---|---|---|
+| six runs before `20261214-100946` | 0 | — | A throwaway probe in place of s10, used to find the engine commands the checks read (`users`, `mapname`, `$ammo`) and how to type them (text input; a key-down reaches the engine twice). Not the scenario; not counted. |
+| `20261214-100946-1c607b` | 1 | 17/24 | Kept as failed. The engine writes `\rConnected`, which the Join line check missed. Game Over on `b1oodv4` came before the control checks finished. In the Host cycle, evidence for the same map published in an earlier Match was counted. The reload's join form was counted as a rejoin. |
+| `20261214-101533-9b9067` | 0 | 24/24 | Ballot → `hangar`, Host → `ndu` |
+| `20261214-102444-542ec1` | 1 | 23/24 | Kept as failed. The join form showed as the reload navigated, 16.5 s after the page logged it, outside a grace counted from the log line. |
+| `20261214-103014-db22e5` | 1 | 22/24 | Kept as failed. After the click that fired, Bob's console answered too late, and Game Over on `nzp_warehouse` came first. |
+| `20261214-103602-fa0750` | 1 | 12/13 | Kept as failed. The ballot chose `weapon_test`, which has no zombies, so its Match never reached Game Over within 360 s. |
+| `20261214-104458-2e4add` | 0 | 24/24 | Host → `nzp_warehouse`, ballot → `4all` |
+
+Lanes selected for the full spec change, run on the same tree:
+
+| Check | Command | Exit | Result |
+|---|---|---|---|
+| Unit suites | the three `unittest discover` commands in `AGENTS.md` | 0, 0, 0 | web 185, supervisor 113, verification 68 tests (the last includes the node tests) |
+| Fast lane | `lanes.py fast --paths <this change>` | 0 | verification suite and `node --check` on every scenario |
+| Image | `lanes.py build --tag nzp-coop:s10-check` | 0 | 42 of 43 steps cached. The test stage ran in this session's first candidate build from the same inputs: web 185, supervisor 113 tests OK |
+| Layout | `layout.mjs` with the pinned runtime from `verification/out/browser-runtime/` | 0 | 229/229, all parts |
 
 ## Not verified
 

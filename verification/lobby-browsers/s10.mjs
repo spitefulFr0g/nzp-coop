@@ -1,7 +1,7 @@
 // Scenario 10 (next-Match acceptance): two browser profiles join in a recorded order, the
 // first is Host, and both play a Match to Game Over. Twice, both finish seeing their result,
-// mark Ready, and a different catalogue map is selected: first through the ballot, then by
-// the Host during the next ballot. Both pages show the map and keep places, Host and Ready
+// mark Ready, and a different catalogue map is selected: first by the Host during the
+// ballot, then through the next ballot. Both pages show the map and keep places, Host and Ready
 // while it is prepared; the supervisor publishes that map for the new selection on a new run
 // before anyone enters; the Countdown and Join line let both in, in order, without another
 // Play action or a Lobby rejoin; and in the game each player's own engine lists the other
@@ -24,10 +24,14 @@ const count = (c, re, after) => c.lines.filter((x) => Number(x.split(' ')[0]) > 
 const GO = /\[INFO\]: (Game over|Escaped) at round/;
 const BACK = /\[launcher\] back to the lobby/;
 const FRESH = /\[launcher\] fresh page for the next match/;
+const NAVIGATED = / NAVIGATED /;
 const CONNECTED = /Connected to wss?:\/\//;   // the engine writes "<url>: \rConnected to <url>"
 const playing = (x) => x.inGame && /In the game/.test(x.game);
 
 const NA = process.env.NA || 'Alice', NB = process.env.NB || 'Bob';
+// The Host's map must end in Game Over for the ballot cycle to follow; not every catalogue map
+// has zombies (weapon_test has none). The ballot comes last, so its winner can be any map.
+const HOST_MAP = process.env.S10_HOST_MAP || 'nzp_warehouse';
 const a = await new Client('A').open();
 const b = await new Client('B').open();
 const pages = [[a, 'A', NA, NB], [b, 'B', NB, NA]];
@@ -66,19 +70,22 @@ async function engineConsole(c, commands) {
 }
 
 // The player at the controls, as soon as the player is in (an idle player is downed within
-// about a minute): the map, then shots fired and a reload, read back as the reserve ammunition.
-async function control(c) {
+// about a minute): the map, then three shots and a reload, read back as the reserve
+// ammunition. Shots come from a key the player binds to +attack: a click on the canvas
+// takes the pointer lock and full-window view, after which this host answered the console
+// 15-34 s late. `first` runs before that (Bob's "users", Alice already being in).
+async function control(c, first = []) {
   const ammo = () => c.lines.map((l) => /s10-ammo:(\d+)$/.exec(l)?.[1]).filter(Boolean).map(Number);
-  await engineConsole(c, ['mapname', 'echo s10-ammo:$ammo']);
-  const first = ammo().at(-1);
-  const box = await c.page.locator('#game-canvas').boundingBox();
-  for (let attempt = 0; attempt < 2 && !(ammo().at(-1) < first); attempt++) {
-    await c.page.mouse.move(box.x + box.width / 2, box.y + box.height / 2);
-    for (let i = 0; i < 3; i++) { await c.page.mouse.down(); await sleep(120); await c.page.mouse.up(); await sleep(450); }
+  await engineConsole(c, [...first, 'bind f +attack', 'mapname', 'echo s10-ammo:$ammo']);
+  const before = ammo().at(-1);
+  for (let attempt = 0; attempt < 2 && !(ammo().at(-1) < before); attempt++) {
+    await c.page.focus('#game-canvas');
+    for (let i = 0; i < 3; i++) { await c.page.keyboard.down('f'); await sleep(120); await c.page.keyboard.up('f'); await sleep(450); }
     await c.page.keyboard.press('r');
     await sleep(3000);
     await engineConsole(c, ['echo s10-ammo:$ammo']);
   }
+  log(`${c.label}: control checked`, ammo().slice(-3));
 }
 
 // Both pages after a Match ends: the result shown, the Lobby, Ready, then a different map
@@ -119,7 +126,7 @@ async function nextMatch(how, cycle, since) {
     }
   } else {
     const options = await a.page.$$eval('#map-select option', (list) => list.map((o) => ({ name: o.value, title: o.textContent })));
-    target = options.find((o) => o.name !== old?.map);
+    target = options.find((o) => o.name === HOST_MAP && o.name !== old?.map) || options.find((o) => o.name !== old?.map);
     check(`${cycle}: the Host's picker offers a catalogue map other than the one just played`, Boolean(target), { running: old?.map, options });
     if (!target) throw new Error('no other map in this release');
     await a.page.selectOption('#map-select', target.name);
@@ -134,12 +141,14 @@ async function nextMatch(how, cycle, since) {
   const views = [];
   const titles = { A: [], B: [] };
   const mark = { A: a.lines.length, B: b.lines.length };
-  await Promise.all(pages.map(([c, label]) => c.waitFor((x) => {
+  const entered = pages.map(([c, label]) => c.waitFor((x) => {
     if (titles[label].at(-1) !== x.title) titles[label].push(x.title);
     if (!x.inGame) views.push({ label, t: Number(t()), title: x.title, form: x.form, roster: people(x.roster) });
     return playing(x);
-  }, `${label} in the next Match`, 240000).then(() => control(c))));
-  await Promise.all(pages.map(([c]) => engineConsole(c, ['users'])));
+  }, `${label} in the next Match`, 240000));
+  const firstIn = entered[0].then(() => control(a));
+  const secondIn = entered[1].then(() => control(b, ['users']));
+  await Promise.all([secondIn, Promise.all([firstIn, entered[1]]).then(() => engineConsole(a, ['users']))]);
   for (const [c, label, self, other] of pages) {
     await c.shot(`s10-${cycle}-playing-${label}`, 'acceptance');
     judge(`${cycle}: ${self} controls a character on ${target.name} and ${other} is in the same game`,
@@ -166,7 +175,8 @@ async function nextMatch(how, cycle, since) {
   const connected = { [NA]: lineTime(a, CONNECTED, chosenAt), [NB]: lineTime(b, CONNECTED, chosenAt) };
   judge(`${cycle}: the Join line admits both in the recorded order`, inOrder(connected, [NA, NB]));
   judge(`${cycle}: both entered automatically, without another Play action or a Lobby rejoin`,
-    automaticEntry(views, fresh, { A: count(a, FRESH, chosenAt), B: count(b, FRESH, chosenAt) }));
+    automaticEntry(views, fresh, { A: count(a, FRESH, chosenAt), B: count(b, FRESH, chosenAt) },
+      { navigated: { A: lineTime(a, NAVIGATED, fresh.A ?? Infinity), B: lineTime(b, NAVIGATED, fresh.B ?? Infinity) } }));
 
   // The old server untouched until both had finished seeing the result.
   judge(`${cycle}: both finished seeing Game Over before preparation disturbed the old server`,
@@ -199,8 +209,8 @@ try {
   await b.click('Ready');
   await a.waitFor(playing, `${NA} playing`, 120000);
   await b.waitFor(playing, `${NB} playing`, 120000);
-  const second = await nextMatch('ballot', 'ballot', Number(t()));
-  await nextMatch('host', 'host', second);
+  const second = await nextMatch('host', 'host', Number(t()));
+  await nextMatch('ballot', 'ballot', second);
 } catch (error) {
   check('scenario finished', false, String(error.message || error));
   await a.shot('s10-error-a', 'failure').catch(() => {});

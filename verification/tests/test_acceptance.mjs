@@ -107,6 +107,18 @@ test('entry is automatic: one reload per page, and the join form only while that
   assert.equal(automaticEntry(views, { A: 100, B: null }, { A: 1, B: 0 }).ok, false, 'never released');
 });
 
+test('the grace for the join form starts when the reload navigates, which can be long after it was asked for', () => {
+  // Recorded: the old page logged its reload at 229.9 s, unloading it took until 246.4 s,
+  // and the new page showed its first view (the join form) as it navigated.
+  const views = [{ label: 'A', t: 228, title: 'Starting in 1', form: false }, { label: 'A', t: 246.4, title: 'Join the lobby', form: true }];
+  const fresh = { A: 229.9 };
+  assert.equal(automaticEntry(views, fresh, { A: 1 }).ok, false, 'without the navigation time');
+  const ok = automaticEntry(views, fresh, { A: 1 }, { navigated: { A: 246.4 } });
+  assert.equal(ok.ok, true, JSON.stringify(ok.detail));
+  assert.equal(automaticEntry([...views, { label: 'A', t: 252, title: 'Join the lobby', form: true }], fresh, { A: 1 },
+    { navigated: { A: 246.4 } }).ok, false, 'still on the join form well after the new page loaded');
+});
+
 // Console lines as lib.mjs keeps them: "<seconds> <text>".
 const consoleLines = (map, before, after, users = ['Alice', 'Bob']) => [
   '40.1 ]users', '40.1 ]', '40.1 userid frags name', '40.1 ------ ----- ----',
