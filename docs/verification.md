@@ -327,7 +327,11 @@ every scenario check passed (it can also be run directly with the same options):
    `NZP_*_PASSWORD_FILE`. Waits for `nzp-ctl status` and `/healthz`.
 5. Runs `lanes.py integration --container nzp-candidate-<run>` with the steps, so the
    usual order and start-budget wait apply (a new container starts with an empty
-   window).
+   window). `gateway` and `owner` run too: the harness copies `/opt/nzp/manifest.json`
+   out of the candidate into the run directory (`docker cp`) and sets `NZP_GATEWAY_ARGS`
+   and `NZP_OWNER_ARGS` to this container's loopback ports and origins, its password
+   files and that manifest, with records in the run directory. `owner` runs without
+   `--map` and `--rotate`.
 6. Keeps the evidence, removes the container, its volume and the password files, and
    (unless `--keep-profiles`) the browser profiles.
 
@@ -335,7 +339,9 @@ Everything lands in `verification/out/candidate/<run>/` (ignored by git):
 `summary.txt` and `summary.json` (pass/fail, per-step exit, time and budget wait,
 per-scenario check counts and failed check names), `harness.log`, `runtime.log`,
 `build.log`/`build.json` when it built, `scenarios.log`, `lanes.json`, each scenario's
-`<scenario>.json`, screenshots, `<scenario>-<browser>.log` (every console line plus
+`<scenario>.json`, `gateway.json`/`owner.json` and `manifest.json` for those checks
+(they write a record only when every check passed; a failing check's assertion is in
+`scenarios.log`), screenshots, `<scenario>-<browser>.log` (every console line plus
 `NAVIGATED`/`LOADED` records, kept by `lib.mjs`), `container.log`, and
 `supervisor/` (`nzp-ctl status`, `readiness.json`, `state.json`, `map.json`: the
 supervisor's own records, never a game query).

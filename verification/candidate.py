@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Run browser scenarios against an isolated candidate container, with one command.
+"""Run integration checks against an isolated candidate container, with one command.
 
     python3 verification/lanes.py integration --candidate --steps s5 [--fixtures FILE]
     python3 verification/candidate.py --steps s5 [--fixtures FILE]          # the same
@@ -7,7 +7,8 @@
 It checks the tools it needs, provisions the pinned browser runtime into an ignored
 directory, builds the candidate image (or reuses the one built from the same inputs),
 starts it in its own container with its own ports, volume and generated passwords, runs
-the named scenarios through `lanes.py integration` (which waits for the start budget),
+the named steps (browser scenarios, check_gateway.py, check_owner.py) through
+`lanes.py integration` (which waits for the start budget),
 keeps the evidence and tears the container and volume down. Everything it writes goes
 under verification/out/candidate/<run>/ (ignored by git). See "Choosing checks" in
 docs/verification.md.
@@ -20,6 +21,7 @@ import json
 import os
 import re
 import secrets
+import shlex
 import shutil
 import socket
 import subprocess
@@ -125,6 +127,11 @@ class Run:
     def secrets(self) -> Path:
         return self.out / "secrets"
 
+    @property
+    def manifest(self) -> Path:
+        """The image manifest, copied out of this candidate (manifest_command)."""
+        return self.out / "manifest.json"
+
 
 def container_command(run: Run) -> list[str]:
     """`docker run` for the candidate: its own name, loopback ports, volume and password files."""
@@ -143,6 +150,31 @@ def container_command(run: Run) -> list[str]:
         argv += ["--volume", f"{run.fixtures}:{IN_CONTAINER}/fixtures.json:ro",
                  "--env", f"NZP_VERIFICATION_FIXTURES={IN_CONTAINER}/fixtures.json"]
     return [*argv, run.image]
+
+
+# The checks that take command-line arguments rather than the browser environment.
+CHECKS = ("gateway", "owner")
+
+
+def manifest_command(run: Run) -> list[str]:
+    """Copy the image manifest the gateway and owner checks compare against out of this candidate."""
+    return ["docker", "cp", f"{run.name}:/opt/nzp/manifest.json", str(run.manifest)]
+
+
+def check_arguments(run: Run) -> dict[str, list[str]]:
+    """check_gateway.py's and check_owner.py's arguments for this run: its own loopback ports
+    and origins (their defaults would reach another container), its password files, the
+    manifest from this candidate, and records in the run directory. No --map or --rotate:
+    rotating would leave the player password file stale for the steps after it."""
+    player, owner = f"127.0.0.1:{run.player_port}", f"127.0.0.1:{run.owner_port}"
+    return {
+        "gateway": ["--connect", player, "--origin", run.origin, "--manifest", str(run.manifest),
+                    "--password-file", str(run.secrets / "player"), "--output", str(run.out / "gateway.json")],
+        "owner": ["--owner-connect", owner, "--owner-origin", run.owner_origin,
+                  "--player-connect", player, "--player-origin", run.origin,
+                  "--owner-password-file", str(run.secrets / "owner"), "--manifest", str(run.manifest),
+                  "--output", str(run.out / "owner.json")],
+    }
 
 
 # ---- results ---------------------------------------------------------------------------
@@ -168,6 +200,32 @@ def scenario_result(out: Path, scenario: str) -> dict:
     if isinstance(body.get("elapsed_s"), (int, float)):
         result["elapsed_s"] = body["elapsed_s"]
     return result
+
+
+def check_result(out: Path, step: str) -> dict:
+    """What check_gateway.py / check_owner.py wrote to `<out>/<step>.json`:
+    {checks: [{check, ...}], passed: true}, written only when every assertion held. A failed
+    assertion writes no record; its traceback (the failing check) is in scenarios.log."""
+    base = {"scenario": step, "ok": False, "passed": 0, "total": 0, "failed": []}
+    try:
+        body = json.loads((Path(out) / f"{step}.json").read_text())
+    except FileNotFoundError:
+        return {**base, "error": "the check wrote no record: an assertion failed; see scenarios.log"}
+    except (OSError, ValueError) as error:
+        return {**base, "error": f"unreadable record: {error}"}
+    checks = body.get("checks") if isinstance(body, dict) else None
+    if not isinstance(checks, list) or not all(isinstance(c, dict) and isinstance(c.get("check"), str)
+                                               for c in checks):
+        return {**base, "error": "malformed record: expected checks [{check}]"}
+    if not checks:
+        return {**base, "error": "the check recorded no checks"}
+    if body.get("passed") is not True:
+        return {**base, "total": len(checks), "error": "the record does not say passed"}
+    return {**base, "ok": True, "passed": len(checks), "total": len(checks)}
+
+
+def step_result(out: Path, step: str) -> dict:
+    return check_result(out, step) if step in CHECKS else scenario_result(out, step)
 
 
 def run_summary(steps: list[dict], scenarios: list[dict]) -> dict:
@@ -238,7 +296,7 @@ def scenario_environment(environ: Mapping[str, str], run: Run, runtime: Path) ->
     env = {k: v for k, v in environ.items()
            if k not in ("CHROME", "PLAYWRIGHT_CORE", "PLAYWRIGHT_BROWSERS_PATH", "NZP_CONTAINER", "LAUNCHER_JS",
                         "NZP_ORIGIN", "NZP_PASSWORD_FILE", "NZP_OUT", "NZP_FIXTURES_FILE",
-                        "NZP_OWNER_ORIGIN", "NZP_OWNER_PASSWORD_FILE")}
+                        "NZP_OWNER_ORIGIN", "NZP_OWNER_PASSWORD_FILE", "NZP_GATEWAY_ARGS", "NZP_OWNER_ARGS")}
     env.update({
         "NZP_ORIGIN": run.origin,
         "NZP_OWNER_ORIGIN": run.owner_origin,
@@ -248,6 +306,8 @@ def scenario_environment(environ: Mapping[str, str], run: Run, runtime: Path) ->
         "PLAYWRIGHT_CORE": str(Path(runtime) / "node_modules/playwright-core/index.mjs"),
         "PLAYWRIGHT_BROWSERS_PATH": str(Path(runtime) / "browsers"),
     })
+    for name, args in check_arguments(run).items():
+        env[f"NZP_{name.upper()}_ARGS"] = shlex.join(args)   # lanes.py integration reads these
     if run.fixtures is not None:
         env["NZP_FIXTURES_FILE"] = str(run.fixtures)   # a scripted scenario checks it runs with its script
     return env
@@ -265,13 +325,14 @@ def fixtures_for(steps: list[str], given: Path | None) -> Path | None:
 
 
 def check_steps(steps: list[str]) -> list[str]:
-    """Only the browser scenarios run against a candidate; the owner and gateway checks need
-    arguments this harness does not make up."""
+    """The browser scenarios and the gateway and owner checks (given this run's arguments by
+    check_arguments) run against a candidate."""
     if not steps:
-        raise ValueError("name at least one scenario")
-    wrong = [s for s in steps if s not in lanes.BROWSER]
+        raise ValueError("name at least one step")
+    allowed = [*CHECKS, *lanes.BROWSER]
+    wrong = [s for s in steps if s not in allowed]
     if wrong:
-        raise ValueError(f"only browser scenarios run against a candidate ({', '.join(lanes.BROWSER)}), not {wrong}")
+        raise ValueError(f"only these steps run against a candidate ({', '.join(allowed)}), not {wrong}")
     return list(dict.fromkeys(steps))
 
 
@@ -416,7 +477,7 @@ def teardown(h: Harness, run: Run, keep_profiles: bool) -> None:
 
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--steps", nargs="+", default=["s5"], help="browser scenarios (default: s5, Game Over -> Lobby)")
+    ap.add_argument("--steps", nargs="+", default=["s5"], help="browser scenarios, gateway, owner (default: s5, Game Over -> Lobby)")
     ap.add_argument("--fixtures", type=Path, help="a verification fixture file (web/fixtures.py) for this run only")
     ap.add_argument("--budget-timeout", type=float, default=600.0, help="longest wait for start budget, seconds")
     ap.add_argument("--summary", type=Path, help="also write summary.json here")
@@ -466,6 +527,8 @@ def main(argv: list[str] | None = None) -> int:
             raise RuntimeError("docker run failed; see harness.log")
         wait_for_container(h, run)
         h.say(f"container {run.name} ready at {run.origin}")
+        if any(s in CHECKS for s in steps) and h.run(manifest_command(run)).returncode != 0:
+            raise RuntimeError("docker cp of /opt/nzp/manifest.json failed; see harness.log")
         lanes_summary = out / "lanes.json"
         h.run([sys.executable, "-B", "verification/lanes.py", "integration", "--container", run.name,
                "--steps", *steps, "--summary", str(lanes_summary), "--budget-timeout", str(args.budget_timeout)],
@@ -473,7 +536,7 @@ def main(argv: list[str] | None = None) -> int:
         records = json.loads(lanes_summary.read_text())["records"] if lanes_summary.exists() else []
         step_records = [{k: r.get(k) for k in ("step", "exit", "elapsed_s", "budget_wait_s", "note") if k in r}
                         for r in records]
-        summary = run_summary(step_records, [scenario_result(out, s) for s in steps])
+        summary = run_summary(step_records, [step_result(out, s) for s in steps])
         summary["image"] = {"tag": image, "how": how}
     except Exception as error:  # noqa: BLE001 - every failure ends in a summary and teardown
         h.say(f"ERROR: {error}", note=True)

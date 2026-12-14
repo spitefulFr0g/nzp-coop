@@ -242,11 +242,90 @@ class OutputPathTests(unittest.TestCase):
 
 
 class StepTests(unittest.TestCase):
-    def test_only_browser_scenarios_run_against_a_candidate(self):
+    def test_browser_scenarios_and_the_gateway_and_owner_checks_run_against_a_candidate(self):
         self.assertEqual(candidate.check_steps(["s5"]), ["s5"])
-        for steps in (["owner"], ["gateway", "s5"], ["nope"], []):
+        self.assertEqual(candidate.check_steps(["gateway"]), ["gateway"])
+        self.assertEqual(candidate.check_steps(["owner"]), ["owner"])
+        self.assertEqual(candidate.check_steps(["gateway", "owner", "s5", "gateway"]), ["gateway", "owner", "s5"])
+        for steps in (["nope"], ["ensure-running"], ["gateway", "nope"], []):
             with self.assertRaises(ValueError, msg=steps):
                 candidate.check_steps(steps)
+
+
+class CheckArgumentTests(unittest.TestCase):
+    """check_gateway.py and check_owner.py get this run's ports, origins, password files and
+    the manifest copied out of this candidate, never their defaults (another container)."""
+
+    def setUp(self):
+        self.run = candidate.Run(run_id="r1", image="nzp-coop:candidate-0123456789ab", player_port=41001,
+                                 owner_port=41002, out=candidate.run_directory("r1"))
+
+    def test_the_manifest_is_copied_out_of_this_candidate_into_its_ignored_run_directory(self):
+        self.assertEqual(self.run.manifest, self.run.out / "manifest.json")
+        self.assertTrue(ignored(self.run.manifest))
+        self.assertEqual(candidate.manifest_command(self.run),
+                         ["docker", "cp", "nzp-candidate-r1:/opt/nzp/manifest.json", str(self.run.manifest)])
+
+    def test_gateway_arguments(self):
+        self.assertEqual(candidate.check_arguments(self.run)["gateway"], [
+            "--connect", "127.0.0.1:41001", "--origin", "http://127.0.0.1:41001",
+            "--manifest", str(self.run.manifest), "--password-file", str(self.run.secrets / "player"),
+            "--output", str(self.run.out / "gateway.json")])
+
+    def test_owner_arguments(self):
+        self.assertEqual(candidate.check_arguments(self.run)["owner"], [
+            "--owner-connect", "127.0.0.1:41002", "--owner-origin", "http://127.0.0.1:41002",
+            "--player-connect", "127.0.0.1:41001", "--player-origin", "http://127.0.0.1:41001",
+            "--owner-password-file", str(self.run.secrets / "owner"), "--manifest", str(self.run.manifest),
+            "--output", str(self.run.out / "owner.json")])
+
+    def test_the_arguments_parse_with_the_checks_own_parsers(self):
+        for name, args in candidate.check_arguments(self.run).items():
+            source = (ROOT / f"verification/check_{name}.py").read_text()
+            flags = set(re.findall(r"add_argument\('(--[a-z-]+)'", source))
+            given = {a for a in args if a.startswith("--")}
+            self.assertLessEqual(given, flags, name)
+            required = set(re.findall(r"add_argument\('(--[a-z-]+)'[^\n]*required=True", source))
+            self.assertLessEqual(required, given, name)
+
+    def test_the_integration_environment_carries_them_and_drops_inherited_ones(self):
+        import shlex
+        inherited = {"NZP_GATEWAY_ARGS": "--connect 192.168.1.20:8080", "NZP_OWNER_ARGS": "--rotate"}
+        env = candidate.scenario_environment(inherited, self.run, candidate.RUNTIME_DIR)
+        expected = candidate.check_arguments(self.run)
+        self.assertEqual(shlex.split(env["NZP_GATEWAY_ARGS"]), expected["gateway"])
+        self.assertEqual(shlex.split(env["NZP_OWNER_ARGS"]), expected["owner"])
+
+
+class CheckResultTests(unittest.TestCase):
+    """The gateway and owner checks write {checks: [{check, ...}], passed: true} only when
+    every assertion held; a missing record is a failure."""
+
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.out = Path(self.temp.name)
+
+    def test_a_passing_check_record(self):
+        (self.out / "gateway.json").write_text(json.dumps({"checks": [{"check": "a"}, {"check": "b", "status": 401}],
+                                                           "passed": True}))
+        self.assertEqual(candidate.step_result(self.out, "gateway"),
+                         {"scenario": "gateway", "ok": True, "passed": 2, "total": 2, "failed": []})
+
+    def test_a_missing_empty_or_unpassed_record_is_a_failure(self):
+        result = candidate.step_result(self.out, "owner")
+        self.assertFalse(result["ok"])
+        self.assertIn("scenarios.log", result["error"])
+        for body in ({"checks": [], "passed": True}, {"checks": [{"check": "a"}], "passed": False},
+                     {"checks": [{"nope": 1}], "passed": True}, [1]):
+            (self.out / "owner.json").write_text(json.dumps(body))
+            result = candidate.step_result(self.out, "owner")
+            self.assertFalse(result["ok"], body)
+            self.assertIn("error", result)
+
+    def test_browser_scenarios_keep_their_own_record(self):
+        (self.out / "s5.json").write_text(json.dumps({"results": [{"name": "a", "ok": True}]}))
+        self.assertEqual(candidate.step_result(self.out, "s5"), candidate.scenario_result(self.out, "s5"))
 
 
 if __name__ == "__main__":

@@ -15,7 +15,8 @@ Commands:
   fast        (same path options) [--summary FILE]                 run the fast lane
   plan        --steps STEP...                                      integration order and start needs
   integration --candidate --steps STEP... [--fixtures FILE]       build or reuse a candidate image, run
-              the browser steps against it in its own container and tear it down (candidate.py)
+              the browser, gateway and owner steps against it in its own container and tear it
+              down (candidate.py makes NZP_GATEWAY_ARGS / NZP_OWNER_ARGS for that container)
   integration --container NAME --steps STEP... [--summary FILE]    run integration steps in order,
               waiting for start budget first; browser steps take their settings from the
               environment (see lobby-browsers/lib.mjs) with NZP_CONTAINER set to NAME (a
