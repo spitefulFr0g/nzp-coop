@@ -391,6 +391,27 @@ class PreparationGuardTests(ControllerTestCase):
         self.assertEqual(evidence["preparation"]["state"], "ready")
         self.assertEqual(self.controller.status()["starts_in_window"], 2)
 
+    async def test_players_still_leaving_a_finished_match_hold_the_restart_until_none_is_left(self):
+        # The Lobby asks only once its Match is over (Game Over shown, pages back, or the last
+        # player gone); its own count of who is still in the game is not proof. Only this
+        # supervisor's probes are: the old run keeps running while any probe lists a player.
+        old = await self.started(["Alice", "Bob"])
+        await self.controller.prepare("4all", SEL_A, TRY_1)
+        for still_there in (["Alice", "Bob"], ["Bob"], ["Zed"]):
+            self.players = still_there
+            seen = len(self.probe_times)
+            self.advance()
+            await self.until(lambda: len(self.probe_times) >= seen + 3)
+            status = self.controller.status()
+            self.assertEqual((status["run_id"], status["map"], status["starts_in_window"]), (old, "ndu", 1), still_there)
+            self.assertEqual(self.preparation()["state"], "waiting")
+            self.assertEqual(self.readiness()["players"], still_there)
+        self.players = []
+        self.advance()
+        await self.until(lambda: self.readiness().get("selection") == SEL_A and self.readiness()["state"] == "ready")
+        self.assertNotEqual(self.readiness()["invocation_id"], old)
+        self.assertEqual(self.controller.status()["starts_in_window"], 2)
+
     async def test_empty_evidence_from_before_the_request_does_not_count(self):
         old = await self.started([])                    # empty when last probed ...
         self.players = ["Alice"]                        # ... but someone has joined since

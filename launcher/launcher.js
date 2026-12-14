@@ -849,13 +849,18 @@
     if (selection.state === 'start_limit') return 'Server start limit reached. Try again in a few minutes.';
     return '';
   }
+  // A Host choice made during a live Match waits for the next one.
+  function stagedText(selection) {
+    return selection && selection.state === 'staged' ? `Next match: ${selection.title}` : '';
+  }
 
   function renderMapChoice(lobby, you) {
     const maps = Array.isArray(lobby.maps) ? lobby.maps : [];
-    const show = Boolean(you && you.host && you.phase === 'gathering' && !lobby.match_running && maps.length);
+    // Also during a live Match: the choice is staged for the next one.
+    const show = Boolean(you && you.host && you.phase === 'gathering' && maps.length);
     els.mapChoice.hidden = !show;
     // Retry the failed (or refused) map: updated in place, so keyboard focus survives polling.
-    const retry = show && Boolean(lobby.selection) && SELECTION_FAILED.includes(lobby.selection.state);
+    const retry = show && !lobby.match_running && Boolean(lobby.selection) && SELECTION_FAILED.includes(lobby.selection.state);
     if (!retry && !els.mapRetry.hidden && document.activeElement === els.mapRetry) els.mapSelect.focus();
     els.mapRetry.hidden = !retry;
     if (retry) els.mapRetry.setAttribute('aria-label', `Retry ${lobby.selection.title}`);
@@ -970,13 +975,15 @@
       title = 'Match in progress';
       const playing = lobby.playing;
       const mapTitle = (view.map && view.map.title) || status.map_title || 'The match';
-      panel(lobby.full ? 'Match full' : 'Match in progress', `${mapTitle} · ${playing}/${lobby.max_players} playing`);
+      const next = stagedText(lobby.selection);
+      panel(lobby.full ? 'Match full' : 'Match in progress', `${mapTitle} · ${playing}/${lobby.max_players} playing${next ? ` · ${next}` : ''}`);
       if (lobby.full) actions.push(button('Match full', 'dropin', { disabled: true }));
       else actions.push(button(f.state === 'done' ? 'Drop in →' : 'Drop in (downloading…)', 'dropin', { disabled: f.state !== 'done' }));
     } else {
       if (lobby.countdown !== null && lobby.countdown !== undefined) title = `Starting in ${Math.max(1, Math.ceil(lobby.countdown))}`;
       else if (lobby.selection && lobby.selection.state === 'start_limit') title = 'Server start limit reached';
       else if (preparing) title = preparing;
+      else if (stagedText(lobby.selection)) title = stagedText(lobby.selection);
       else if (lobby.waiting_for_server) title = 'Waiting for the server';
       actions.push(you.ready
         ? button('✓ Ready', 'unready', { cls: 'on ready-action' })

@@ -6,8 +6,8 @@ Lanes, cheapest first:
   image        docker build under a new tag; the build's test stage reruns both suites
   compose      docker compose config
   integration  checks against a running container: check_gateway.py, check_owner.py,
-               the browser scenarios s1-s7 and screenshots.mjs; minutes, and they use
-               the game's start limit (6 starts in 300 s). s7 is scripted: it runs alone,
+               the browser scenarios s1-s8 and screenshots.mjs; minutes, and they use
+               the game's start limit (6 starts in 300 s). s8 is scripted: it runs alone,
                in its own candidate container, with its fixture file (SCRIPTED)
 
 Commands:
@@ -44,7 +44,7 @@ from pathlib import Path
 from typing import Callable, Iterable
 
 ROOT = Path(__file__).resolve().parents[1]
-BROWSER = ["s1", "s2", "s3", "s4", "s5", "s6", "s7", "screenshots"]
+BROWSER = ["s1", "s2", "s3", "s4", "s5", "s6", "s7", "s8", "screenshots"]
 INTEGRATION = ["gateway", "owner", *BROWSER]
 UNIT_COMMANDS = {
     "web": ["python3", "-B", "-m", "unittest", "discover", "-s", "web/tests", "-t", "."],
@@ -54,11 +54,11 @@ UNIT_COMMANDS = {
 START_BURST, START_WINDOW = 6, 300.0
 # Supervisor starts each integration step makes (start, restart, map switch, rotation).
 STARTS = {"ensure-running": 1, "gateway": 0, "s1": 0, "s2": 0, "s4": 0, "s5": 0, "screenshots": 0,
-          "s3": 1, "s6": 1, "s7": 0, "owner": START_BURST}
-ORDER = ["ensure-running", "gateway", "s1", "s2", "s4", "s5", "s6", "s7", "s3", "screenshots", "owner"]
+          "s3": 1, "s6": 1, "s7": 1, "s8": 0, "owner": START_BURST}
+ORDER = ["ensure-running", "gateway", "s1", "s2", "s4", "s5", "s6", "s7", "s8", "s3", "screenshots", "owner"]
 # Scenarios whose map preparation is scripted (web/fixtures.py): each runs alone in a
 # candidate container started with its fixture file, never against a real preparation.
-SCRIPTED = {"s7": "verification/lobby-browsers/s7-fixtures.json"}
+SCRIPTED = {"s8": "verification/lobby-browsers/s8-fixtures.json"}
 
 # (pattern, unit suites, static checks, image, compose, integration); first match wins.
 RULES: list[tuple[str, list[str], list[str], bool, bool, list[str]]] = [
@@ -85,8 +85,8 @@ RULES: list[tuple[str, list[str], list[str], bool, bool, list[str]]] = [
     ("verification/lobby-browsers/geometry.mjs", [], ["node-check"], False, False, ["s5"]),
     # The container-free layout regression; run it by hand (docs/verification.md).
     ("verification/lobby-browsers/layout.mjs", [], ["node-check"], False, False, []),
-    ("verification/lobby-browsers/s[1-7].mjs", [], ["node-check"], False, False, None),  # the scenario itself
-    ("verification/lobby-browsers/s7-fixtures.json", ["verification"], [], False, False, ["s7"]),
+    ("verification/lobby-browsers/s[1-8].mjs", [], ["node-check"], False, False, None),  # the scenario itself
+    ("verification/lobby-browsers/s8-fixtures.json", ["verification"], [], False, False, ["s8"]),
     ("compose.yaml", [], [], False, True, []),
     (".env.example", [], [], False, True, []),
     ("Dockerfile", [], [], True, False, INTEGRATION),

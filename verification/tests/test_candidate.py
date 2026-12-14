@@ -206,14 +206,14 @@ class BrowserRuntimeTests(unittest.TestCase):
             self.assertNotIn(gone, env)
 
     def test_a_scripted_scenario_runs_alone_with_its_own_fixture_file(self):
-        script = candidate.fixtures_for(["s7"], None)
-        self.assertEqual(script, candidate.ROOT / lanes.SCRIPTED["s7"])
+        script = candidate.fixtures_for(["s8"], None)
+        self.assertEqual(script, candidate.ROOT / lanes.SCRIPTED["s8"])
         from web import fixtures as fixture_rules
         self.assertTrue(fixture_rules.parse(json.loads(script.read_text())).preparation)
-        self.assertEqual(candidate.fixtures_for(["s7"], Path("/work/other.json")), Path("/work/other.json"))
+        self.assertEqual(candidate.fixtures_for(["s8"], Path("/work/other.json")), Path("/work/other.json"))
         self.assertIsNone(candidate.fixtures_for(["s5", "s6"], None))
         with self.assertRaises(ValueError):
-            candidate.fixtures_for(["s5", "s7"], None)     # its script would steer the other scenario's choices
+            candidate.fixtures_for(["s5", "s8"], None)     # its script would steer the other scenario's choices
 
     def test_scenarios_are_told_which_fixture_file_their_container_runs_with(self):
         plain = candidate.Run(run_id="r1", image="nzp-coop:candidate-0123456789ab", player_port=41001,
