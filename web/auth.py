@@ -24,7 +24,7 @@ from werkzeug.security import check_password_hash
 from . import fixtures
 from .control import DEFAULT_LOBBY_SOCKET, DEFAULT_STATE_FILE, ControlError, read_state
 from .control import request as control_request
-from .lobby import COUNTDOWN, MAX_PLAYERS, Lobby, LobbyError
+from .lobby import BALLOT, COUNTDOWN, MAX_PLAYERS, Lobby, LobbyError
 from .maps import MAP_NAME as _MAP_FILE_NAME, available_maps, map_image
 
 _LOGIN_PAGE = """<!doctype html>
@@ -258,6 +258,7 @@ def create_app(config: dict[str, Any] | None = None) -> Flask:
         STATUS_CACHE_SECONDS=1.0,
         LOBBY_SOCKET=os.environ.get("NZP_LOBBY_SOCKET", DEFAULT_LOBBY_SOCKET),
         PREPARE_MAP=None,   # tests replace the supervisor's lobby socket with a fake
+        LOBBY_RANDOM=None,  # tests script the ballot's random picks; None: the system's randomness
         MAX_PLAYERS=max_players,
         # None unless an isolated verification instance names a fixture file (web/fixtures.py).
         FIXTURES=fixtures.from_environ(os.environ),
@@ -292,9 +293,16 @@ def create_app(config: dict[str, Any] | None = None) -> Flask:
     app.extensions["nzp_session_key"] = session_key
     app.session_interface = _PlayerSessionInterface()
 
+    def ballot_maps() -> list[dict[str, Any]]:
+        """The maps a ballot may offer: the Release's co-op catalogue."""
+        return [{"map": m.name, "title": m.title, "image": m.image is not None}
+                for m in available_maps(app.config["MAPS_PK3"])]
+
     found = app.config["FIXTURES"]
     lobby = Lobby(clock=app.config["LOBBY_CLOCK"], max_players=app.config["MAX_PLAYERS"],
-                  countdown=found.countdown_seconds if found else COUNTDOWN)
+                  countdown=found.countdown_seconds if found else COUNTDOWN,
+                  ballot=found.ballot_seconds if found else BALLOT,
+                  catalogue=ballot_maps, rng=app.config["LOBBY_RANDOM"])
     app.extensions["nzp_lobby"] = lobby
     status_cache: dict[str, Any] = {"at": float("-inf"), "value": None}
 
@@ -512,16 +520,19 @@ def create_app(config: dict[str, Any] | None = None) -> Flask:
                             if info is None:
                                 raise LobbyError("unknown_map")
                             lobby.choose(member, info.name, info.title)
+                        elif op == "vote":
+                            lobby.vote(member, body.get("ballot"), body.get("map"))
                         else:
                             lobby.act(member, op if isinstance(op, str) else "", now)
             except LobbyError as refused:
                 error = refused.code
+            lobby.tick(status, now)   # may settle the upcoming map (a closed ballot, the only map)
             # The supervisor answers at once (the restart runs on its side), and this
             # app has one worker, so the request is sent while the lobby is held.
             preparation = lobby.preparation()
             if preparation is not None:
                 lobby.prepared(preparation, prepare_map(preparation))
-            lobby.tick(status, now)
+                lobby.tick(status, now)
             view = lobby.view(member, now)
             if view.get("you", {}).get("host"):
                 view["maps"] = [{"name": m.name, "title": m.title} for m in available_maps(app.config["MAPS_PK3"])]

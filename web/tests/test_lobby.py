@@ -5,11 +5,13 @@ import json
 import tempfile
 import time
 import unittest
+import zipfile
 from pathlib import Path
 
 from nzp_supervisor.readiness import parse_status_reply
 from web.auth import create_app
-from web.lobby import CHAIN_GAP, COUNTDOWN, DROP_AFTER, FIRST_TIMEOUT, RESUME_TIMEOUT, Lobby, LobbyError
+from web.lobby import (BALLOT, CHAIN_GAP, COUNTDOWN, DROP_AFTER, FIRST_TIMEOUT, NO_MAP, RESUME_TIMEOUT, Lobby,
+                       LobbyError)
 from web.tests.test_apps import fixture_hash
 from web.tests.test_maps import make_pk3
 
@@ -692,7 +694,9 @@ class LobbyEndpoint(unittest.TestCase):
 
 class LobbyRestartEndpoint(unittest.TestCase):
     """A game restart the Lobby asked for (map preparation) versus an Owner stop or a crash,
-    seen through the authenticated Lobby API with a controlled clock and supervisor files."""
+    seen through the authenticated Lobby API with a controlled clock and supervisor files.
+    Each test first settles the upcoming map (the Host picks the map already running and the
+    supervisor confirms it), so a start signal leads straight to the Countdown."""
 
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
@@ -703,8 +707,11 @@ class LobbyRestartEndpoint(unittest.TestCase):
             "TESTING": True, "SECRET_KEY": "lobby-test", "PLAYER_PASSWORD_HASH": fixture_hash("pw"),
             "PUBLIC_ORIGINS": ("https://nzp.example",), "READINESS_FILE": str(self.readiness), "READINESS_MAX_AGE": 1e12,
             "GAME_STATE": lambda: dict(self.state), "STATUS_CACHE_SECONDS": 0.0,
-            "LOBBY_CLOCK": self.clock, "MAPS_PK3": str(Path(self.temp.name) / "missing.pk3"),
+            "LOBBY_CLOCK": self.clock, "MAPS_PK3": str(Path(self.temp.name) / "game.pk3"),
+            "PREPARE_MAP": self.prepare,
         })
+        make_pk3(Path(self.temp.name) / "game.pk3")
+        self.requests: list[dict] = []
         self.client = self.app.test_client()
         with self.client.session_transaction() as sess:
             sess["authenticated"] = True
@@ -715,8 +722,18 @@ class LobbyRestartEndpoint(unittest.TestCase):
     def tearDown(self):
         self.temp.cleanup()
 
+    def prepare(self, payload):
+        self.requests.append(dict(payload))
+        return {"ok": True, "outcome": "reused"}
+
+    def map_settled(self):
+        """The Host picks the running map for the upcoming Match and the supervisor confirms it."""
+        self.say(next(iter(self.tokens)), "choose", map="ndu")
+        self.server("ready", "inv-1")
+
     def server(self, state: str, invocation: str) -> None:
-        """What the supervisor publishes: ready, stopping, stopped, starting (a new run) or failed."""
+        """What the supervisor publishes: ready, stopping, stopped, starting (a new run) or failed,
+        bound to the latest preparation request."""
         active = {"ready": "active", "stopping": "deactivating", "stopped": "inactive",
                   "starting": "activating", "failed": "failed"}[state]
         self.state = {"ActiveState": active, "SubState": "running", "InvocationID": invocation,
@@ -725,6 +742,7 @@ class LobbyRestartEndpoint(unittest.TestCase):
             "state": "ready" if state == "ready" else "starting", "invocation_id": invocation, "updated": 4102444800,
             "map_loaded": state == "ready", "fteqw_upgrade": state == "ready", "map": "ndu",
             "map_title": "Nacht der Untoten", "players": [], "player_count": 0,
+            **({"selection": self.requests[-1]["selection"], "attempt": self.requests[-1]["attempt"]} if self.requests else {}),
         }))
 
     def post(self, body):
@@ -735,8 +753,9 @@ class LobbyRestartEndpoint(unittest.TestCase):
         self.tokens[name] = reply["token"]
         return reply["lobby"]
 
-    def say(self, name, op="checkin"):
-        return self.post({"op": op, "token": self.tokens[name], "report": {"files": "done", "state": "gathering"}})["lobby"]
+    def say(self, name, op="checkin", **extra):
+        return self.post({"op": op, "token": self.tokens[name], "report": {"files": "done", "state": "gathering"},
+                          **extra})["lobby"]
 
     def everyone_checks_in(self, seconds=0.0):
         self.clock.now += seconds
@@ -752,6 +771,7 @@ class LobbyRestartEndpoint(unittest.TestCase):
 
     def test_a_restart_the_lobby_asked_for_keeps_places_ready_and_the_countdown(self):
         self.join("Alice"); self.join("Bob")
+        self.map_settled()
         self.say("Alice", "ready")
         started = self.say("Bob", "ready")
         self.assertEqual(started["countdown"], COUNTDOWN)
@@ -777,6 +797,7 @@ class LobbyRestartEndpoint(unittest.TestCase):
 
     def test_a_restart_finished_between_check_ins_still_counts_as_requested(self):
         self.join("Alice")
+        self.map_settled()
         self.say("Alice", "ready")
         self.lobby_restarts_the_game()
         self.server("ready", "inv-2")
@@ -786,6 +807,7 @@ class LobbyRestartEndpoint(unittest.TestCase):
 
     def test_host_start_now_survives_a_requested_restart(self):
         self.join("Alice"); self.join("Bob"); self.join("Cara")
+        self.map_settled()
         self.say("Bob", "ready")
         started = self.say("Alice", "start")
         self.assertEqual(started["countdown"], COUNTDOWN)
@@ -809,6 +831,7 @@ class LobbyRestartEndpoint(unittest.TestCase):
             with self.subTest(start=start):
                 self.setUp()
                 self.join("Alice"); self.join("Bob")
+                self.map_settled()
                 self.say("Bob", "ready")
                 self.say("Alice", start)
                 self.lobby_restarts_the_game()
@@ -825,6 +848,7 @@ class LobbyRestartEndpoint(unittest.TestCase):
 
     def test_a_ready_player_turning_ready_off_cancels_a_host_start_now(self):
         self.join("Alice"); self.join("Bob"); self.join("Cara")
+        self.map_settled()
         self.say("Bob", "ready")
         self.assertEqual(self.say("Alice", "start")["countdown"], COUNTDOWN)
         self.assertEqual(self.join("Dan")["countdown"], COUNTDOWN)   # a newcomer doesn't cancel Start now
@@ -836,6 +860,7 @@ class LobbyRestartEndpoint(unittest.TestCase):
             with self.subTest(start=start):
                 self.setUp()
                 self.join("Alice"); self.join("Bob")
+                self.map_settled()
                 self.say("Bob", "ready")
                 self.say("Alice", start)
                 self.lobby_restarts_the_game()
@@ -858,6 +883,7 @@ class LobbyRestartEndpoint(unittest.TestCase):
                 with self.subTest(kind=kind, requested=requested):
                     self.setUp()
                     self.join("Alice"); self.join("Bob"); self.join("Cara")
+                    self.map_settled()
                     self.say("Bob", "ready")
                     started = self.say("Alice", "start")
                     before = self.roster(started)
@@ -878,6 +904,7 @@ class LobbyRestartEndpoint(unittest.TestCase):
 
     def test_a_failed_requested_restart_calls_off_the_countdown(self):
         self.join("Alice")
+        self.map_settled()
         self.say("Alice", "ready")
         self.lobby_restarts_the_game()
         self.server("stopping", "inv-1")
@@ -889,11 +916,32 @@ class LobbyRestartEndpoint(unittest.TestCase):
         self.assertTrue(failed["you"]["ready"])
 
 
-class LobbyMapChoiceEndpoint(unittest.TestCase):
-    """The Host picks the next map between Matches; the Countdown waits until the supervisor
-    confirms that map for the latest selection on the current server run. Seen through the
-    authenticated Lobby API with a controlled clock, published supervisor files and a fake
-    preparation boundary (the player app's lobby socket)."""
+class Picks:
+    """The Lobby's randomness, scripted: which two maps a ballot offers and how a tie breaks.
+    Unscripted, a ballot offers the first two catalogue maps and a tie goes to the first."""
+
+    def __init__(self):
+        self.pairs: list[tuple[str, str]] = []
+        self.ties: list[str] = []
+        self.tied: list[list[str]] = []    # every tie the Lobby broke, as offered
+
+    def sample(self, population, k):
+        population = list(population)
+        pick = list(self.pairs.pop(0)) if self.pairs else population[:k]
+        assert len(pick) == k and all(name in population for name in pick), (pick, population)
+        return pick
+
+    def choice(self, seq):
+        seq = list(seq)
+        self.tied.append(seq)
+        pick = self.ties.pop(0) if self.ties else seq[0]
+        assert pick in seq, (pick, seq)
+        return pick
+
+
+class MapLobbyFixture:
+    """The authenticated Lobby API with a controlled clock, scripted randomness, published
+    supervisor files and a fake preparation boundary (the player app's lobby socket)."""
 
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
@@ -904,11 +952,13 @@ class LobbyMapChoiceEndpoint(unittest.TestCase):
         self.clock = Clock()
         self.requests: list[dict] = []
         self.outcome = "preparing"
+        self.picks = Picks()
         self.app = create_app({
             "TESTING": True, "SECRET_KEY": "lobby-test", "PLAYER_PASSWORD_HASH": fixture_hash("pw"),
             "PUBLIC_ORIGINS": ("https://nzp.example",), "READINESS_FILE": str(self.readiness), "READINESS_MAX_AGE": 1e12,
             "GAME_STATE": lambda: dict(self.state), "STATUS_CACHE_SECONDS": 0.0,
             "LOBBY_CLOCK": self.clock, "MAPS_PK3": str(base / "game.pk3"), "PREPARE_MAP": self.prepare,
+            "LOBBY_RANDOM": self.picks,
         })
         self.client = self.app.test_client()
         with self.client.session_transaction() as sess:
@@ -967,6 +1017,11 @@ class LobbyMapChoiceEndpoint(unittest.TestCase):
 
     def roster(self, view):
         return [(m["name"], m["host"], m["ready"], m["phase"]) for m in view["members"]]
+
+
+class LobbyMapChoiceEndpoint(MapLobbyFixture, unittest.TestCase):
+    """The Host picks the next map between Matches; the Countdown waits until the supervisor
+    confirms that map for the latest selection on the current server run."""
 
     def test_the_host_chooses_a_catalogue_map_and_everyone_sees_it_preparing(self):
         self.join("Alice"); self.join("Bob")
@@ -1077,6 +1132,8 @@ class LobbyMapChoiceEndpoint(unittest.TestCase):
 
     def test_a_choice_during_the_countdown_keeps_its_deadline_and_waits_when_it_passes(self):
         self.join("Alice"); self.join("Bob"); self.join("Cara", files="downloading")
+        self.choose("Alice", "ndu")                             # settled on the map already running
+        self.prepared("inv-1")
         for name in ("Alice", "Bob"):
             self.say(name, "ready")
         self.say("Cara", "ready", files="downloading")
@@ -1114,14 +1171,357 @@ class LobbyMapChoiceEndpoint(unittest.TestCase):
         self.assertTrue(cara["you"]["autojoin"])                 # joins by itself once the download finishes
         self.assertEqual([m["host"] for m in alice["members"]], [True, False, False])
 
-    def test_a_refused_preparation_says_why_and_leaves_no_closed_gate(self):
-        self.join("Alice")
+    def test_a_refused_preparation_says_why_and_holds_the_start_without_a_new_ballot(self):
+        self.join("Alice"); self.join("Bob")
         self.outcome = "start-limit-hit"
         refused = self.choose("Alice", "4all")["lobby"]
-        self.assertIsNone(refused["selection"])
+        self.assertEqual(refused["selection"], {"map": "4all", "title": "F4ll", "state": "failed"})
         self.assertEqual(refused["notice"], "Server start limit reached. Try again in a few minutes.")
-        started = self.say("Alice", "ready")["lobby"]
-        self.assertEqual(started["countdown"], COUNTDOWN)       # on the map still running
+        self.say("Alice", "ready"); self.say("Bob", "ready")
+        for view in self.everyone_checks_in(COUNTDOWN).values():
+            self.assertIsNone(view["countdown"])
+            self.assertIsNone(view["ballot"])                    # the upcoming map stays settled
+            self.assertEqual(view["selection"]["state"], "failed")
+        self.assertEqual(len(self.requests), 1)
+        self.outcome = "reused"                                  # the Host picks again once a start is free
+        self.choose("Alice", "ndu")
+        self.prepared("inv-1")
+        self.assertEqual(self.everyone_checks_in(1)["Bob"]["countdown"], COUNTDOWN)
+
+
+
+class LobbyBallotEndpoint(MapLobbyFixture, unittest.TestCase):
+    """A start signal on an unsettled upcoming map opens a seven-second, two-map ballot that
+    every gathering player can vote in; the server owns its deadline and result."""
+
+    def ballot(self, view):
+        ballot = view["ballot"]
+        return ballot and [(c["map"], c["title"]) for c in ballot["candidates"]]
+
+    def test_everyone_ready_opens_a_ballot_of_two_distinct_catalogue_maps(self):
+        self.picks.pairs.append(("fake", "4all"))
+        self.join("Alice"); self.join("Bob")
+        self.say("Alice", "ready")
+        before = self.roster(self.say("Bob", "ready")["lobby"])
+        for name, view in self.everyone_checks_in().items():
+            self.assertEqual(self.ballot(view), [("fake", "fake"), ("4all", "F4ll")], name)
+            self.assertEqual(view["ballot"]["left"], BALLOT, name)
+            self.assertEqual(view["ballot"]["total"], BALLOT, name)
+            self.assertIsNone(view["countdown"], name)
+            self.assertIsNone(view["selection"], name)
+            self.assertEqual(self.roster(view), before, name)
+        self.assertEqual(self.requests, [])
+
+
+    def open_ballot(self, *names, ready=None):
+        """Everyone named joins and those in ready (default all) mark Ready. That opens the
+        ballot when everyone is Ready; otherwise the Host (the first name) presses Start now."""
+        for name in names:
+            self.join(name)
+        for name in names if ready is None else ready:
+            self.say(name, "ready")
+        view = self.say(names[0], "checkin" if ready is None else "start")["lobby"]
+        self.assertIsNotNone(view["ballot"])
+        return view["ballot"]["id"]
+
+    def vote(self, name, map_name, ballot):
+        return self.say(name, "vote", map=map_name, ballot=ballot)
+
+    def votes(self, view):
+        return {c["map"]: c["votes"] for c in view["ballot"]["candidates"]}
+
+    def test_every_gathering_player_has_one_changeable_vote_ready_or_not(self):
+        self.picks.pairs.append(("ndu", "4all"))
+        ballot = self.open_ballot("Alice", "Bob", "Cara", ready=["Bob"])     # the Host's Start now
+        self.assertIsNone(self.vote("Cara", "4all", ballot)["error"])          # not Ready, still votes
+        self.assertIsNone(self.vote("Alice", "ndu", ballot)["error"])
+        self.assertIsNone(self.vote("Bob", "ndu", ballot)["error"])
+        self.assertIsNone(self.vote("Bob", "4all", ballot)["error"])           # changed, not added
+        self.assertIsNone(self.vote("Bob", "4all", ballot)["error"])           # the same again counts once
+        views = self.everyone_checks_in(1)
+        for name, view in views.items():
+            self.assertEqual(self.votes(view), {"ndu": 1, "4all": 2}, name)
+        self.assertEqual([views[n]["you"]["vote"] for n in ("Alice", "Bob", "Cara")], ["ndu", "4all", "4all"])
+
+    def test_votes_outside_the_current_ballot_or_its_candidates_are_rejected(self):
+        self.join("Alice")
+        self.assertEqual(self.vote("Alice", "ndu", "0" * 16)["error"], "ballot_closed")   # none open yet
+        self.picks.pairs.append(("ndu", "4all"))
+        self.say("Alice", "ready")
+        ballot = self.say("Alice")["lobby"]["ballot"]["id"]
+        refused = [
+            ("ndu", "0" * 16, "ballot_closed"), ("ndu", None, "ballot_closed"), ("ndu", ["x"], "ballot_closed"),
+            ("fake", ballot, "unknown_map"),          # in the catalogue, not on this ballot
+            ("missing", ballot, "unknown_map"), (None, ballot, "unknown_map"), (["ndu"], ballot, "unknown_map"),
+        ]
+        for map_name, ballot_id, code in refused:
+            self.assertEqual(self.vote("Alice", map_name, ballot_id)["error"], code, (map_name, ballot_id))
+        view = self.say("Alice")["lobby"]
+        self.assertEqual(self.votes(view), {"ndu": 0, "4all": 0})
+        self.assertIsNone(view["you"]["vote"])
+        self.clock.now += BALLOT
+        self.assertEqual(self.vote("Alice", "4all", ballot)["error"], "ballot_closed")   # past its deadline
+
+    def test_the_ballot_closes_after_its_original_seven_seconds_and_the_most_votes_win(self):
+        self.picks.pairs.append(("ndu", "4all"))
+        ballot = self.open_ballot("Alice", "Bob", "Cara")
+        before = self.roster(self.say("Alice")["lobby"])
+        self.vote("Alice", "ndu", ballot)
+        self.clock.now += 2
+        self.vote("Bob", "4all", ballot)
+        self.clock.now += 2
+        self.vote("Cara", "4all", ballot)
+        self.say("Bob", "unready"); self.say("Bob", "ready")        # Ready changes keep the deadline
+        self.join("Dan"); self.say("Dan", "ready")                   # so does a newcomer
+        self.vote("Alice", "4all", ballot); self.vote("Alice", "ndu", ballot)
+        self.clock.now += BALLOT - 4 - 0.1
+        for view in self.everyone_checks_in().values():
+            self.assertEqual(view["ballot"]["left"], 0.1)
+            self.assertIsNone(view["selection"])
+        self.assertEqual(self.requests, [])
+        closed = self.everyone_checks_in(0.1)
+        for name, view in closed.items():
+            self.assertIsNone(view["ballot"], name)
+            self.assertEqual(view["selection"], {"map": "4all", "title": "F4ll", "state": "preparing"}, name)
+            self.assertIsNone(view["countdown"], name)
+            self.assertEqual(self.roster(view)[:3], [(n, h, True, "gathering") for n, h, _, _ in before], name)
+        self.assertEqual(self.picks.tied, [])                       # a clear win needs no random pick
+        self.assertEqual([(r["cmd"], r["map"]) for r in self.requests], [("prepare", "4all")])
+        self.prepared("inv-2")
+        self.assertEqual(self.everyone_checks_in(1)["Alice"]["countdown"], COUNTDOWN)
+        released = self.everyone_checks_in(COUNTDOWN)
+        self.assertTrue(released["Alice"]["you"]["go"])
+        self.assertEqual([released[n]["you"]["phase"] for n in ("Bob", "Cara", "Dan")], ["line", "line", "line"])
+        for view in released.values():                              # the next Match chooses afresh
+            self.assertIsNone(view["selection"])
+            self.assertIsNone(view["ballot"])
+
+    def test_a_tie_including_no_votes_picks_a_candidate_at_random(self):
+        for votes, pick in (({}, "4all"), ({}, "ndu"), ({"Alice": "ndu", "Bob": "4all"}, "4all")):
+            with self.subTest(votes=votes, pick=pick):
+                self.setUp()
+                self.picks.pairs.append(("ndu", "4all"))
+                self.picks.ties.append(pick)
+                ballot = self.open_ballot("Alice", "Bob")
+                for name, map_name in votes.items():
+                    self.vote(name, map_name, ballot)
+                view = self.everyone_checks_in(BALLOT)["Bob"]
+                self.assertEqual(self.picks.tied, [["ndu", "4all"]])
+                self.assertEqual(view["selection"]["map"], pick)
+                self.assertEqual(self.requests[-1]["map"], pick)
+                self.tearDown()
+
+
+    def test_a_late_arrival_votes_in_the_time_left(self):
+        self.picks.pairs.append(("ndu", "4all"))
+        ballot = self.open_ballot("Alice", "Bob")
+        self.vote("Alice", "ndu", ballot)
+        self.clock.now += 5
+        arrived = self.join("Dan")
+        self.assertEqual(arrived["ballot"]["id"], ballot)
+        self.assertEqual(arrived["ballot"]["left"], BALLOT - 5)
+        self.assertIsNone(self.vote("Dan", "4all", ballot)["error"])
+        self.assertIsNone(self.vote("Bob", "4all", ballot)["error"])
+        self.assertEqual(self.everyone_checks_in(2)["Dan"]["selection"]["map"], "4all")
+
+    def test_a_departed_players_vote_is_removed(self):
+        self.picks.pairs.append(("ndu", "4all"))
+        ballot = self.open_ballot("Alice", "Bob", "Cara")
+        self.vote("Cara", "4all", ballot)                   # then Cara's tab is gone
+        self.vote("Alice", "ndu", ballot)
+        self.clock.now += 6
+        self.say("Alice"); self.say("Bob")
+        # No check-in reaches the Lobby again until Cara has been silent for longer than DROP_AFTER.
+        self.clock.now += DROP_AFTER - 6 + 0.5
+        view = self.say("Bob")["lobby"]
+        self.assertEqual([m["name"] for m in view["members"]], ["Alice", "Bob"])
+        self.assertEqual(view["selection"]["map"], "ndu")   # 1-0, not a 1-1 tie
+        self.assertEqual(self.picks.tied, [])
+
+
+    def test_turning_ready_off_finishes_the_ballot_and_a_later_start_signal_reuses_the_winner(self):
+        self.picks.pairs.append(("ndu", "4all"))
+        ballot = self.open_ballot("Alice", "Bob")
+        self.vote("Bob", "4all", ballot)
+        self.clock.now += 2
+        paused = self.say("Bob", "unready")["lobby"]
+        self.assertEqual(paused["ballot"]["id"], ballot)             # voting goes on
+        self.assertEqual(paused["ballot"]["left"], BALLOT - 2)
+        closed = self.everyone_checks_in(BALLOT - 2)["Alice"]
+        self.assertIsNone(closed["ballot"])
+        self.assertEqual(closed["selection"]["map"], "4all")         # the winner is prepared anyway
+        self.assertEqual([r["map"] for r in self.requests], ["4all"])
+        self.prepared("inv-2")
+        idle = self.everyone_checks_in(COUNTDOWN)["Alice"]
+        self.assertIsNone(idle["countdown"])                         # no start signal, no Countdown
+        self.assertEqual(idle["selection"]["state"], "ready")
+        again = self.say("Bob", "ready")["lobby"]                    # a fresh start signal
+        self.assertIsNone(again["ballot"])
+        self.assertEqual(again["countdown"], COUNTDOWN)
+        self.assertEqual(again["selection"]["map"], "4all")
+        self.assertEqual(self.picks.pairs, [])
+        self.assertEqual(len(self.requests), 1)
+
+    def test_turning_ready_off_cancels_the_start_and_keeps_the_selected_map(self):
+        self.picks.pairs.append(("ndu", "4all"))
+        ballot = self.open_ballot("Alice", "Bob")
+        self.vote("Alice", "4all", ballot)
+        self.everyone_checks_in(BALLOT)
+        self.prepared("inv-2")
+        self.assertEqual(self.everyone_checks_in(1)["Bob"]["countdown"], COUNTDOWN)
+        stopped = self.say("Bob", "unready")["lobby"]
+        self.assertIsNone(stopped["countdown"])
+        self.assertIsNone(stopped["ballot"])
+        self.assertEqual(stopped["selection"], {"map": "4all", "title": "F4ll", "state": "ready"})
+        self.assertEqual(self.say("Alice", "start")["lobby"]["countdown"], COUNTDOWN)   # Start now reuses it too
+        self.assertEqual(len(self.requests), 1)
+
+
+    def release_maps(self, *names):
+        """Replace the Release's catalogue with just these maps (none: no readable catalogue)."""
+        pk3 = Path(self.app.config["MAPS_PK3"])
+        pk3.unlink()
+        if names:
+            with zipfile.ZipFile(pk3, "w") as archive:
+                for name in names:
+                    archive.writestr(f"maps/{name}.bsp", b"bsp")
+
+    def test_a_single_eligible_map_is_selected_without_a_ballot(self):
+        self.release_maps("4all")
+        self.join("Alice"); self.join("Bob")
+        self.say("Alice", "ready")
+        view = self.say("Bob", "ready")["lobby"]
+        self.assertIsNone(view["ballot"])
+        self.assertEqual(view["selection"], {"map": "4all", "title": "4all", "state": "preparing"})
+        self.assertEqual([r["map"] for r in self.requests], ["4all"])
+        self.prepared("inv-2")
+        self.assertEqual(self.everyone_checks_in(1)["Alice"]["countdown"], COUNTDOWN)
+
+    def test_no_eligible_map_explains_why_the_match_cannot_start(self):
+        self.release_maps()
+        self.join("Alice"); self.join("Bob")
+        self.say("Bob", "ready")
+        for start in ("start", "ready"):
+            self.say("Alice", start)
+            for name, view in self.everyone_checks_in(COUNTDOWN + BALLOT).items():
+                self.assertIsNone(view["ballot"], name)
+                self.assertIsNone(view["selection"], name)
+                self.assertIsNone(view["countdown"], name)
+                self.assertEqual(view["notice"], NO_MAP, name)
+                self.assertEqual([m["phase"] for m in view["members"]], ["gathering", "gathering"], name)
+        self.assertEqual(self.requests, [])
+        self.assertIsNone(self.say("Bob", "unready")["lobby"]["notice"])   # nothing is starting
+
+
+    def test_a_host_choice_before_voting_settles_the_map(self):
+        self.join("Alice"); self.join("Bob")
+        self.choose("Alice", "fake")
+        self.say("Alice", "ready")
+        view = self.say("Bob", "ready")["lobby"]
+        self.assertIsNone(view["ballot"])
+        self.assertEqual(view["selection"]["map"], "fake")
+        self.assertEqual([r["map"] for r in self.requests], ["fake"])
+
+    def test_a_host_choice_during_voting_closes_the_ballot_at_once(self):
+        self.picks.pairs.append(("ndu", "4all"))
+        ballot = self.open_ballot("Alice", "Bob")
+        self.vote("Bob", "4all", ballot)
+        self.clock.now += 2
+        chosen = self.choose("Alice", "fake")["lobby"]             # not even a candidate
+        self.assertIsNone(chosen["ballot"])
+        self.assertEqual(chosen["selection"], {"map": "fake", "title": "fake", "state": "preparing"})
+        self.assertEqual(self.vote("Bob", "ndu", ballot)["error"], "ballot_closed")
+        self.clock.now += BALLOT
+        self.assertEqual(self.say("Bob")["lobby"]["selection"]["map"], "fake")   # no late result
+        self.assertEqual([r["map"] for r in self.requests], ["fake"])
+        self.assertEqual(self.picks.tied, [])
+
+    def test_a_host_choice_after_voting_replaces_the_winner(self):
+        self.picks.pairs.append(("ndu", "4all"))
+        ballot = self.open_ballot("Alice", "Bob")
+        self.vote("Bob", "4all", ballot)
+        self.everyone_checks_in(BALLOT)
+        replaced = self.choose("Alice", "ndu")["lobby"]
+        self.assertEqual(replaced["selection"]["map"], "ndu")
+        self.assertIsNone(replaced["ballot"])
+        self.assertEqual([r["map"] for r in self.requests], ["4all", "ndu"])
+        self.prepared("inv-3")
+        self.assertEqual(self.everyone_checks_in(1)["Bob"]["countdown"], COUNTDOWN)
+
+
+    def test_candidates_carry_their_picture_where_the_release_has_one(self):
+        self.picks.pairs.append(("4all", "ndu"))
+        self.open_ballot("Alice")
+        view = self.say("Alice")["lobby"]
+        self.assertEqual([(c["map"], c["image"]) for c in view["ballot"]["candidates"]], [("4all", False), ("ndu", True)])
+        self.assertEqual(self.client.get("/api/lobby/map/ndu.png").status_code, 200)
+
+    def test_a_new_host_inherits_an_open_ballot_and_can_settle_it(self):
+        self.picks.pairs.append(("ndu", "4all"))
+        self.join("Alice"); self.join("Bob"); self.join("Cara")
+        self.say("Alice", "ready")                                  # then Alice's tab is gone
+        self.clock.now += 9
+        self.say("Bob", "ready"); self.say("Cara", "ready")
+        ballot = self.say("Cara")["lobby"]["ballot"]["id"]
+        self.vote("Cara", "4all", ballot)
+        self.clock.now += DROP_AFTER - 9 + 0.5                        # Alice leaves mid-ballot
+        bob = self.say("Bob")["lobby"]
+        self.assertEqual([(m["name"], m["host"]) for m in bob["members"]], [("Bob", True), ("Cara", False)])
+        self.assertEqual(bob["ballot"]["id"], ballot)                # the ballot goes on
+        self.assertEqual(self.votes(bob), {"ndu": 0, "4all": 1})
+        self.assertTrue(bob["maps"])                                  # the new Host sees the catalogue
+        chosen = self.choose("Bob", "fake")["lobby"]
+        self.assertIsNone(chosen["ballot"])
+        self.assertEqual(chosen["selection"]["map"], "fake")
+        self.assertEqual(self.choose("Cara", "ndu")["error"], "not_allowed")
+
+    def test_a_new_host_inherits_the_selection_and_countdown_and_can_change_the_map(self):
+        self.picks.pairs.append(("ndu", "4all"))
+        self.join("Alice"); self.join("Bob"); self.join("Cara")
+        self.say("Alice", "ready"); self.say("Bob", "ready")
+        ballot = self.say("Cara", "ready")["lobby"]["ballot"]["id"]
+        self.vote("Alice", "4all", ballot)                          # then Alice's tab is gone
+        self.clock.now += BALLOT
+        self.say("Bob"); self.say("Cara")
+        self.clock.now += 5
+        self.prepared("inv-1")                                       # the running game, now on 4all for it
+        self.assertEqual(self.say("Bob")["lobby"]["countdown"], COUNTDOWN)
+        self.clock.now += 3.5                                        # Alice silent for DROP_AFTER + 0.5
+        bob = self.say("Bob")["lobby"]
+        self.assertEqual([(m["name"], m["host"], m["ready"]) for m in bob["members"]],
+                         [("Bob", True, True), ("Cara", False, True)])
+        self.assertEqual(bob["countdown"], COUNTDOWN - 3.5)          # the Countdown goes on
+        self.assertEqual(bob["selection"]["map"], "4all")
+        changed = self.choose("Bob", "ndu")["lobby"]
+        self.assertEqual(changed["countdown"], COUNTDOWN - 3.5)      # its original deadline stays
+        self.assertEqual(changed["selection"]["map"], "ndu")
+        self.assertEqual([r["map"] for r in self.requests], ["4all", "ndu"])
+        self.clock.now += 2
+        self.assertEqual(self.say("Cara")["lobby"]["selection"]["state"], "waiting")
+        self.prepared("inv-2")
+        self.clock.now += 0.5
+        self.assertTrue(self.say("Bob")["lobby"]["you"]["go"])
+        self.assertEqual(self.say("Cara")["lobby"]["you"]["phase"], "line")
+
+
+    def test_an_owner_stop_calls_off_an_open_ballot(self):
+        self.picks.pairs.append(("ndu", "4all"))
+        ballot = self.open_ballot("Alice", "Bob")
+        self.vote("Bob", "4all", ballot)
+        self.server("stopped", "inv-1")
+        for seconds in (1, BALLOT):
+            for name, view in self.everyone_checks_in(seconds).items():
+                self.assertIsNone(view["ballot"], (name, seconds))
+                self.assertIsNone(view["selection"], (name, seconds))
+        for name, view in self.everyone_checks_in().items():
+            self.assertIsNone(view["selection"], name)
+            self.assertEqual(self.roster(view), [("Alice", True, True, "gathering"), ("Bob", False, True, "gathering")])
+        self.assertEqual(self.requests, [])
+        self.server("ready", "inv-2")                                # the Owner starts it again
+        again = self.everyone_checks_in(1)["Bob"]                    # everyone still Ready: a fresh ballot
+        self.assertNotEqual(again["ballot"]["id"], ballot)
+        self.assertEqual(sorted(self.votes(again).values()), [0, 0])
+        self.assertIsNone(again["you"]["vote"])
 
 
 if __name__ == "__main__":

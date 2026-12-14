@@ -13,7 +13,14 @@ apart from the Countdown deadline it leads to. A game restart the Lobby asked
 for itself (expect_restart) keeps membership, order, Host, Ready, the start
 signal and its deadline; an Owner stop or a failure calls them off as before.
 
-Between Matches the Host can choose the next map (choose). The Lobby gives the
+A start signal on an unsettled upcoming map opens a seven-second ballot between
+two random catalogue maps (or selects the only one, or explains that there is none).
+Every gathering member has one vote, replaceable until the fixed deadline; the most
+votes win and a tie is drawn at random. The winner stays the selection through later
+Ready changes, until its Match starts.
+
+Between Matches the Host can also choose the next map (choose), which settles it
+before voting, ends an open ballot or replaces its winner. The Lobby gives the
 choice a selection and an attempt identity and asks the supervisor to prepare
 it (preparation, prepared). The Countdown starts, and an expired one releases
 its players, only once the supervisor's published evidence shows that map
@@ -26,16 +33,19 @@ on the roster, the countdown and when each player may connect.
 
 from __future__ import annotations
 
+import random
 import re
 import secrets
 import threading
 import time
 from collections import deque
 from dataclasses import dataclass
-from typing import Any, Callable
+from typing import Any, Callable, Sequence
 
 NAME = re.compile(r"^[A-Za-z0-9 _-]{2,20}$")
 COUNTDOWN = 5.0
+BALLOT = 7.0           # the map ballot's fixed length
+NO_MAP = "No map is available in this release, so the match can't start."
 DROP_AFTER = 15.0      # no check-in for this long: the tab is gone
 DROP_CONNECTING = 30.0 # starting the engine can block a slow page's check-ins for a while
 CHAIN_GAP = 1.5        # at least this long between two releases (handshakes need >= 1 s)
@@ -73,10 +83,24 @@ class Selection:
     id: str = ""
     attempt: str = ""
     dispatched: bool = False
+    failed: bool = False           # the supervisor refused it: it holds the start until replaced
 
     def __post_init__(self):
         self.id = self.id or secrets.token_hex(8)
         self.attempt = self.attempt or secrets.token_hex(8)
+
+
+@dataclass
+class Ballot:
+    """The vote between two catalogue maps for the upcoming Match. Its deadline is fixed."""
+    candidates: list[dict[str, Any]]   # {"map", "title", "image"}
+    ends: float
+    id: str = ""
+    votes: dict[str, str] | None = None   # member token -> map
+
+    def __post_init__(self):
+        self.id = self.id or secrets.token_hex(8)
+        self.votes = {} if self.votes is None else self.votes
 
 
 @dataclass
@@ -106,9 +130,18 @@ class Member:
 
 class Lobby:
     def __init__(self, clock: Callable[[], float] = time.monotonic, wall: Callable[[], float] = time.time,
-                 max_players: int = MAX_PLAYERS, countdown: float = COUNTDOWN):
+                 max_players: int = MAX_PLAYERS, countdown: float = COUNTDOWN, ballot: float = BALLOT,
+                 catalogue: Callable[[], Sequence[dict[str, Any]]] | None = None, rng: Any = None):
         self.clock = clock
         self.countdown = countdown         # COUNTDOWN except under verification fixtures (web/fixtures.py)
+        self.ballot_length = ballot        # BALLOT except under verification fixtures
+        # The maps a ballot may offer ({"map", "title", "image"}): the Release's co-op catalogue.
+        # Without one (the rules tests) the Lobby never settles a map: a Match starts on
+        # whatever the server runs.
+        self.catalogue = catalogue
+        self.rng = rng or random.SystemRandom()
+        self.ballot: Ballot | None = None
+        self.no_map = False                # the last start signal found no map to choose from
         self.max_players = max(1, min(MAX_PLAYERS, max_players))
         self.wall = wall
         self.lock = threading.Lock()
@@ -153,9 +186,11 @@ class Lobby:
         exact selection and attempt. Nothing else (a start acknowledgement, the map
         alone, a run prepared for another selection) counts."""
         chosen = self.selection
-        return chosen is None or (self.server_ready() and self.status.get("map") == chosen.map
-                                  and self.status.get("selection") == chosen.id
-                                  and self.status.get("attempt") == chosen.attempt)
+        if chosen is None:
+            return self.catalogue is None    # with a catalogue, the upcoming map is settled first
+        return (self.server_ready() and self.status.get("map") == chosen.map
+                and self.status.get("selection") == chosen.id
+                and self.status.get("attempt") == chosen.attempt)
 
     def run(self) -> str:
         return str(self.status.get("run") or "")
@@ -354,6 +389,11 @@ class Lobby:
             if now - member.last_seen > limit:
                 self._leave_match(member)
                 del self.members[member.token]
+        if self.ballot is not None:
+            for token in [t for t in self.ballot.votes if t not in self.members]:
+                del self.ballot.votes[token]   # a departed player's vote no longer counts
+            if now >= self.ballot.ends:
+                self._close_ballot()       # after its original length, whatever else happened
 
         if not self.server_ready() or restarted:
             if expected:
@@ -363,6 +403,7 @@ class Lobby:
             else:
                 if restarted or status.get("state") in ("stopping", "stopped", "failed"):
                     self.selection = None  # the server it was prepared on is gone
+                    self.ballot = None     # and the start signal that opened the ballot
                 if self.countdown_end is not None or self.line:
                     state = "starting" if restarted else status.get("state")
                     why = {"stopping": "the server is shutting down", "starting": "the server is restarting",
@@ -397,6 +438,8 @@ class Lobby:
             self._cancel_start()           # ordinary automatic cancellation
         elif self.start_signal is None and self.everyone_ready() and not self.match_running():
             self.start_signal = READY_SIGNAL
+        if self.start_signal is not None and self.selection is None and self.ballot is None:
+            self._settle(now)
         confirmed = self.selection_confirmed()
         if self.start_signal is not None and self.countdown_end is None:
             if confirmed:
@@ -413,10 +456,48 @@ class Lobby:
             self._release_next(now)
 
     # ----- the next map ----------------------------------------------------
+    def _settle(self, now: float) -> None:
+        """A start signal on an unsettled upcoming map: open a ballot between two catalogue
+        maps, or select the only one. With none, the view explains why nothing starts."""
+        if self.catalogue is None:
+            return
+        maps = {m["map"]: m for m in self.catalogue()}
+        self.no_map = not maps
+        if len(maps) == 1:
+            only = next(iter(maps.values()))
+            self.selection = Selection(only["map"], only["title"])
+        elif len(maps) >= 2:
+            names = self.rng.sample(list(maps), 2)
+            self.ballot = Ballot([dict(maps[name]) for name in names], now + self.ballot_length)
+
+    def vote(self, member: Member, ballot: Any, name: Any) -> None:
+        """A gathering member's one vote in the open ballot; a new vote replaces theirs."""
+        current = self.ballot
+        if current is None or not isinstance(ballot, str) or ballot != current.id:
+            raise LobbyError("ballot_closed")
+        if member.phase != GATHERING:
+            raise LobbyError("not_allowed")
+        if not isinstance(name, str) or name not in {c["map"] for c in current.candidates}:
+            raise LobbyError("unknown_map")
+        current.votes[member.token] = name
+
+    def _close_ballot(self) -> None:
+        """Most votes wins; a tie, no votes included, goes to a random tied candidate."""
+        ballot, self.ballot = self.ballot, None
+        counts = {c["map"]: 0 for c in ballot.candidates}
+        for name in ballot.votes.values():
+            counts[name] += 1
+        top = max(counts.values())
+        tied = [name for name, count in counts.items() if count == top]
+        winner = tied[0] if len(tied) == 1 else self.rng.choice(tied)
+        chosen = next(c for c in ballot.candidates if c["map"] == winner)
+        self.selection = Selection(chosen["map"], chosen["title"])
+
     def choose(self, member: Member, name: str, title: str) -> None:
         """The Host's choice of a catalogue map (validated by the caller) for the next Match."""
         if self.host() is not member or self.match_running():
             raise LobbyError("not_allowed")
+        self.ballot = None                 # a direct choice ends any vote at once
         self.selection = Selection(name, title)
 
     def preparation(self) -> dict[str, str] | None:
@@ -438,7 +519,7 @@ class Lobby:
             return
         self.restart_from = None
         if reply.get("ok") is not True:
-            self.selection = None
+            chosen.failed = True       # stays settled: no fresh ballot, no Countdown
             self.notice = ("Server start limit reached. Try again in a few minutes."
                            if reply.get("error") == "start-limit-hit" else f"Couldn't prepare {chosen.title}.")
 
@@ -624,14 +705,25 @@ class Lobby:
             countdown = max(0.0, round(self.countdown_end - now, 1))
         selection = None
         if self.selection is not None:
-            if self.selection_confirmed():
+            if self.selection.failed:
+                state = "failed"
+            elif self.selection_confirmed():
                 state = "ready"
             elif self.countdown_end is not None and now >= self.countdown_end:
                 state, countdown = "waiting", None
             else:
                 state = "preparing"
             selection = {"map": self.selection.map, "title": self.selection.title, "state": state}
-        busy = (countdown is not None or bool(self.line) or (selection is not None and selection["state"] != "ready")
+        ballot = None
+        if self.ballot is not None:
+            counts = {c["map"]: 0 for c in self.ballot.candidates}
+            for name in self.ballot.votes.values():
+                counts[name] += 1
+            ballot = {"id": self.ballot.id, "total": self.ballot_length,
+                      "left": max(0.0, round(self.ballot.ends - now, 1)),
+                      "candidates": [{**c, "votes": counts[c["map"]]} for c in self.ballot.candidates]}
+        busy = (countdown is not None or bool(self.line) or ballot is not None
+                or (selection is not None and selection["state"] not in ("ready", "failed"))
                 or any(m.phase == CONNECTING or m.autojoin for m in self.members.values()))
         data: dict[str, Any] = {
             "members": roster,
@@ -645,7 +737,9 @@ class Lobby:
             "waiting_for_server": (not self.server_ready() and not running and self.everyone_ready()
                                    and selection is None),
             "selection": selection,
-            "notice": self.notice,
+            "ballot": ballot,
+            "notice": (NO_MAP if self.no_map and self.start_signal is not None and self.selection is None
+                       and self.ballot is None else self.notice),
             "poll": 1 if busy else 2,
             "last_match": self.last_match,
         }
@@ -654,6 +748,7 @@ class Lobby:
                 "name": you.name, "phase": you.phase, "ready": you.ready, "autojoin": you.autojoin,
                 "host": you is host, "go": you.phase in (CONNECTING, PLAYING), "run": you.run, "via": you.via,
                 "ended": you.ended, "release": you.game_release, "match": you.match_id,
+                "vote": self.ballot.votes.get(you.token) if self.ballot is not None else None,
             }
             if you.phase == LINE:
                 index = self.line.index(you.token)

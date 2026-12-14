@@ -1,7 +1,7 @@
 """Verification fixtures: off unless an isolated verification instance names a fixture file.
 
-Seen through the authenticated Lobby API: the Countdown a fixture file sets is the one
-players get, and without the switch the real five-second Countdown applies.
+Seen through the authenticated Lobby API: the Countdown and ballot a fixture file sets are
+the ones players get, and without the switch the real five- and seven-second ones apply.
 """
 from __future__ import annotations
 
@@ -16,6 +16,7 @@ from web import fixtures
 from web.auth import create_app
 from web.tests.test_apps import fixture_hash
 from web.tests.test_lobby import Clock
+from web.tests.test_maps import make_pk3
 
 ORIGIN = "https://nzp.example"
 
@@ -24,11 +25,22 @@ class FixtureSwitchEndpoint(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
+        make_pk3(Path(self.temp.name) / "game.pk3")
         self.readiness = Path(self.temp.name) / "readiness.json"
+        self.publish()
+
+    def publish(self, **bound):
+        """The supervisor's evidence for the running map, bound to a Lobby selection if given."""
         self.readiness.write_text(json.dumps({
             "state": "ready", "invocation_id": "inv-1", "updated": 4102444800, "map_loaded": True,
             "fteqw_upgrade": True, "map": "ndu", "map_title": "Nacht der Untoten", "players": [], "player_count": 0,
+            **bound,
         }))
+
+    def reuse(self, payload):
+        """The supervisor keeps the running map for the Lobby's selection."""
+        self.publish(selection=payload["selection"], attempt=payload["attempt"])
+        return {"ok": True, "outcome": "reused"}
 
     def write(self, body) -> str:
         path = Path(self.temp.name) / "fixtures.json"
@@ -46,7 +58,7 @@ class FixtureSwitchEndpoint(unittest.TestCase):
                 "GAME_STATE": lambda: {"ActiveState": "active", "SubState": "running", "InvocationID": "inv-1",
                                        "Result": "success"},
                 "STATUS_CACHE_SECONDS": 0.0, "LOBBY_CLOCK": self.clock,
-                "MAPS_PK3": str(Path(self.temp.name) / "missing.pk3"),
+                "MAPS_PK3": str(Path(self.temp.name) / "game.pk3"), "PREPARE_MAP": self.reuse,
             })
         self.client = app.test_client()
         with self.client.session_transaction() as sess:
@@ -57,9 +69,11 @@ class FixtureSwitchEndpoint(unittest.TestCase):
         return self.client.post("/api/lobby", json=body, headers={"Origin": ORIGIN}).get_json()
 
     def alice_ready_then(self, seconds: float) -> tuple[dict, dict]:
-        """Alice joins and marks Ready; returns the Lobby at once and `seconds` later."""
+        """Alice joins, keeps the running map and marks Ready; returns the Lobby at once and
+        `seconds` later."""
         report = {"files": "done", "state": "gathering"}
         token = self.post({"op": "join", "name": "Alice", "report": report})["token"]
+        self.post({"op": "choose", "map": "ndu", "token": token, "report": report})
         started = self.post({"op": "ready", "token": token, "report": report})["lobby"]
         self.clock.now += seconds
         later = self.post({"op": "checkin", "token": token, "report": report})["lobby"]
@@ -79,6 +93,27 @@ class FixtureSwitchEndpoint(unittest.TestCase):
         self.assertEqual((started["countdown"], started["countdown_total"]), (2.0, 2.0))
         self.assertIsNone(later["countdown"])
         self.assertNotEqual(later["you"]["phase"], "gathering", "the shortened Countdown released Alice")
+
+    def ballot_opened_then(self, seconds: float) -> tuple[dict, dict]:
+        """Alice joins and marks Ready on an unsettled map; the Lobby at once and `seconds` later."""
+        report = {"files": "done", "state": "gathering"}
+        token = self.post({"op": "join", "name": "Alice", "report": report})["token"]
+        opened = self.post({"op": "ready", "token": token, "report": report})["lobby"]
+        self.clock.now += seconds
+        return opened, self.post({"op": "checkin", "token": token, "report": report})["lobby"]
+
+    def test_without_the_switch_players_get_the_real_seven_second_ballot(self):
+        self.app_with({})
+        opened, later = self.ballot_opened_then(3.5)
+        self.assertEqual((opened["ballot"]["left"], opened["ballot"]["total"]), (7.0, 7.0))
+        self.assertEqual(later["ballot"]["left"], 3.5)
+
+    def test_a_named_fixture_file_sets_the_ballot_players_get(self):
+        self.app_with({fixtures.ENV: self.write({"ballot_seconds": 3})})
+        opened, later = self.ballot_opened_then(3.5)
+        self.assertEqual((opened["ballot"]["left"], opened["ballot"]["total"]), (3.0, 3.0))
+        self.assertIsNone(later["ballot"])
+        self.assertIsNotNone(later["selection"], "the shortened ballot closed with a winner")
 
     def test_a_named_but_unusable_fixture_file_stops_the_app_instead_of_being_ignored(self):
         with self.assertRaises(fixtures.FixtureError):
