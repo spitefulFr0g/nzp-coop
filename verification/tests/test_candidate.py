@@ -201,6 +201,8 @@ class BrowserRuntimeTests(unittest.TestCase):
         self.assertEqual(env["PLAYWRIGHT_BROWSERS_PATH"], str(candidate.RUNTIME_DIR / "browsers"))
         self.assertEqual(env["NZP_ORIGIN"], "http://127.0.0.1:41001")
         self.assertEqual(env["NZP_PASSWORD_FILE"], str(run.secrets / "player"))
+        self.assertEqual(env["NZP_OWNER_ORIGIN"], "http://127.0.0.1:41002")
+        self.assertEqual(env["NZP_OWNER_PASSWORD_FILE"], str(run.secrets / "owner"))
         self.assertEqual(env["NZP_OUT"], str(run.out))
         for gone in ("CHROME", "NZP_CONTAINER", "LAUNCHER_JS"):
             self.assertNotIn(gone, env)

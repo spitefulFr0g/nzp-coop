@@ -237,10 +237,13 @@ def scenario_environment(environ: Mapping[str, str], run: Run, runtime: Path) ->
     runtime. Inherited browser paths, another container or a launcher override are dropped."""
     env = {k: v for k, v in environ.items()
            if k not in ("CHROME", "PLAYWRIGHT_CORE", "PLAYWRIGHT_BROWSERS_PATH", "NZP_CONTAINER", "LAUNCHER_JS",
-                        "NZP_ORIGIN", "NZP_PASSWORD_FILE", "NZP_OUT", "NZP_FIXTURES_FILE")}
+                        "NZP_ORIGIN", "NZP_PASSWORD_FILE", "NZP_OUT", "NZP_FIXTURES_FILE",
+                        "NZP_OWNER_ORIGIN", "NZP_OWNER_PASSWORD_FILE")}
     env.update({
         "NZP_ORIGIN": run.origin,
+        "NZP_OWNER_ORIGIN": run.owner_origin,
         "NZP_PASSWORD_FILE": str(run.secrets / "player"),
+        "NZP_OWNER_PASSWORD_FILE": str(run.secrets / "owner"),
         "NZP_OUT": str(run.out),
         "PLAYWRIGHT_CORE": str(Path(runtime) / "node_modules/playwright-core/index.mjs"),
         "PLAYWRIGHT_BROWSERS_PATH": str(Path(runtime) / "browsers"),
