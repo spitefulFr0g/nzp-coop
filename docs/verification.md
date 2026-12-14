@@ -811,6 +811,7 @@ preparation. Output is in `verification/out/candidate/<run>/`.
 | `20261214-103014-db22e5` | 1 | 22/24 | Kept as failed. After the click that fired, Bob's console answered too late, and Game Over on `nzp_warehouse` came first. |
 | `20261214-103602-fa0750` | 1 | 12/13 | Kept as failed. The ballot chose `weapon_test`, which has no zombies, so its Match never reached Game Over within 360 s. |
 | `20261214-104458-2e4add` | 0 | 24/24 | Host → `nzp_warehouse`, ballot → `4all` |
+| `20261214-104957-648ea8` | 0 | 24/24 | Final run, on commit f578e00: Host → `nzp_warehouse`, ballot → `lexi_house` |
 
 Lanes selected for the full spec change, run on the same tree:
 
