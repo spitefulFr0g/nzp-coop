@@ -88,8 +88,9 @@ try {
   while (Date.now() < end && (lineTime(a, BACK) === null || lineTime(b, BACK) === null)) await sleep(250);
   const seen = { A: lineTime(a, GO), B: lineTime(b, GO) };
   const back = { A: lineTime(a, BACK), B: lineTime(b, BACK) };
+  // Log times have 0.1 s resolution, so a 3.9 s display can read as 3.8 s on each side.
   check('both browsers saw Game Over and finished showing it', seen.A !== null && seen.B !== null && back.A !== null && back.B !== null
-    && back.A - seen.A >= 3.9 && back.B - seen.B >= 3.9, { seen, back });
+    && back.A - seen.A >= 3.8 && back.B - seen.B >= 3.8, { seen, back });
   const finished = Math.max(back.A ?? Infinity, back.B ?? Infinity);
 
   // Preparation, then entry on the staged map.
