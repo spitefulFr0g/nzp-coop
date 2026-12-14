@@ -13,9 +13,13 @@ apart from the Countdown deadline it leads to. A game restart the Lobby asked
 for itself (expect_restart) keeps membership, order, Host, Ready, the start
 signal and its deadline; an Owner stop or a failure calls them off as before.
 
-Between Matches the Host can choose the next map (choose). The Lobby gives the
-choice a selection and an attempt identity and asks the supervisor to prepare
-it (preparation, prepared). The Countdown starts, and an expired one releases
+The Host can choose the next map (choose). The Lobby gives the choice a
+selection and an attempt identity and asks the supervisor to prepare it
+(preparation, prepared), but only between Matches: a choice made during a live
+Match is staged, and sent once that Match is over (match_over: Game Over shown
+and every returning page back, or the last player gone). The running Match keeps
+its map, and Drop in and the Join line work as before. Each Match uses up its
+selection when its Countdown releases its players. The Countdown starts, and an expired one releases
 its players, only once the supervisor's published evidence shows that map
 running for that selection and attempt on the current server run.
 
@@ -414,15 +418,23 @@ class Lobby:
 
     # ----- the next map ----------------------------------------------------
     def choose(self, member: Member, name: str, title: str) -> None:
-        """The Host's choice of a catalogue map (validated by the caller) for the next Match."""
-        if self.host() is not member or self.match_running():
+        """The Host's choice of a catalogue map (validated by the caller) for the next Match.
+        During a live Match it is staged: the running Match keeps its map."""
+        if self.host() is not member:
             raise LobbyError("not_allowed")
         self.selection = Selection(name, title)
 
+    def match_over(self) -> bool:
+        """Nothing of a Match is left in the Lobby: nobody in it or on the server, and every
+        page sent back by Game Over has shown its result and checked in fresh. Whether the
+        old server is really empty is the supervisor's to establish with its own probe."""
+        return not self.match_running() and not any(m.ended for m in self.members.values())
+
     def preparation(self) -> dict[str, str] | None:
-        """The preparation request still to send for the latest selection, at most once."""
+        """The preparation request still to send for the latest selection, at most once,
+        and only once the Match before it is over."""
         chosen = self.selection
-        if chosen is None or chosen.dispatched:
+        if chosen is None or chosen.dispatched or not self.match_over():
             return None
         chosen.dispatched = True
         self.expect_restart()
@@ -626,12 +638,14 @@ class Lobby:
         if self.selection is not None:
             if self.selection_confirmed():
                 state = "ready"
+            elif not self.selection.dispatched:
+                state = "staged"           # for the next Match, once this one is over
             elif self.countdown_end is not None and now >= self.countdown_end:
                 state, countdown = "waiting", None
             else:
                 state = "preparing"
             selection = {"map": self.selection.map, "title": self.selection.title, "state": state}
-        busy = (countdown is not None or bool(self.line) or (selection is not None and selection["state"] != "ready")
+        busy = (countdown is not None or bool(self.line) or (selection is not None and selection["state"] not in ("ready", "staged"))
                 or any(m.phase == CONNECTING or m.autojoin for m in self.members.values()))
         data: dict[str, Any] = {
             "members": roster,

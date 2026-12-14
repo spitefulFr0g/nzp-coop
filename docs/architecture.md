@@ -73,8 +73,12 @@ command-line client.
 same way. Its peer (nzp-auth) may use only `prepare`: `{"cmd": "prepare", "map": <name>,
 "selection": <16 hex>, "attempt": <16 hex>}`, sent when the Host chooses the next map
 between Matches (after the auth app has checked the session, the Origin, that the caller
-is the current Host and that the map is in the Release's catalogue). The supervisor checks
-the arguments and the catalogue again, then answers at once:
+is the current Host and that the map is in the Release's catalogue). A Host choice made
+during a live Match is staged: the Lobby sends it only once that Match is over, that is,
+nobody is in it or listed on the server and every page Game Over sent back has shown its
+result and checked in fresh (or the last player has left). The Lobby's own count is not
+proof the server is empty: the supervisor still waits for its own probe, below. The
+supervisor checks the arguments and the catalogue again, then answers at once:
 
 - `reused` when the running game is already on that map: no restart; the next probe of
   this run (started after the request) publishes it ready for the selection and attempt.

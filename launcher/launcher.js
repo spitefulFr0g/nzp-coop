@@ -845,10 +845,15 @@
     if (selection.state === 'preparing') return `Preparing ${selection.title}`;
     return '';
   }
+  // A Host choice made during a live Match waits for the next one.
+  function stagedText(selection) {
+    return selection && selection.state === 'staged' ? `Next match: ${selection.title}` : '';
+  }
 
   function renderMapChoice(lobby, you) {
     const maps = Array.isArray(lobby.maps) ? lobby.maps : [];
-    const show = Boolean(you && you.host && you.phase === 'gathering' && !lobby.match_running && maps.length);
+    // Also during a live Match: the choice is staged for the next one.
+    const show = Boolean(you && you.host && you.phase === 'gathering' && maps.length);
     els.mapChoice.hidden = !show;
     if (!show) { mapPicked = false; return; }
     // Updated in place, never rebuilt on a check-in: focus and the Host's pick survive polling.
@@ -959,12 +964,14 @@
       title = 'Match in progress';
       const playing = lobby.playing;
       const mapTitle = (view.map && view.map.title) || status.map_title || 'The match';
-      panel(lobby.full ? 'Match full' : 'Match in progress', `${mapTitle} · ${playing}/${lobby.max_players} playing`);
+      const next = stagedText(lobby.selection);
+      panel(lobby.full ? 'Match full' : 'Match in progress', `${mapTitle} · ${playing}/${lobby.max_players} playing${next ? ` · ${next}` : ''}`);
       if (lobby.full) actions.push(button('Match full', 'dropin', { disabled: true }));
       else actions.push(button(f.state === 'done' ? 'Drop in →' : 'Drop in (downloading…)', 'dropin', { disabled: f.state !== 'done' }));
     } else {
       if (lobby.countdown !== null && lobby.countdown !== undefined) title = `Starting in ${Math.max(1, Math.ceil(lobby.countdown))}`;
       else if (preparing) title = preparing;
+      else if (stagedText(lobby.selection)) title = stagedText(lobby.selection);
       else if (lobby.waiting_for_server) title = 'Waiting for the server';
       actions.push(you.ready
         ? button('✓ Ready', 'unready', { cls: 'on ready-action' })

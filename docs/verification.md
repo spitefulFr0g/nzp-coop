@@ -286,8 +286,8 @@ python3 verification/lanes.py summarize fast.json run.json build.json --bytes re
 - `integration --container NAME` runs the browser steps with `NZP_CONTAINER=NAME`. If
   `NZP_CONTAINER` is already set to another container, it stops before doing anything.
 - **Start budget:** the game refuses more than 6 starts in 300 s. `integration` runs
-  steps in a fixed order (start the game if stopped, gateway, s1, s2, s4, s5, s6, s3,
-  screenshots, owner) and, before a step that starts the game (s6 and s3 one start each,
+  steps in a fixed order (start the game if stopped, gateway, s1, s2, s4, s5, s6, s7, s3,
+  screenshots, owner) and, before a step that starts the game (s6, s7 and s3 one start each,
   `check_owner.py` six), waits until the supervisor's own count
   (`nzp-ctl status`: `starts_in_window`) leaves room. s3 does the same itself. Neither
   queries the game. A wait is reported (`lanes: start budget: ... waiting`) and recorded
@@ -413,8 +413,9 @@ PLAYWRIGHT_CORE=... CHROME=... NZP_OUT=<dir> node verification/lobby-browsers/la
 Its `mapchoice` part covers the Host's next-map control at 390×844, 1200×800 and
 320×800: it fits without sideways scroll, is reached from Ready with Tab, keeps the
 Host's arrow-key pick and focus across two polling updates, sends the choice with Enter,
-then shows "Preparing" and "Waiting for" the map title in the title and banner, and every
-Tab stop keeps a visible focus ring.
+then shows "Preparing" and "Waiting for" the map title in the title and banner, shows a
+choice made during a live Match as "Next match:" the map in the Match panel with the picker
+still offered, and every Tab stop keeps a visible focus ring.
 
 s6 (one game start, run after s5) is the browser check for the next map: two players
 Ready, the Host changes the map with the keyboard in the Countdown's last second, both
@@ -423,6 +424,16 @@ Host and Ready stay as they were, and both enter on the new map in Join line ord
 without pressing Play again, after the supervisor's evidence shows that map for a
 selection on a new run. The release needs a second co-op map. It leaves the game on that
 map; s3's owner start returns it to the owner's choice.
+
+s7 (one game start, run after s6) is the browser check for a map staged during a live
+Match: both players play, the Host steps back to the Lobby, chooses another map (shown as
+"Next match:", while the supervisor's evidence keeps the old run and map and has no new
+preparation), and drops back in. Both reach Game Over. While it reads the supervisor's
+`readiness.json` every 0.3 s (a file read, never a game query), every read that ended
+before both pages logged `[launcher] back to the lobby` (less 0.25 s) must show the old
+run still ready and no preparation asked for, with at least three reads during the Game
+Over display. Both then press Ready and enter the staged map on a new run in Join line
+order, keeping their places and Host. Its samples are kept in `s7.json`.
 
 Layout fix, test first (headless Chromium; Impact and Trebuchet MS were not installed, so
 the fallback fonts rendered; `document.fonts.status` was `loaded` in every check):
