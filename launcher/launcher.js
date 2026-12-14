@@ -48,7 +48,7 @@
   let countdownTimer = null;
   let countdownEnd = 0;
   let inflight = null;
-  let pending = null;
+  let queued = [];          // requests waiting for the one in flight, in order
   let pendingGameOver = null;
   let leavingOnPurpose = false;
   const engine = { sockets: [], audio: [] };   // the engine's connections and sound, to stop them after Game Over
@@ -167,10 +167,12 @@
     return data;
   }
 
-  // One request at a time; an action pressed meanwhile goes next.
+  // One request at a time. Actions pressed meanwhile are sent next, each in turn;
+  // a check-in waits only when nothing else is queued, since every request checks in.
   function send(op = 'checkin', extra = {}) {
     if (inflight) {
-      if (op !== 'checkin' || !pending) pending = { op, extra };
+      if (op !== 'checkin') queued = [...queued.filter((q) => q.op !== 'checkin'), { op, extra }];
+      else if (!queued.length) queued.push({ op, extra });
       return inflight;
     }
     inflight = (async () => {
@@ -222,11 +224,8 @@
         inflight = null;
         me.joining = false;
         els.join.disabled = false;
-        if (pending) {
-          const next = pending;
-          pending = null;
-          send(next.op, next.extra);
-        }
+        const next = queued.shift();
+        if (next) send(next.op, next.extra);
       }
     })();
     return inflight;

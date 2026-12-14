@@ -10,6 +10,7 @@ from pathlib import Path
 
 from nzp_supervisor.readiness import parse_status_reply
 from web.auth import create_app
+from web.control import ControlError
 from web.lobby import (BALLOT, CHAIN_GAP, COUNTDOWN, DROP_AFTER, FIRST_TIMEOUT, NO_MAP, RESUME_TIMEOUT, Lobby,
                        LobbyError)
 from web.tests.test_apps import fixture_hash
@@ -975,6 +976,8 @@ class MapLobbyFixture:
     def prepare(self, payload):
         """The fake preparation boundary: records the request, answers like the supervisor."""
         self.requests.append(dict(payload))
+        if self.outcome == "no-reply":
+            raise ControlError("timeout")       # the socket call timed out: delivered or not, nobody knows
         if self.outcome in ("preparing", "reused"):
             return {"ok": True, "outcome": self.outcome}
         return {"ok": False, "error": self.outcome}
@@ -1416,6 +1419,74 @@ class LobbyMapChoiceEndpoint(MapLobbyFixture, unittest.TestCase):
         self.assertEqual(view["selection"]["state"], "start_limit")
         self.assertIsNone(view["countdown"])
         self.assertNotIn("preparation", self.say("Alice")["status"])      # the Lobby's own evidence
+
+    def test_an_unanswered_preparation_is_not_a_failure_and_its_later_confirmation_starts_the_countdown(self):
+        # The supervisor is still stopping the previous game: the reply to the next
+        # selection times out, but the selection is taken up and confirmed later.
+        self.join("Alice"); self.join("Bob")
+        self.say("Bob", "ready")
+        self.outcome = "no-reply"
+        chosen = self.choose("Alice", "4all")
+        self.assertIsNone(chosen["error"])
+        self.assertEqual(chosen["lobby"]["selection"], {"map": "4all", "title": "F4ll", "state": "preparing"})
+        before = self.roster(self.say("Alice", "ready")["lobby"])
+        request = self.requests[-1]
+        self.server("stopping", "inv-1", "ndu")
+        self.progress(request, "preparing")
+        for name, view in self.everyone_checks_in(1).items():
+            self.assertEqual(view["selection"]["state"], "preparing", name)
+            self.assertIsNone(view["countdown"], name)
+            self.assertIsNone(view["notice"], name)                  # the restart the Lobby asked for
+        self.server("starting", "inv-2", "4all")
+        self.progress(request, "preparing")
+        self.everyone_checks_in(1)
+        self.prepared("inv-2")
+        for name, view in self.everyone_checks_in(1).items():
+            self.assertEqual(view["selection"]["state"], "ready", name)
+            self.assertEqual(view["countdown"], COUNTDOWN, name)
+            self.assertEqual(self.roster(view), before, name)
+        released = self.everyone_checks_in(COUNTDOWN)
+        self.assertTrue(released["Alice"]["you"]["go"])
+        self.assertEqual(released["Bob"]["you"]["phase"], "line")
+        self.assertEqual(len(self.requests), 1)                      # taken up: never asked again
+
+    def test_an_unanswered_preparation_the_supervisor_never_took_up_is_asked_again(self):
+        self.join("Alice")
+        self.outcome = "no-reply"                 # the supervisor's socket is not answering
+        self.choose("Alice", "4all")
+        first = self.requests[-1]
+        self.clock.now += 1
+        self.assertEqual(self.say("Alice")["lobby"]["selection"]["state"], "preparing")
+        self.assertEqual(len(self.requests), 1)   # not at every check-in
+        self.outcome = "not_running"              # it answers again: the game is stopped
+        self.clock.now += 5
+        view = self.say("Alice")["lobby"]
+        self.assertEqual(self.requests, [first, first])       # the same selection and attempt
+        self.assertEqual(view["selection"]["state"], "failed")
+        self.clock.now += 10
+        self.say("Alice")
+        self.assertEqual(len(self.requests), 2)               # answered: never again
+
+    def test_a_recorded_failure_holds_the_countdown_even_if_that_attempt_is_confirmed_later(self):
+        # The view holds the Join line while a failure is shown; the rules must agree, or
+        # players would be released under "Couldn't prepare".
+        self.join("Alice"); self.join("Bob")
+        self.say("Bob", "ready")
+        self.choose("Alice", "4all")
+        request = self.requests[-1]
+        before = self.roster(self.say("Alice", "ready")["lobby"])
+        self.progress(request, "failed", "timeout")
+        self.everyone_checks_in(1)
+        self.prepared("inv-2", request)                       # a late run for the failed attempt
+        for seconds in (1, COUNTDOWN, COUNTDOWN):
+            for name, view in self.everyone_checks_in(seconds).items():
+                self.assertEqual(view["selection"]["state"], "failed", name)
+                self.assertIsNone(view["countdown"], name)
+                self.assertEqual(self.roster(view), before, name)
+                self.assertFalse(view["you"]["go"], name)
+        self.assertIsNone(self.say("Alice", "retry")["error"])     # the Host's retry is the way on
+        self.prepared("inv-3", self.requests[-1])
+        self.assertEqual(self.everyone_checks_in(1)["Bob"]["selection"]["state"], "ready")
 
     def test_malformed_preparation_progress_is_ignored(self):
         self.join("Alice")

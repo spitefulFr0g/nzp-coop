@@ -92,6 +92,11 @@ then answers at once:
 - an error: `unknown_map`, `not_running` (a stopped game stays stopped),
   `start-limit-hit` or `owner_action` (below).
 
+No answer at all (the auth app waits 3 s, and the supervisor may still be stopping the
+previous game) is not a refusal: the Lobby keeps the selection dispatched and lets the
+published progress decide. While neither that progress nor the running game names the
+request's selection and attempt, the Lobby sends the same request again every 5 s.
+
 One preparation is outstanding at a time and the latest request wins: a superseded one
 starts nothing, even when a refusal supersedes it. A repeat of the current selection and
 attempt starts nothing new: it gets the first answer, or the failure once that attempt
@@ -134,7 +139,8 @@ failed. A run prepared for the Lobby adds `selection` and `attempt` to its
 while it waited, "Waiting for" the map) only when the current run's ready evidence shows
 the selected map with the latest selection and attempt. A refusal, or published progress
 that the latest selection's current attempt failed, keeps the selection (shown as
-"Couldn't prepare" the map, or the start-limit message), holds the Join line and keeps
+"Couldn't prepare" the map, or the start-limit message), holds the Join line (even should
+that attempt's run turn up ready later) and keeps
 places, Host, Ready and a still-valid start signal; the Host's `retry` sends a new attempt
 for the same selection, and a new choice a new selection. Progress for any other selection
 or attempt is ignored, and a game that is down while the supervisor works on one of the

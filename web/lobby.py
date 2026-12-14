@@ -71,6 +71,7 @@ MAX_PLAYERS = 4        # the most the game allows; NZP_MAX_PLAYERS (sv_playerslo
 MAX_MEMBERS = 16
 LIST_QUIET = 8.0       # after Game Over, ignore server player lists probed earlier than this
 LIST_LEAVE = 2.0       # ... and earlier than this after the last returning page checked back in (fresh)
+REASK = 5.0            # a preparation request left unanswered and not taken up is sent again after this
 STAT_KEYS = ("rounds", "kills", "downs", "revives", "points")
 GAME_RELEASE = re.compile(r"[0-9a-f]{16}")
 
@@ -100,6 +101,8 @@ class Selection:
     dispatched: bool = False
     failure: str | None = None       # None, FAILED or START_LIMIT: this attempt will not run
     owner: int | None = None         # the Owner's map choice, run under this fence epoch (never prepared)
+    sent: dict[str, Any] | None = None   # the preparation request for this attempt, as sent
+    unanswered: float | None = None  # when that request last went without an answer
 
     def __post_init__(self):
         self.id = self.id or secrets.token_hex(8)
@@ -517,7 +520,9 @@ class Lobby:
             self.start_signal = READY_SIGNAL
         if self.start_signal is not None and self.selection is None and self.ballot is None:
             self._settle(now)
-        confirmed = self.selection_confirmed()
+        # A failure the view shows holds the Join line here too, even should that attempt's
+        # run turn up ready later: only the Host's retry (a new attempt) clears it.
+        confirmed = self.selection_confirmed() and (self.selection is None or self.selection.failure is None)
         if self.start_signal is not None and self.countdown_end is None:
             if confirmed:
                 self.countdown_end = now + self.countdown
@@ -596,25 +601,42 @@ class Lobby:
         old server is really empty is the supervisor's to establish with its own probe."""
         return not self.match_running() and not any(m.ended for m in self.members.values())
 
-    def preparation(self) -> dict[str, str] | None:
+    def preparation(self, now: float) -> dict[str, str] | None:
         """The preparation request still to send for the latest selection, at most once,
-        and only once the Match before it is over."""
+        and only once the Match before it is over. A request that went unanswered is
+        sent again, unchanged, every REASK while the supervisor shows no sign of it."""
         chosen = self.selection
-        if chosen is None or chosen.dispatched or not self.match_over():
+        if chosen is None or not self.match_over():
             return None
-        chosen.dispatched = True
+        if chosen.dispatched:
+            if chosen.unanswered is None or now - chosen.unanswered < REASK or self._taken_up(chosen):
+                return None
+            chosen.unanswered = None
+            return chosen.sent
+        chosen.dispatched, chosen.unanswered = True, None
         if chosen.id not in self.requested:
             self.requested.append(chosen.id)
         self.expect_restart()
-        return {"cmd": "prepare", "map": chosen.map, "selection": chosen.id, "attempt": chosen.attempt,
-                "owner": self.owner["epoch"] if self.owner else None}
+        chosen.sent = {"cmd": "prepare", "map": chosen.map, "selection": chosen.id, "attempt": chosen.attempt,
+                       "owner": self.owner["epoch"] if self.owner else None}
+        return chosen.sent
 
-    def prepared(self, request: dict[str, str], reply: dict[str, Any]) -> None:
+    def _taken_up(self, chosen: Selection) -> bool:
+        """The supervisor's published progress or run names this selection's attempt."""
+        progress = self.status.get("preparation")
+        named = (progress.get("selection"), progress.get("attempt")) if isinstance(progress, dict) else None
+        return (chosen.id, chosen.attempt) in (named, (self.status.get("selection"), self.status.get("attempt")))
+
+    def prepared(self, request: dict[str, str], reply: dict[str, Any] | None, now: float) -> None:
         """The supervisor's answer to a preparation request: accepted (a restart is coming),
         reused (no restart), refused, or fenced off by a newer Owner action. Only its
-        evidence later confirms the map."""
+        evidence later confirms the map. No answer (None) is not a refusal: the request
+        stays dispatched, and the supervisor's published progress decides."""
         chosen = self.selection
         if chosen is None or (chosen.id, chosen.attempt) != (request.get("selection"), request.get("attempt")):
+            return
+        chosen.unanswered = now if reply is None else None
+        if reply is None:
             return
         if reply.get("ok") is True and reply.get("outcome") == "preparing":
             return

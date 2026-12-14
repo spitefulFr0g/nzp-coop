@@ -526,18 +526,20 @@ def create_app(config: dict[str, Any] | None = None) -> Flask:
             return {"name": name, "title": status.get("map_title") or name, "author": "", "image": False}
         return {"name": info.name, "title": info.title, "author": info.author, "image": info.image is not None}
 
-    def prepare_map(payload: dict[str, str]) -> dict[str, Any]:
-        """Ask the supervisor (lobby socket: prepare only) to run the selected map."""
+    def prepare_map(payload: dict[str, str]) -> dict[str, Any] | None:
+        """Ask the supervisor (lobby socket: prepare only) to run the selected map.
+        None: no answer (a timeout, say, while the supervisor stops the previous game).
+        That is not a refusal: the request may well have arrived."""
         if scripted is not None:
             reply = scripted.request(payload, app.config["LOBBY_CLOCK"]())
             if reply is not None:
                 return reply
-        if app.config["PREPARE_MAP"] is not None:
-            return app.config["PREPARE_MAP"](payload)
         try:
+            if app.config["PREPARE_MAP"] is not None:
+                return app.config["PREPARE_MAP"](payload)
             return control_request(payload, path=app.config["LOBBY_SOCKET"], timeout=3.0)
         except ControlError:
-            return {"ok": False, "error": "unavailable"}
+            return None
 
     def catalogue_map(name: Any):
         if not isinstance(name, str) or not _MAP_FILE_NAME.fullmatch(name):
@@ -592,9 +594,9 @@ def create_app(config: dict[str, Any] | None = None) -> Flask:
             lobby.tick(status, now)   # may settle the upcoming map (a closed ballot, the only map)
             # The supervisor answers at once (the restart runs on its side), and this
             # app has one worker, so the request is sent while the lobby is held.
-            preparation = lobby.preparation()
+            preparation = lobby.preparation(now)
             if preparation is not None:
-                lobby.prepared(preparation, prepare_map(preparation))
+                lobby.prepared(preparation, prepare_map(preparation), now)
                 lobby.tick(status, now)
             view = lobby.view(member, now)
             if view.get("you", {}).get("host"):
