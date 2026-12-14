@@ -29,6 +29,9 @@ its map, and Drop in and the Join line work as before. Each Match uses up its
 selection when its Countdown releases its players. The Countdown starts, and an expired one releases
 its players, only once the supervisor's published evidence shows that map
 running for that selection and attempt on the current server run.
+A refused or failed preparation (published progress for that exact selection and
+attempt) keeps the selection, the start signal and everyone's place and holds the
+Join line; the Host retries it under a new attempt, or chooses another map.
 
 Each member's own browser is the authority on whether it is connecting,
 connected or playing (it reads the engine console). The lobby is the authority
@@ -66,6 +69,7 @@ GAME_RELEASE = re.compile(r"[0-9a-f]{16}")
 
 GATHERING, LINE, CONNECTING, PLAYING = "gathering", "line", "connecting", "playing"
 READY_SIGNAL, HOST_SIGNAL = "ready", "host"
+FAILED, START_LIMIT = "failed", "start_limit"   # why the latest attempt will not run
 IN_MATCH = (LINE, CONNECTING, PLAYING)
 FILES = ("downloading", "done", "failed")
 REPORTED = (GATHERING, CONNECTING, PLAYING)
@@ -87,7 +91,7 @@ class Selection:
     id: str = ""
     attempt: str = ""
     dispatched: bool = False
-    failed: bool = False           # the supervisor refused it: it holds the start until replaced
+    failure: str | None = None       # None, FAILED or START_LIMIT: this attempt will not run
 
     def __post_init__(self):
         self.id = self.id or secrets.token_hex(8)
@@ -156,6 +160,7 @@ class Lobby:
         self.start_signal: str | None = None     # None | READY_SIGNAL | HOST_SIGNAL
         self.countdown_end: float | None = None
         self.restart_from: str | None = None     # the run a restart the Lobby asked for replaces
+        self.restart_state: Any = None           # ... and its state then (failed, when retrying a failure)
         self.line: list[str] = []
         self.gate: str | None = None       # the member released most recently
         self.last_release = float("-inf")
@@ -169,6 +174,7 @@ class Lobby:
         self.match_id: str | None = None
         self.finished_matches: deque[str] = deque(maxlen=32)
         self.selection: Selection | None = None  # the Host's map for the next Match, until it starts
+        self.requested: deque[str] = deque(maxlen=16)   # selections this Lobby asked the supervisor to prepare
 
     # ----- derived facts -------------------------------------------------
     @property
@@ -315,6 +321,7 @@ class Lobby:
         keeps membership, order, Host, Ready and a still-valid start signal. An Owner
         stop or a failure before that run is ready ends the expectation."""
         self.restart_from = self.seen_run
+        self.restart_state = self.status.get("state")
 
     def _release(self, now: float) -> None:
         """The countdown ended: Ready players with their files go into the join line."""
@@ -367,13 +374,29 @@ class Lobby:
 
     def tick(self, status: dict[str, Any], now: float) -> None:
         was_ready = self.server_ready()
+        was_confirmed = self.selection is not None and self.selection_confirmed()
         self.status = status
         # A restart can finish between two check-ins; a new game run means it happened.
         run = self.run()
         restarted = bool(self.seen_run and run and run != self.seen_run)
+        progress = status.get("preparation")
+        self._preparation_failed(progress)
+        # The game down while the supervisor works on (or failed) one of this Lobby's own
+        # preparations, the latest or one it superseded, is not an Owner stop or a crash.
+        lobby_work = (isinstance(progress, dict) and progress.get("selection") in self.requested
+                      and progress.get("state") in ("waiting", "preparing", "failed"))
+        # So is a new run for the latest selection's exact attempt that was still unconfirmed:
+        # dropping that selection would reopen the ballot. A crash or Owner restart of a run
+        # already confirmed for it is still an ordinary restart.
+        chosen = self.selection
+        if (restarted and not lobby_work and not was_confirmed and chosen is not None and chosen.dispatched
+                and (status.get("map"), status.get("selection"), status.get("attempt")) == (chosen.map, chosen.id, chosen.attempt)):
+            lobby_work = True
         expected = self.restart_from is not None
-        if expected and status.get("state") in ("stopped", "failed"):
-            # An Owner stop or a failure, not the restart the Lobby asked for.
+        if (expected and not lobby_work and status.get("state") in ("stopped", "failed")
+                and (run != self.restart_from or status.get("state") != self.restart_state)):
+            # An Owner stop or a failure, not the restart the Lobby asked for (a retry
+            # starts from a failed run, which stays failed until the supervisor restarts it).
             expected = False
             self.restart_from = None
         if restarted:
@@ -400,7 +423,7 @@ class Lobby:
                 self._close_ballot()       # after its original length, whatever else happened
 
         if not self.server_ready() or restarted:
-            if expected:
+            if expected or lobby_work:
                 # The restart the Lobby asked for: a still-valid start signal and its deadline stay.
                 if self.start_signal == READY_SIGNAL and not self.everyone_ready():
                     self._cancel_start()
@@ -497,6 +520,17 @@ class Lobby:
         chosen = next(c for c in ballot.candidates if c["map"] == winner)
         self.selection = Selection(chosen["map"], chosen["title"])
 
+    def _preparation_failed(self, progress: Any) -> bool:
+        """Published progress says the latest selection's current attempt failed; it is
+        recorded on the selection. Progress for any other selection or attempt is ignored."""
+        chosen = self.selection
+        if (chosen is None or not isinstance(progress, dict) or progress.get("state") != "failed"
+                or (progress.get("map"), progress.get("selection"), progress.get("attempt")) != (chosen.map, chosen.id, chosen.attempt)):
+            return False
+        if chosen.failure is None:
+            chosen.failure = START_LIMIT if progress.get("reason") == "start-limit-hit" else FAILED
+        return True
+
     def choose(self, member: Member, name: str, title: str) -> None:
         """The Host's choice of a catalogue map (validated by the caller) for the next Match.
         During a live Match it is staged: the running Match keeps its map."""
@@ -518,6 +552,8 @@ class Lobby:
         if chosen is None or chosen.dispatched or not self.match_over():
             return None
         chosen.dispatched = True
+        if chosen.id not in self.requested:
+            self.requested.append(chosen.id)
         self.expect_restart()
         return {"cmd": "prepare", "map": chosen.map, "selection": chosen.id, "attempt": chosen.attempt}
 
@@ -531,9 +567,7 @@ class Lobby:
             return
         self.restart_from = None
         if reply.get("ok") is not True:
-            chosen.failed = True       # stays settled: no fresh ballot, no Countdown
-            self.notice = ("Server start limit reached. Try again in a few minutes."
-                           if reply.get("error") == "start-limit-hit" else f"Couldn't prepare {chosen.title}.")
+            chosen.failure = START_LIMIT if reply.get("error") == "start-limit-hit" else FAILED
 
     # ----- requests ------------------------------------------------------
     def join(self, name: str, now: float, report: dict[str, Any] | None = None) -> Member:
@@ -683,6 +717,13 @@ class Lobby:
                 self.countdown_end = now          # skip the rest of the countdown
             else:
                 self.start_signal = HOST_SIGNAL   # the Countdown begins on the next tick
+        elif action == "retry":
+            # The Host tries the failed (or refused) map again under a new attempt, so the
+            # earlier attempt's late result cannot complete it.
+            chosen = self.selection
+            if self.host() is not member or chosen is None or chosen.failure is None or self.match_running():
+                raise LobbyError("not_allowed")
+            chosen.attempt, chosen.dispatched, chosen.failure = secrets.token_hex(8), False, None
         elif action == "dropin":
             if member.phase != GATHERING or member.files != "done" or not self.match_running():
                 raise LobbyError("not_allowed")
@@ -717,8 +758,8 @@ class Lobby:
             countdown = max(0.0, round(self.countdown_end - now, 1))
         selection = None
         if self.selection is not None:
-            if self.selection.failed:
-                state = "failed"
+            if self.selection.failure is not None:
+                state, countdown = self.selection.failure, None   # the Join line is held
             elif self.selection_confirmed():
                 state = "ready"
             elif not self.selection.dispatched:
@@ -737,7 +778,7 @@ class Lobby:
                       "left": max(0.0, round(self.ballot.ends - now, 1)),
                       "candidates": [{**c, "votes": counts[c["map"]]} for c in self.ballot.candidates]}
         busy = (countdown is not None or bool(self.line) or ballot is not None
-                or (selection is not None and selection["state"] not in ("ready", "staged", "failed"))
+                or (selection is not None and selection["state"] not in ("ready", "staged", FAILED, START_LIMIT))
                 or any(m.phase == CONNECTING or m.autojoin for m in self.members.values()))
         data: dict[str, Any] = {
             "members": roster,

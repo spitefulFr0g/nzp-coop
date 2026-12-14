@@ -1,0 +1,9 @@
+{
+  "countdown_seconds": 20,
+  "preparation": [
+    {"delay_s": 3, "result": "failed"},
+    {"delay_s": 3, "result": "ok"},
+    {"delay_s": 8, "result": "ok"},
+    {"delay_s": 14, "result": "ok"}
+  ]
+}

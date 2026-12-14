@@ -117,7 +117,15 @@ than 15) reports the expected map. It is probed every 3 s while starting and eve
 failed. A run prepared for the Lobby adds `selection` and `attempt` to its
 `readiness.json`; the Lobby starts its Countdown (or releases one whose deadline passed
 while it waited, "Waiting for" the map) only when the current run's ready evidence shows
-the selected map with the latest selection and attempt. More than 6 starts in 5 minutes are refused. The game always runs with the
+the selected map with the latest selection and attempt. A refusal, or published progress
+that the latest selection's current attempt failed, keeps the selection (shown as
+"Couldn't prepare" the map, or the start-limit message), holds the Join line and keeps
+places, Host, Ready and a still-valid start signal; the Host's `retry` sends a new attempt
+for the same selection, and a new choice a new selection. Progress for any other selection
+or attempt is ignored, and a game that is down while the supervisor works on one of the
+Lobby's own requests is not taken for an Owner stop or a crash, nor is a new run published
+for the latest selection's still-unconfirmed attempt (so it keeps that selection rather than
+opening a fresh ballot). More than 6 starts in 5 minutes are refused. The game always runs with the
 listener-rebind shim (`LD_PRELOAD=/opt/nzp/lib/nzp-reuseaddr.so`) so a restart can
 listen again at once.
 

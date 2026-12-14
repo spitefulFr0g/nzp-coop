@@ -11,6 +11,13 @@ preparation attempts in order, each with a delay, so a later attempt can finish 
 an earlier one. Past the script, the real preparation runs. Different-map playback
 always uses the real game. The Countdown is applied by the Lobby; the ballot and
 preparation features read their settings from here.
+
+A scripted attempt (ScriptedPreparation) is not sent to the supervisor. Its result is
+published, once its delay has passed, the way the supervisor publishes progress: "ok"
+marks the running game ready for that selection and attempt (the game itself keeps its
+map), "failed" and "start_limit" publish a failed preparation. As with the supervisor,
+the result that arrived last is the one published. A failure with no delay is the
+supervisor's immediate refusal instead.
 """
 from __future__ import annotations
 
@@ -48,6 +55,47 @@ class PreparationScript:
     def next(self) -> PreparationStep | None:
         with self._lock:
             return self._steps.pop(0) if self._steps else None
+
+
+class ScriptedPreparation:
+    """Stands in for the supervisor's preparation while scripted steps remain."""
+
+    def __init__(self, script: PreparationScript):
+        self._script = script
+        self._lock = threading.Lock()
+        self._arrivals: list[tuple[float, int, dict, str]] = []   # (at, order, request, result)
+        self._scripted = True          # the latest request was scripted
+
+    def request(self, payload: dict, now: float) -> dict | None:
+        """The reply to a preparation request, or None: past the script, send it for real."""
+        step = self._script.next()
+        with self._lock:
+            self._scripted = step is not None
+            if step is None:
+                return None
+            if step.delay_s == 0 and step.result != "ok":
+                return {"ok": False, "error": "start-limit-hit" if step.result == "start_limit" else "fixture"}
+            self._arrivals.append((now + step.delay_s, len(self._arrivals), dict(payload), step.result))
+        return {"ok": True, "outcome": "preparing"}
+
+    def overlay(self, status: dict, now: float) -> dict:
+        """The game status with the last scripted result to arrive published on it."""
+        with self._lock:
+            arrived = [a for a in self._arrivals if a[0] <= now] if self._scripted else []
+        if not arrived:
+            return status
+        _, _, request, result = max(arrived)
+        status = dict(status)
+        progress = {k: request[k] for k in ("map", "selection", "attempt")}
+        if result == "ok":
+            progress["state"] = "ready"
+            if status.get("ready") is True:
+                status.update(map=request["map"], selection=request["selection"], attempt=request["attempt"])
+                status.pop("map_title", None)
+        else:
+            progress.update(state="failed", reason="start-limit-hit" if result == "start_limit" else "fixture")
+        status["preparation"] = progress
+        return status
 
 
 @dataclass(frozen=True)

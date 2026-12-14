@@ -8,7 +8,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from verification import candidate
+from verification import candidate, lanes
 
 ROOT = Path(__file__).resolve().parents[2]
 
@@ -204,6 +204,26 @@ class BrowserRuntimeTests(unittest.TestCase):
         self.assertEqual(env["NZP_OUT"], str(run.out))
         for gone in ("CHROME", "NZP_CONTAINER", "LAUNCHER_JS"):
             self.assertNotIn(gone, env)
+
+    def test_a_scripted_scenario_runs_alone_with_its_own_fixture_file(self):
+        script = candidate.fixtures_for(["s9"], None)
+        self.assertEqual(script, candidate.ROOT / lanes.SCRIPTED["s9"])
+        from web import fixtures as fixture_rules
+        self.assertTrue(fixture_rules.parse(json.loads(script.read_text())).preparation)
+        self.assertEqual(candidate.fixtures_for(["s9"], Path("/work/other.json")), Path("/work/other.json"))
+        self.assertIsNone(candidate.fixtures_for(["s5", "s6"], None))
+        with self.assertRaises(ValueError):
+            candidate.fixtures_for(["s5", "s9"], None)     # its script would steer the other scenario's choices
+
+    def test_scenarios_are_told_which_fixture_file_their_container_runs_with(self):
+        plain = candidate.Run(run_id="r1", image="nzp-coop:candidate-0123456789ab", player_port=41001,
+                              owner_port=41002, out=candidate.run_directory("r1"))
+        env = candidate.scenario_environment({"NZP_FIXTURES_FILE": "/elsewhere.json"}, plain, candidate.RUNTIME_DIR)
+        self.assertNotIn("NZP_FIXTURES_FILE", env)
+        scripted = candidate.Run(run_id="r1", image="nzp-coop:candidate-0123456789ab", player_port=41001,
+                                 owner_port=41002, out=candidate.run_directory("r1"), fixtures=Path("/work/f.json"))
+        env = candidate.scenario_environment({}, scripted, candidate.RUNTIME_DIR)
+        self.assertEqual(env["NZP_FIXTURES_FILE"], "/work/f.json")
 
 
 class OutputPathTests(unittest.TestCase):

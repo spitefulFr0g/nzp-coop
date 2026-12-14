@@ -122,6 +122,80 @@ class FixtureSwitchEndpoint(unittest.TestCase):
             self.app_with({fixtures.ENV: str(Path(self.temp.name) / "absent.json")})
 
 
+class ScriptedPreparationEndpoint(unittest.TestCase):
+    """Scripted preparation results (verification instances only) stand in for the
+    supervisor's published progress, so browser scenarios can stage a failure, a retry and
+    a stale completion deterministically. Past the script, the real preparation runs."""
+
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        base = Path(self.temp.name)
+        make_pk3(base / "game.pk3")
+        self.readiness = base / "readiness.json"
+        self.readiness.write_text(json.dumps({
+            "state": "ready", "invocation_id": "inv-1", "updated": 4102444800, "map_loaded": True,
+            "fteqw_upgrade": True, "map": "ndu", "map_title": "Nacht der Untoten", "players": [], "player_count": 0,
+        }))
+        self.real: list[dict] = []
+
+    def app_with(self, steps):
+        self.clock = Clock()
+        app = create_app({
+            "TESTING": True, "SECRET_KEY": "fixtures", "PLAYER_PASSWORD_HASH": fixture_hash("pw"),
+            "PUBLIC_ORIGINS": (ORIGIN,), "READINESS_FILE": str(self.readiness), "READINESS_MAX_AGE": 1e12,
+            "GAME_STATE": lambda: {"ActiveState": "active", "SubState": "running", "InvocationID": "inv-1",
+                                   "Result": "success"},
+            "STATUS_CACHE_SECONDS": 0.0, "LOBBY_CLOCK": self.clock, "MAPS_PK3": str(Path(self.temp.name) / "game.pk3"),
+            "FIXTURES": fixtures.parse({"preparation": steps}),
+            "PREPARE_MAP": lambda payload: self.real.append(payload) or {"ok": False, "error": "start-limit-hit"},
+        })
+        self.client = app.test_client()
+        with self.client.session_transaction() as sess:
+            sess["authenticated"] = True
+            sess.permanent = True
+        report = {"files": "done", "state": "gathering"}
+        self.token = self.post({"op": "join", "name": "Alice", "report": report})["token"]
+
+    def post(self, body):
+        return self.client.post("/api/lobby", json=body, headers={"Origin": ORIGIN}).get_json()
+
+    def say(self, op="checkin", after=0.0, **extra):
+        self.clock.now += after
+        return self.post({"op": op, "token": self.token, "report": {"files": "done", "state": "gathering"}, **extra})["lobby"]
+
+    def test_a_scripted_failure_then_a_scripted_success_after_retry(self):
+        self.app_with([{"delay_s": 1, "result": "failed"}, {"delay_s": 2, "result": "ok"}])
+        self.assertEqual(self.say("choose", map="4all")["selection"]["state"], "preparing")
+        self.say("ready")
+        self.assertEqual(self.say(after=1)["selection"]["state"], "failed")
+        self.assertEqual(self.say("retry")["selection"]["state"], "preparing")
+        held = self.say(after=1)
+        self.assertEqual((held["selection"]["state"], held["countdown"]), ("preparing", None))
+        started = self.say(after=1)
+        self.assertEqual(started["selection"]["state"], "ready")
+        self.assertEqual(started["countdown"], 5.0)
+        self.assertEqual(self.real, [])
+
+    def test_a_stale_completion_after_a_newer_choice_starts_nothing(self):
+        self.app_with([{"delay_s": 4, "result": "ok"}, {"delay_s": 8, "result": "ok"}])
+        self.say("choose", map="4all")
+        self.say("ready")
+        newer = self.say("choose", after=0.5, map="fake")
+        self.assertEqual(newer["selection"], {"map": "fake", "title": "fake", "state": "preparing"})
+        stale = self.say(after=4)                       # the first choice's completion arrives
+        self.assertEqual((stale["selection"]["map"], stale["selection"]["state"], stale["countdown"]), ("fake", "preparing", None))
+        started = self.say(after=4.5)
+        self.assertEqual((started["selection"]["state"], started["countdown"]), ("ready", 5.0))
+
+    def test_a_scripted_start_limit_then_the_real_preparation_past_the_script(self):
+        self.app_with([{"result": "start_limit"}])
+        self.assertEqual(self.say("choose", map="4all")["selection"]["state"], "start_limit")
+        self.assertEqual(self.real, [])
+        self.say("retry")
+        self.assertEqual([r["map"] for r in self.real], ["4all"])
+
+
 class FixtureFileTests(unittest.TestCase):
     """The file format the ballot and preparation features read their scripted timing from."""
 

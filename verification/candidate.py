@@ -237,7 +237,7 @@ def scenario_environment(environ: Mapping[str, str], run: Run, runtime: Path) ->
     runtime. Inherited browser paths, another container or a launcher override are dropped."""
     env = {k: v for k, v in environ.items()
            if k not in ("CHROME", "PLAYWRIGHT_CORE", "PLAYWRIGHT_BROWSERS_PATH", "NZP_CONTAINER", "LAUNCHER_JS",
-                        "NZP_ORIGIN", "NZP_PASSWORD_FILE", "NZP_OUT")}
+                        "NZP_ORIGIN", "NZP_PASSWORD_FILE", "NZP_OUT", "NZP_FIXTURES_FILE")}
     env.update({
         "NZP_ORIGIN": run.origin,
         "NZP_PASSWORD_FILE": str(run.secrets / "player"),
@@ -245,7 +245,20 @@ def scenario_environment(environ: Mapping[str, str], run: Run, runtime: Path) ->
         "PLAYWRIGHT_CORE": str(Path(runtime) / "node_modules/playwright-core/index.mjs"),
         "PLAYWRIGHT_BROWSERS_PATH": str(Path(runtime) / "browsers"),
     })
+    if run.fixtures is not None:
+        env["NZP_FIXTURES_FILE"] = str(run.fixtures)   # a scripted scenario checks it runs with its script
     return env
+
+
+def fixtures_for(steps: list[str], given: Path | None) -> Path | None:
+    """The fixture file for this run: the one given, or a scripted scenario's own. A scripted
+    scenario runs alone, since its script would steer another scenario's map choices."""
+    scripted = [s for s in steps if s in lanes.SCRIPTED]
+    if scripted and len(set(steps)) > 1:
+        raise ValueError(f"{scripted[0]} is scripted (web/fixtures.py); run it on its own")
+    if given is not None or not scripted:
+        return given
+    return ROOT / lanes.SCRIPTED[scripted[0]]
 
 
 def check_steps(steps: list[str]) -> list[str]:
@@ -408,6 +421,7 @@ def main(argv: list[str] | None = None) -> int:
     args = ap.parse_args(argv)
     try:
         steps = check_steps(args.steps)
+        args.fixtures = fixtures_for(steps, args.fixtures)
     except ValueError as error:
         print(f"candidate: {error}", file=sys.stderr)
         return 2

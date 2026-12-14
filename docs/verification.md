@@ -287,7 +287,7 @@ python3 verification/lanes.py summarize fast.json run.json build.json --bytes re
   `NZP_CONTAINER` is already set to another container, it stops before doing anything.
 - **Start budget:** the game refuses more than 6 starts in 300 s. `integration` runs
   steps in a fixed order (start the game if stopped, gateway, s1, s2, s4, s5, s6, s7, s8,
-  s3, screenshots, owner) and, before a step that starts the game (s6, s7, s8 and s3 one
+  s9, s3, screenshots, owner) and, before a step that starts the game (s6, s7, s8 and s3 one
   start each, `check_owner.py` six), waits until the supervisor's own count
   (`nzp-ctl status`: `starts_in_window`) leaves room. s3 does the same itself. Neither
   queries the game. A wait is reported (`lanes: start budget: ... waiting`) and recorded
@@ -365,9 +365,19 @@ the player app instead of being ignored. Settings, all optional:
 `countdown_seconds` and `ballot_seconds` take 0.5 to 60. `preparation` scripts the
 results (`ok`, `failed`, `start_limit`) of the next preparation attempts in order, each
 after its delay, so a later attempt can finish before an earlier one; past the script
-the real preparation runs. The Countdown setting is applied by the Lobby now; the
-ballot and preparation settings are read by those features when they are added.
-Different-map playback always uses the real game.
+the real preparation runs. A scripted attempt is never sent to the supervisor: once its
+delay has passed, the player app publishes its result to the Lobby the way the supervisor
+publishes progress (`ok` marks the running game ready for that selection and attempt
+without changing its map; `failed` and `start_limit` a failed preparation; the result
+that arrived last wins). A failure with no delay is answered as an immediate refusal.
+The Lobby applies all three settings. Different-map playback always uses the real game.
+
+A scripted scenario (`lanes.SCRIPTED`: s9) carries its own fixture file and runs alone:
+`python3 verification/lanes.py integration --candidate --steps s9` mounts
+`verification/lobby-browsers/s9-fixtures.json` (unless `--fixtures` names another), and
+the harness refuses it together with other steps. The scenario reads the file its
+container runs with (`NZP_FIXTURES_FILE`) and exits 2 without it, so it can never make
+real preparations restart the game.
 
 ### Browser harness settings
 
@@ -417,6 +427,13 @@ then shows "Preparing" and "Waiting for" the map title in the title and banner, 
 choice made during a live Match as "Next match:" the map in the Match panel with the picker
 still offered, and every Tab stop keeps a visible focus ring.
 
+Its `recovery` part covers the failure and start-limit status at the same widths: the
+Host's page and another player's show "Couldn’t prepare" the map or "Server start limit
+reached. Try again in a few minutes." in the banner with no sideways scroll; only the Host
+gets Retry (at least 44 px high), reached with Tab from Set map, keeping focus across two
+polling updates with a visible focus ring; Enter sends one retry, the page shows
+"Preparing" the map again and focus moves to the map picker.
+
 s6 (one game start, run after s5) is the browser check for the next map: two players
 Ready, the Host changes the map with the keyboard in the Countdown's last second, both
 pages show "Waiting for" the map once the deadline passes during preparation, the order,
@@ -453,6 +470,14 @@ already running (`keepRunningMap` in `lib.mjs`: the Host picks it, the superviso
 the run, no game start); s3 does so again after the owner's restart drops the selection,
 and s5 before its second match. s7's second Match needs no settling: the staged choice is
 its map.
+
+s9 (scripted, no game start, run alone) is the browser check for recovery: the Host's
+choice fails, both pages show "Couldn’t prepare" and the map title, only the Host gets
+Retry, the Join line is held with places, Host and Ready kept; Retry, reached with Tab and
+sent with Enter, succeeds and the still-valid start signal starts the Countdown. Then the
+Host chooses another map and the first again; the superseded choice's completion arrives
+first and starts nothing, the latest one starts the Countdown. Both players turn Ready off
+before any Countdown ends, so nobody enters the real game.
 
 Layout fix, test first (headless Chromium; Impact and Trebuchet MS were not installed, so
 the fallback fonts rendered; `document.fonts.status` was `loaded` in every check):

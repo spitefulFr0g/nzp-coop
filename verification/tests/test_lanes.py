@@ -12,7 +12,7 @@ from unittest import mock
 
 from verification import lanes
 
-ALL_BROWSER = ["s1", "s2", "s3", "s4", "s5", "s6", "s7", "s8", "screenshots"]
+ALL_BROWSER = ["s1", "s2", "s3", "s4", "s5", "s6", "s7", "s8", "s9", "screenshots"]
 ALL_INTEGRATION = ["gateway", "owner", *ALL_BROWSER]
 
 
@@ -61,10 +61,12 @@ class SelectionTests(unittest.TestCase):
         self.assertEqual(sel["static"], ["node-check"])
         self.assertEqual((sel["unit"], sel["image"], sel["integration"]), ([], False, ["s3"]))
         self.assertEqual(lanes.select(["verification/lobby-browsers/lib.mjs"])["integration"],
-                         ["s1", "s2", "s3", "s4", "s5", "s6", "s7", "s8", "screenshots"])
+                         ["s1", "s2", "s3", "s4", "s5", "s6", "s7", "s8", "s9", "screenshots"])
         self.assertEqual(lanes.select(["verification/lobby-browsers/s6.mjs"])["integration"], ["s6"])
         self.assertEqual(lanes.select(["verification/lobby-browsers/s7.mjs"])["integration"], ["s7"])
         self.assertEqual(lanes.select(["verification/lobby-browsers/s8.mjs"])["integration"], ["s8"])
+        for path in ("verification/lobby-browsers/s9.mjs", "verification/lobby-browsers/s9-fixtures.json"):
+            self.assertEqual(lanes.select([path])["integration"], ["s9"], path)
 
     def test_shared_harness_modules_run_their_unit_tests_and_every_scenario(self):
         for path in ("verification/lobby-browsers/lib.mjs", "verification/lobby-browsers/wait.mjs"):
@@ -237,6 +239,11 @@ class StartBudgetTests(unittest.TestCase):
 
 
 class PlanTests(unittest.TestCase):
+    def test_the_scripted_recovery_scenario_starts_nothing(self):
+        plan = lanes.plan(["s9", "s6"])
+        self.assertEqual([step["step"] for step in plan], ["ensure-running", "s6", "s9"])
+        self.assertEqual(plan[2]["starts"], 0)
+
     def test_the_map_change_scenario_waits_for_one_start(self):
         plan = lanes.plan(["s6", "s3", "s5"])
         self.assertEqual([step["step"] for step in plan], ["ensure-running", "s5", "s6", "s3"])
