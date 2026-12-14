@@ -462,7 +462,7 @@ class LauncherThemeTests(unittest.TestCase):
                  ("--muted", "--panel"), ("--dim", "--panel"), ("--dim", "--bg"), ("--accent", "--panel"),
                  ("--accent", "--bg"), ("--accent-ink", "--accent"), ("--accent-ink", "--accent-hover"),
                  ("--good-ink", "--good"), ("--good", "--panel"), ("--bad", "--panel"), ("--warn", "--panel"),
-                 ("--ink", "--field"), ("--muted", "--field")]
+                 ("--ink", "--field"), ("--muted", "--field"), ("--accent", "--field")]
         ui = [("--focus", "--bg"), ("--focus", "--panel"), ("--line", "--panel"), ("--line", "--field")]
         for theme, values in _theme_tokens(self.css).items():
             for pairs, floor in ((small, 4.5), (ui, 3.0)):
@@ -475,6 +475,37 @@ class LauncherThemeTests(unittest.TestCase):
     def test_every_control_shows_a_visible_focus_ring(self):
         rules = [(s, d) for s, d in _css_rules(self.css) if ":focus-visible" in s]
         self.assertTrue(any(d.get("outline", "").startswith("3px solid var(--focus)") for _, d in rules))
+
+    def test_the_host_map_control_is_a_labelled_keyboard_form(self):
+        for ident in ("map-choice", "map-select", "map-set"):
+            self.assertEqual(len(re.findall(rf'\bid="{ident}"', self.html)), 1, ident)
+        form = re.search(r'<form [^>]*id="map-choice"[^>]*>(.*?)</form>', self.html, re.S)
+        self.assertIsNotNone(form)
+        self.assertIn('<label class="field-label" for="map-select">Next map</label>', form.group(1))
+        self.assertRegex(form.group(1), r'<button [^>]*id="map-set"[^>]*type="submit"|<button [^>]*type="submit"[^>]*id="map-set"')
+        # Submitting (Enter or the button) sends the choice; picking an option alone does not.
+        self.assertIn("send('choose', { map:", self.js)
+        self.assertNotRegex(self.js, r"mapSelect\.addEventListener\('change', [^)]*send\(")
+        for text in ("`Preparing ${", "`Waiting for ${"):
+            self.assertIn(text, self.js)
+        self.assertIn("unknown_map", self.js)
+
+    def test_the_map_ballot_replaces_the_last_match_link_and_scores_stay_below_the_roster(self):
+        for ident in ("ballot", "ballot-title", "ballot-left", "ballot-options"):
+            self.assertEqual(len(re.findall(rf'\bid="{ident}"', self.html)), 1, ident)
+        controls = re.search(r'<div class="lobby-controls">(.*?)<div class="lobby-roster">', self.html, re.S)
+        self.assertIsNotNone(controls)
+        self.assertIn('id="ballot"', controls.group(1))                 # on the left, with the controls
+        self.assertNotIn('href="#last-match-title"', self.html)          # the ballot took the link's place
+        roster = self.html.index('id="roster"')
+        self.assertGreater(self.html.index('class="dispatch-last-match"'), roster)   # scores below the roster
+        self.assertGreater(self.html.index('id="match-card"'), roster)
+        ballot = re.search(r'<section [^>]*id="ballot"[^>]*>', self.html).group(0)
+        self.assertIn('aria-labelledby="ballot-title"', ballot)
+        # Each candidate is a real button: Tab reaches it, Enter or Space votes, aria-pressed shows the vote.
+        self.assertIn("send('vote', { ballot:", self.js)
+        self.assertIn("setAttribute('aria-pressed'", self.js)
+        self.assertIn("ballot_closed", self.js)
 
     def test_dispatch_uses_local_art_and_an_opaque_map_caption(self):
         embedded_grain = re.findall(r'url\("data:[^"]*"\)', self.css)

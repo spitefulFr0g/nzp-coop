@@ -2,7 +2,9 @@
 // owner dashboard. The dashboard is captured as served: the player password is only
 // ever shown after "Show password", which this script never presses, and the script
 // fails if the password text is on the page. Writes <NZP_OUT>/screens/*.png and
-// screens.json (page, URL, time, secure context; no secrets).
+// screens.json (page, URL, time, secure context; no secrets), and its checks to
+// <NZP_OUT>/screenshots.json as {results: [{name, ok}]} for the candidate runner: one per
+// shot, and that no page it looked at held a password.
 //
 // Environment as lib.mjs, plus:
 //   NZP_OWNER_ORIGIN           owner origin (required)
@@ -10,7 +12,7 @@
 //   NZP_IMAGE_LABEL            free text recorded with each shot (e.g. image id and tag)
 import fs from 'node:fs';
 import path from 'node:path';
-import { Client, ORIGIN, OUT, log } from './lib.mjs';
+import { Client, ORIGIN, OUT, log, t } from './lib.mjs';
 
 const need = (name) => { const v = process.env[name]; if (!v) throw new Error(`set ${name}`); return v; };
 const OWNER = need('NZP_OWNER_ORIGIN').replace(/\/$/, '');
@@ -19,15 +21,20 @@ const PLAYER_PASSWORD = fs.readFileSync(need('NZP_PASSWORD_FILE'), 'utf8').trim(
 const DIR = path.join(OUT, 'screens');
 fs.mkdirSync(DIR, { recursive: true });
 const shots = [];
+const results = [];
+const check = (name, ok, detail) => { results.push({ name, ok: Boolean(ok), detail }); log(ok ? 'PASS' : 'FAIL', name, detail ? JSON.stringify(detail) : ''); };
+const looked = [];   // every page checked for the passwords: { name, clean }
 
 async function shot(page, name, what) {
   const html = await page.content();
-  if (html.includes(PLAYER_PASSWORD) || html.includes(OWNER_PASSWORD)) throw new Error(`${name}: a password is on the page; not captured`);
+  const clean = !html.includes(PLAYER_PASSWORD) && !html.includes(OWNER_PASSWORD);
+  looked.push({ name, clean });
+  if (!clean) throw new Error(`${name}: a password is on the page; not captured`);
   const file = path.join(DIR, `${name}.png`);
   await page.screenshot({ path: file, fullPage: true, timeout: 90000 });
   shots.push({ file: path.basename(file), page: what, url: page.url(), at: new Date().toISOString(),
     secureContext: await page.evaluate(() => window.isSecureContext), image: process.env.NZP_IMAGE_LABEL || null });
-  log('captured', name, page.url());
+  check(`captured ${name}`, true, { page: what, url: page.url() });
 }
 
 const { chromium } = await import(process.env.PLAYWRIGHT_CORE || 'playwright-core');
@@ -67,7 +74,14 @@ try {
   await o.waitForSelector('text=Show password');
   await shot(o, '05-owner-dashboard', 'owner dashboard (player password not revealed)');
   await octx.close();
+} catch (error) {
+  check('scenario finished', false, String(error.message || error));
 } finally {
+  check('no password text on any page', looked.length > 0 && looked.every((x) => x.clean),
+    { pages: looked.length, with: looked.filter((x) => !x.clean).map((x) => x.name) });
   fs.writeFileSync(path.join(DIR, 'screens.json'), JSON.stringify(shots, null, 2) + '\n');
+  fs.writeFileSync(path.join(OUT, 'screenshots.json'), JSON.stringify({ results, elapsed_s: Number(t()), shots }, null, 1) + '\n');
   await player.close();
+  log(`${results.filter((r) => r.ok).length}/${results.length} passed`);
+  if (!results.length || results.some((r) => !r.ok)) process.exitCode = 1;
 }

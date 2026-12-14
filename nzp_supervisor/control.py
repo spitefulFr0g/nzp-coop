@@ -4,12 +4,18 @@ One JSON object per line in each direction, one request per connection.
 Commands: ping, status, start, stop, restart, logs, rotate-password, and
 restart-app (root only, for operators and tests). Only the owner app's user
 and root may connect (checked with SO_PEERCRED as well as file permissions).
+
+The player app gets its own socket (lobby.sock) served by the same class: its
+peer may use only prepare, the Lobby's request to run a validated catalogue
+map for the next Match, named by a selection and an attempt identity and fenced
+by the Owner epoch it was decided under.
 """
 from __future__ import annotations
 
 import asyncio
 import json
 import os
+import re
 import socket
 import struct
 from typing import Any, Awaitable, Callable
@@ -19,6 +25,9 @@ READ_TIMEOUT = 5.0
 APPS = frozenset({"auth", "admin"})
 OWNER_COMMANDS = frozenset({"ping", "status", "start", "stop", "restart", "logs", "rotate-password"})
 ROOT_COMMANDS = frozenset({"restart-app"})
+LOBBY_COMMANDS = frozenset({"prepare"})
+MAP_NAME = re.compile(r"[a-z0-9_-]{1,32}")
+LOBBY_ID = re.compile(r"[0-9a-f]{16}")
 
 
 def peer_uid(sock: socket.socket) -> int | None:
@@ -33,13 +42,14 @@ def peer_uid(sock: socket.socket) -> int | None:
 class ControlServer:
     def __init__(self, path: str, *, game: Any, rotate: Callable[[], Awaitable[dict]] | None,
                  restart_app: Callable[[str], Awaitable[dict]] | None, owner_uids: set[int], root_uids: set[int],
-                 mode: int = 0o660, gid: int | None = None):
+                 lobby_uids: set[int] = frozenset(), mode: int = 0o660, gid: int | None = None):
         self.path = path
         self.game = game
         self.rotate = rotate
         self.restart_app = restart_app
         self.owner_uids = set(owner_uids)
         self.root_uids = set(root_uids)
+        self.lobby_uids = set(lobby_uids)
         self.mode = mode
         self.gid = gid
         self._server: asyncio.base_events.Server | None = None
@@ -88,11 +98,24 @@ class ControlServer:
         if not isinstance(request, dict) or not isinstance(request.get("cmd"), str):
             return {"ok": False, "error": "bad_request"}
         cmd = request["cmd"]
-        if cmd not in OWNER_COMMANDS and cmd not in ROOT_COMMANDS:
+        if cmd not in OWNER_COMMANDS and cmd not in ROOT_COMMANDS and cmd not in LOBBY_COMMANDS:
             return {"ok": False, "error": "unknown_command"}
-        allowed = self.root_uids if cmd in ROOT_COMMANDS else self.owner_uids | self.root_uids
+        if cmd in ROOT_COMMANDS:
+            allowed = self.root_uids
+        elif cmd in LOBBY_COMMANDS:
+            allowed = self.lobby_uids | self.root_uids
+        else:
+            allowed = self.owner_uids | self.root_uids
         if uid is None or uid not in allowed:
             return {"ok": False, "error": "forbidden"}
+        if cmd == "prepare":
+            name, selection, attempt = request.get("map"), request.get("selection"), request.get("attempt")
+            owner = request.get("owner")     # the Owner fence epoch the Lobby decided under
+            if not (isinstance(name, str) and MAP_NAME.fullmatch(name) and isinstance(selection, str)
+                    and LOBBY_ID.fullmatch(selection) and isinstance(attempt, str) and LOBBY_ID.fullmatch(attempt)
+                    and type(owner) is int and 0 <= owner < 2 ** 53):
+                return {"ok": False, "error": "bad_request"}
+            return await self.game.prepare(name, selection, attempt, owner)
         wait = request.get("wait") is True
         timeout = request.get("timeout")
         timeout = float(timeout) if isinstance(timeout, (int, float)) and not isinstance(timeout, bool) and 0 < timeout <= 120 else 60.0

@@ -44,6 +44,8 @@ class Config:
     autostart: bool
     owner_password: str | None
     player_password: str | None
+    # Set only by the candidate verification harness (web/fixtures.py); not a user option.
+    verification_fixtures: str | None = None
 
 
 def _origin(value: str) -> str:
@@ -199,6 +201,10 @@ def load_config(env: Mapping[str, str], read_file: Callable[[str], str] = _read_
     owner_password = _read_secret(env, "NZP_OWNER_PASSWORD", OWNER_PASSWORD_MIN, errors, read_file)
     player_password = _read_secret(env, "NZP_PLAYER_PASSWORD", PLAYER_PASSWORD_MIN, errors, read_file)
 
+    fixtures = env.get("NZP_VERIFICATION_FIXTURES", "") or None
+    if fixtures is not None and not (fixtures.startswith("/") and fixtures.isprintable()):
+        errors.append("NZP_VERIFICATION_FIXTURES: must be an absolute path (verification instances only)")
+
     if errors:
         raise ConfigError("invalid options:\n  - " + "\n  - ".join(errors))
     return Config(
@@ -206,4 +212,5 @@ def load_config(env: Mapping[str, str], read_file: Callable[[str], str] = _read_
         trusted_proxies=tuple(proxies), player_cookie_secure=player_secure, owner_cookie_secure=owner_secure,
         server_name=name, max_players=max_players, default_map=default_map, autostart=autostart,
         owner_password=owner_password, player_password=player_password,
+        verification_fixtures=fixtures,
     )

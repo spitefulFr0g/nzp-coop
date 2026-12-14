@@ -5,12 +5,16 @@ import json
 import tempfile
 import time
 import unittest
+import zipfile
 from pathlib import Path
 
 from nzp_supervisor.readiness import parse_status_reply
 from web.auth import create_app
-from web.lobby import CHAIN_GAP, COUNTDOWN, DROP_AFTER, FIRST_TIMEOUT, RESUME_TIMEOUT, Lobby, LobbyError
+from web.control import ControlError
+from web.lobby import (BALLOT, CHAIN_GAP, COUNTDOWN, DROP_AFTER, FIRST_TIMEOUT, NO_MAP, RESUME_TIMEOUT, Lobby,
+                       LobbyError)
 from web.tests.test_apps import fixture_hash
+from web.tests.test_maps import make_pk3
 
 READY = {"state": "ready", "ready": True, "run": "run-a", "players": [], "player_count": 0}
 STARTING = {"state": "starting", "ready": False, "run": "run-b"}
@@ -687,6 +691,1537 @@ class LobbyEndpoint(unittest.TestCase):
         self.assertEqual(self.client.get("/api/lobby/map/..%2fx.png").status_code, 404)
         anon = self.app.test_client()
         self.assertEqual(anon.get("/api/lobby/map/ndu.png").status_code, 401)
+
+
+class LobbyRestartEndpoint(unittest.TestCase):
+    """A game restart the Lobby asked for (map preparation) versus an Owner stop or a crash,
+    seen through the authenticated Lobby API with a controlled clock and supervisor files.
+    Each test first settles the upcoming map (the Host picks the map already running and the
+    supervisor confirms it), so a start signal leads straight to the Countdown."""
+
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.readiness = Path(self.temp.name) / "readiness.json"
+        self.state: dict[str, str] = {}
+        self.clock = Clock()
+        self.app = create_app({
+            "TESTING": True, "SECRET_KEY": "lobby-test", "PLAYER_PASSWORD_HASH": fixture_hash("pw"),
+            "PUBLIC_ORIGINS": ("https://nzp.example",), "READINESS_FILE": str(self.readiness), "READINESS_MAX_AGE": 1e12,
+            "GAME_STATE": lambda: dict(self.state), "STATUS_CACHE_SECONDS": 0.0,
+            "LOBBY_CLOCK": self.clock, "MAPS_PK3": str(Path(self.temp.name) / "game.pk3"),
+            "PREPARE_MAP": self.prepare,
+        })
+        make_pk3(Path(self.temp.name) / "game.pk3")
+        self.requests: list[dict] = []
+        self.client = self.app.test_client()
+        with self.client.session_transaction() as sess:
+            sess["authenticated"] = True
+            sess.permanent = True
+        self.server("ready", "inv-1")
+        self.tokens: dict[str, str] = {}
+
+    def tearDown(self):
+        self.temp.cleanup()
+
+    def prepare(self, payload):
+        self.requests.append(dict(payload))
+        return {"ok": True, "outcome": "reused"}
+
+    def map_settled(self):
+        """The Host picks the running map for the upcoming Match and the supervisor confirms it."""
+        self.say(next(iter(self.tokens)), "choose", map="ndu")
+        self.server("ready", "inv-1")
+
+    def server(self, state: str, invocation: str) -> None:
+        """What the supervisor publishes: ready, stopping, stopped, starting (a new run) or failed,
+        bound to the latest preparation request."""
+        active = {"ready": "active", "stopping": "deactivating", "stopped": "inactive",
+                  "starting": "activating", "failed": "failed"}[state]
+        self.state = {"ActiveState": active, "SubState": "running", "InvocationID": invocation,
+                      "Result": "start-limit-hit" if state == "failed" else "success"}
+        self.readiness.write_text(json.dumps({
+            "state": "ready" if state == "ready" else "starting", "invocation_id": invocation, "updated": 4102444800,
+            "map_loaded": state == "ready", "fteqw_upgrade": state == "ready", "map": "ndu",
+            "map_title": "Nacht der Untoten", "players": [], "player_count": 0,
+            **({"selection": self.requests[-1]["selection"], "attempt": self.requests[-1]["attempt"]} if self.requests else {}),
+        }))
+
+    def post(self, body):
+        return self.client.post("/api/lobby", json=body, headers={"Origin": "https://nzp.example"}).get_json()
+
+    def join(self, name):
+        reply = self.post({"op": "join", "name": name, "report": {"files": "done", "state": "gathering"}})
+        self.tokens[name] = reply["token"]
+        return reply["lobby"]
+
+    def say(self, name, op="checkin", **extra):
+        return self.post({"op": op, "token": self.tokens[name], "report": {"files": "done", "state": "gathering"},
+                          **extra})["lobby"]
+
+    def everyone_checks_in(self, seconds=0.0):
+        self.clock.now += seconds
+        return {name: self.say(name) for name in self.tokens}
+
+    def lobby_restarts_the_game(self):
+        lobby = self.app.extensions["nzp_lobby"]
+        with lobby.lock:
+            lobby.expect_restart()
+
+    def roster(self, view):
+        return [(m["name"], m["host"], m["ready"], m["phase"]) for m in view["members"]]
+
+
+    def test_a_restart_the_lobby_asked_for_keeps_places_ready_and_the_countdown(self):
+        self.join("Alice"); self.join("Bob")
+        self.map_settled()
+        self.say("Alice", "ready")
+        started = self.say("Bob", "ready")
+        self.assertEqual(started["countdown"], COUNTDOWN)
+        before = self.roster(started)
+        self.everyone_checks_in(2)
+
+        self.lobby_restarts_the_game()
+        for state, invocation in (("stopping", "inv-1"), ("starting", "inv-2")):
+            self.server(state, invocation)
+            seen = self.everyone_checks_in(1)
+            for view in seen.values():
+                self.assertEqual(self.roster(view), before)
+                self.assertIsNone(view["notice"])
+                self.assertIsNotNone(view["countdown"])
+        self.server("ready", "inv-2")
+        back = self.everyone_checks_in(0.5)["Alice"]
+        self.assertEqual(self.roster(back), before)
+        self.assertIsNone(back["notice"])
+        self.assertEqual(back["countdown"], 0.5)          # the original deadline, not a fresh Countdown
+        released = self.everyone_checks_in(0.5)
+        self.assertTrue(released["Alice"]["you"]["go"])
+        self.assertEqual(released["Bob"]["you"]["phase"], "line")
+
+    def test_a_restart_finished_between_check_ins_still_counts_as_requested(self):
+        self.join("Alice")
+        self.map_settled()
+        self.say("Alice", "ready")
+        self.lobby_restarts_the_game()
+        self.server("ready", "inv-2")
+        view = self.everyone_checks_in(1)["Alice"]
+        self.assertIsNone(view["notice"])
+        self.assertEqual(view["countdown"], COUNTDOWN - 1)
+
+    def test_host_start_now_survives_a_requested_restart(self):
+        self.join("Alice"); self.join("Bob"); self.join("Cara")
+        self.map_settled()
+        self.say("Bob", "ready")
+        started = self.say("Alice", "start")
+        self.assertEqual(started["countdown"], COUNTDOWN)
+        before = self.roster(started)
+        self.lobby_restarts_the_game()
+        self.server("stopping", "inv-1")
+        self.everyone_checks_in(1)
+        self.server("starting", "inv-2")
+        held = self.everyone_checks_in(1)["Cara"]
+        self.assertEqual(self.roster(held), before)
+        self.assertEqual(held["countdown"], COUNTDOWN - 2)
+        self.server("ready", "inv-2")
+        released = self.everyone_checks_in(COUNTDOWN)
+        self.assertTrue(released["Alice"]["you"]["go"])
+        self.assertEqual(released["Bob"]["you"]["phase"], "line")
+        self.assertEqual(released["Cara"]["you"]["phase"], "gathering")
+        self.assertFalse(released["Cara"]["you"]["ready"])
+
+    def test_turning_ready_off_during_a_requested_restart_cancels_the_start(self):
+        for start in ("ready", "start"):
+            with self.subTest(start=start):
+                self.setUp()
+                self.join("Alice"); self.join("Bob")
+                self.map_settled()
+                self.say("Bob", "ready")
+                self.say("Alice", start)
+                self.lobby_restarts_the_game()
+                self.server("starting", "inv-2")
+                self.everyone_checks_in(1)
+                cancelled = self.say("Bob", "unready")
+                self.assertIsNone(cancelled["countdown"])
+                self.server("ready", "inv-2")
+                after = self.everyone_checks_in(COUNTDOWN + 1)["Alice"]
+                self.assertIsNone(after["countdown"])
+                self.assertEqual(after["you"]["phase"], "gathering")
+                self.assertEqual(self.roster(after), [("Alice", True, True, "gathering"), ("Bob", False, False, "gathering")])
+                self.tearDown()
+
+    def test_a_ready_player_turning_ready_off_cancels_a_host_start_now(self):
+        self.join("Alice"); self.join("Bob"); self.join("Cara")
+        self.map_settled()
+        self.say("Bob", "ready")
+        self.assertEqual(self.say("Alice", "start")["countdown"], COUNTDOWN)
+        self.assertEqual(self.join("Dan")["countdown"], COUNTDOWN)   # a newcomer doesn't cancel Start now
+        self.assertIsNone(self.say("Bob", "unready")["countdown"])
+        self.assertIsNone(self.everyone_checks_in(COUNTDOWN + 1)["Alice"]["countdown"])
+
+    def test_a_newcomer_during_a_requested_restart_cancels_only_an_everyone_ready_start(self):
+        for start, kept in (("ready", False), ("start", True)):
+            with self.subTest(start=start):
+                self.setUp()
+                self.join("Alice"); self.join("Bob")
+                self.map_settled()
+                self.say("Bob", "ready")
+                self.say("Alice", start)
+                self.lobby_restarts_the_game()
+                self.server("starting", "inv-2")
+                self.everyone_checks_in(1)
+                arrived = self.join("Cara")
+                self.assertEqual(arrived["countdown"] is not None, kept)
+                self.tearDown()
+
+    def test_an_owner_stop_or_a_crash_still_calls_off_the_countdown(self):
+        stops = {
+            "owner stop": [("stopping", "inv-1"), ("stopped", "inv-1"), ("starting", "inv-2")],
+            "crash": [("starting", "inv-1"), ("starting", "inv-2")],
+            "restart between check-ins": [("ready", "inv-2")],
+        }
+        for requested in (False, True):
+            for kind, states in stops.items():
+                if requested and kind != "owner stop":
+                    continue
+                with self.subTest(kind=kind, requested=requested):
+                    self.setUp()
+                    self.join("Alice"); self.join("Bob"); self.join("Cara")
+                    self.map_settled()
+                    self.say("Bob", "ready")
+                    started = self.say("Alice", "start")
+                    before = self.roster(started)
+                    if requested:
+                        self.lobby_restarts_the_game()
+                    for state, invocation in states:
+                        self.server(state, invocation)
+                        seen = self.everyone_checks_in(1)["Bob"]
+                    self.assertIsNone(seen["countdown"])
+                    self.assertIn("Countdown called off", seen["notice"])
+                    self.assertEqual(self.roster(seen), before)
+                    self.server("ready", "inv-2")
+                    back = self.everyone_checks_in(COUNTDOWN + 1)["Bob"]
+                    self.assertIsNone(back["countdown"])          # the Host's Start now was called off
+                    self.assertEqual(back["you"]["phase"], "gathering")
+                    self.assertEqual(self.roster(back), before)
+                    self.tearDown()
+
+    def test_a_failed_requested_restart_calls_off_the_countdown(self):
+        self.join("Alice")
+        self.map_settled()
+        self.say("Alice", "ready")
+        self.lobby_restarts_the_game()
+        self.server("stopping", "inv-1")
+        self.everyone_checks_in(1)
+        self.server("failed", "inv-1")          # a start-limit refusal makes no new run
+        failed = self.everyone_checks_in(1)["Alice"]
+        self.assertIsNone(failed["countdown"])
+        self.assertIn("Countdown called off: the server stopped", failed["notice"])
+        self.assertTrue(failed["you"]["ready"])
+
+
+class Picks:
+    """The Lobby's randomness, scripted: which two maps a ballot offers and how a tie breaks.
+    Unscripted, a ballot offers the first two catalogue maps and a tie goes to the first."""
+
+    def __init__(self):
+        self.pairs: list[tuple[str, str]] = []
+        self.ties: list[str] = []
+        self.tied: list[list[str]] = []    # every tie the Lobby broke, as offered
+
+    def sample(self, population, k):
+        population = list(population)
+        pick = list(self.pairs.pop(0)) if self.pairs else population[:k]
+        assert len(pick) == k and all(name in population for name in pick), (pick, population)
+        return pick
+
+    def choice(self, seq):
+        seq = list(seq)
+        self.tied.append(seq)
+        pick = self.ties.pop(0) if self.ties else seq[0]
+        assert pick in seq, (pick, seq)
+        return pick
+
+
+class MapLobbyFixture:
+    """The authenticated Lobby API with a controlled clock, scripted randomness, published
+    supervisor files and a fake preparation boundary (the player app's lobby socket)."""
+
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        base = Path(self.temp.name)
+        make_pk3(base / "game.pk3")
+        self.readiness = base / "readiness.json"
+        self.state: dict[str, str] = {}
+        self.clock = Clock()
+        self.requests: list[dict] = []
+        self.outcome = "preparing"
+        self.picks = Picks()
+        self.owner = {"epoch": 4, "choice": "ndu"}   # the supervisor's Owner fence (readiness.json)
+        self.app = create_app({
+            "TESTING": True, "SECRET_KEY": "lobby-test", "PLAYER_PASSWORD_HASH": fixture_hash("pw"),
+            "PUBLIC_ORIGINS": ("https://nzp.example",), "READINESS_FILE": str(self.readiness), "READINESS_MAX_AGE": 1e12,
+            "GAME_STATE": lambda: dict(self.state), "STATUS_CACHE_SECONDS": 0.0,
+            "LOBBY_CLOCK": self.clock, "MAPS_PK3": str(base / "game.pk3"), "PREPARE_MAP": self.prepare,
+            "LOBBY_RANDOM": self.picks,
+        })
+        self.client = self.app.test_client()
+        with self.client.session_transaction() as sess:
+            sess["authenticated"] = True
+            sess.permanent = True
+        self.server("ready", "inv-1", "ndu")
+        self.tokens: dict[str, str] = {}
+
+    def tearDown(self):
+        self.temp.cleanup()
+
+    def prepare(self, payload):
+        """The fake preparation boundary: records the request, answers like the supervisor."""
+        self.requests.append(dict(payload))
+        if self.outcome == "no-reply":
+            raise ControlError("timeout")       # the socket call timed out: delivered or not, nobody knows
+        if self.outcome in ("preparing", "reused"):
+            return {"ok": True, "outcome": self.outcome}
+        return {"ok": False, "error": self.outcome}
+
+    def server(self, state, invocation, name="ndu", selection=None, attempt=None, players=()):
+        """What the supervisor publishes for one run: its state, map and the selection it was prepared for."""
+        active = {"ready": "active", "stopping": "deactivating", "stopped": "inactive",
+                  "starting": "activating", "failed": "failed"}[state]
+        self.state = {"ActiveState": active, "SubState": "running", "InvocationID": invocation,
+                      "Result": "start-limit-hit" if state == "failed" else "success"}
+        evidence = {
+            "state": "ready" if state == "ready" else "starting", "invocation_id": invocation, "updated": 4102444800,
+            "map_loaded": state == "ready", "fteqw_upgrade": state == "ready", "map": name,
+            "map_title": {"ndu": "Nacht der Untoten", "4all": "F4ll"}.get(name, name),
+            "players": list(players), "player_count": len(players),
+        }
+        if selection is not None:
+            evidence.update(selection=selection, attempt=attempt)
+        evidence["owner"] = dict(self.owner)
+        self.readiness.write_text(json.dumps(evidence))
+
+    def prepared(self, invocation, request=None):
+        """The supervisor's run on the requested map, bound to the request's selection and attempt."""
+        request = request or self.requests[-1]
+        self.server("ready", invocation, request["map"], request["selection"], request["attempt"])
+
+    def progress(self, request, state, reason=None):
+        """The supervisor's published progress of one preparation request (readiness.json)."""
+        evidence = json.loads(self.readiness.read_text())
+        evidence["preparation"] = {"map": request["map"], "selection": request["selection"],
+                                   "attempt": request["attempt"], "state": state}
+        if reason:
+            evidence["preparation"]["reason"] = reason
+        self.readiness.write_text(json.dumps(evidence))
+
+    def owner_acts(self, choice=None):
+        """An Owner start, restart or stop: the supervisor publishes a new fence at once,
+        with the Owner's map choice then."""
+        self.owner = {"epoch": self.owner["epoch"] + 1, "choice": choice or self.owner["choice"]}
+        evidence = json.loads(self.readiness.read_text())
+        evidence["owner"] = dict(self.owner)
+        evidence.pop("preparation", None)                 # Lobby work is dropped
+        self.readiness.write_text(json.dumps(evidence))
+
+    def run_failed(self, invocation, request=None, reason="timeout"):
+        """A prepared run that never became ready: the game is failed, the attempt too."""
+        request = request or self.requests[-1]
+        self.server("failed", invocation, request["map"])
+        self.progress(request, "failed", reason)
+
+    def post(self, body):
+        return self.client.post("/api/lobby", json=body, headers={"Origin": "https://nzp.example"}).get_json()
+
+    def join(self, name, files="done"):
+        reply = self.post({"op": "join", "name": name, "report": {"files": files, "state": "gathering"}})
+        self.tokens[name] = reply["token"]
+        return reply["lobby"]
+
+    def say(self, name, op="checkin", files="done", **extra):
+        return self.post({"op": op, "token": self.tokens[name], "report": {"files": files, "state": "gathering"}, **extra})
+
+    def everyone_checks_in(self, seconds=0.0):
+        self.clock.now += seconds
+        return {name: self.say(name)["lobby"] for name in self.tokens}
+
+    def choose(self, name, map_name):
+        return self.say(name, "choose", map=map_name)
+
+    def roster(self, view):
+        return [(m["name"], m["host"], m["ready"], m["phase"]) for m in view["members"]]
+
+
+class LobbyMapChoiceEndpoint(MapLobbyFixture, unittest.TestCase):
+    """The Host picks the next map between Matches; the Countdown waits until the supervisor
+    confirms that map for the latest selection on the current server run."""
+
+    def test_the_host_chooses_a_catalogue_map_and_everyone_sees_it_preparing(self):
+        self.join("Alice"); self.join("Bob")
+        before = self.roster(self.say("Bob", "ready")["lobby"])
+        reply = self.choose("Alice", "4all")
+        self.assertIsNone(reply["error"])
+        self.assertEqual(len(self.requests), 1)
+        request = self.requests[0]
+        self.assertEqual((request["cmd"], request["map"]), ("prepare", "4all"))
+        self.assertRegex(request["selection"], r"^[0-9a-f]{16}$")
+        self.assertRegex(request["attempt"], r"^[0-9a-f]{16}$")
+        for name, view in self.everyone_checks_in().items():
+            self.assertEqual(view["selection"], {"map": "4all", "title": "F4ll", "state": "preparing"}, name)
+            self.assertEqual(self.roster(view), before)
+        self.assertEqual(len(self.requests), 1)       # check-ins don't send it again
+
+    def test_a_preparation_request_carries_the_owner_fence_it_was_decided_under(self):
+        self.join("Alice")
+        self.choose("Alice", "4all")
+        self.assertEqual(self.requests[-1]["owner"], 4)
+        self.assertNotIn("owner", self.say("Alice")["status"])          # the Lobby's own evidence
+
+    def test_only_the_host_chooses_and_the_host_sees_the_catalogue(self):
+        alice = self.join("Alice"); bob = self.join("Bob")
+        self.assertIsNone(bob.get("maps"))
+        host_view = self.say("Alice")["lobby"]
+        self.assertEqual({m["name"] for m in host_view["maps"]}, {"ndu", "4all", "fake"})
+        self.assertIn({"name": "4all", "title": "F4ll"}, host_view["maps"])
+        self.assertEqual(self.choose("Bob", "4all")["error"], "not_allowed")
+        self.assertEqual(self.requests, [])
+        self.assertIsNone(self.say("Bob")["lobby"]["selection"])
+
+    def test_only_maps_in_the_release_catalogue_can_be_chosen(self):
+        self.join("Alice")
+        for name in ("missing", "Bad Name", "../ndu", "4all\n", "", None, 4, ["4all"]):
+            reply = self.choose("Alice", name)
+            self.assertEqual(reply["error"], "unknown_map", name)
+            self.assertIsNone(reply["lobby"]["selection"])
+        self.assertEqual(self.requests, [])
+
+    def test_the_countdown_waits_for_the_selected_map_on_the_current_run(self):
+        self.join("Alice"); self.join("Bob")
+        self.choose("Alice", "4all")
+        request = self.requests[-1]
+        self.say("Alice", "ready")
+        before = self.roster(self.say("Bob", "ready")["lobby"])
+        not_yet = [
+            ("the old map on the old run", lambda: self.server("ready", "inv-1", "ndu")),
+            ("the server going down", lambda: self.server("stopping", "inv-1", "ndu")),
+            ("the new run still starting", lambda: self.server("starting", "inv-2", "4all")),
+            ("the new run on the old map", lambda: self.server("ready", "inv-2", "ndu")),
+            ("the right map, no selection", lambda: self.server("ready", "inv-2", "4all")),
+            ("the right map for another selection", lambda: self.server("ready", "inv-2", "4all", "0" * 16, request["attempt"])),
+            ("the right selection, another attempt", lambda: self.server("ready", "inv-2", "4all", request["selection"], "0" * 16)),
+            ("the selection's map, evidence of an old run", lambda: (self.prepared("inv-1"), self.state.update(InvocationID="inv-2"))),
+        ]
+        for label, publish in not_yet:
+            publish()
+            for name, view in self.everyone_checks_in(2).items():
+                self.assertIsNone(view["countdown"], f"{label} ({name})")
+                self.assertEqual((view["selection"] or {}).get("state"), "preparing", label)
+                self.assertEqual(self.roster(view), before, label)
+                self.assertIsNone(view["notice"], label)
+        self.prepared("inv-2")
+        started = self.everyone_checks_in(2)
+        for view in started.values():
+            self.assertEqual(view["countdown"], COUNTDOWN)       # a full Countdown, from confirmation
+            self.assertEqual(view["selection"]["state"], "ready")
+        released = self.everyone_checks_in(COUNTDOWN)
+        self.assertTrue(released["Alice"]["you"]["go"])
+        self.assertEqual(released["Bob"]["you"]["phase"], "line")
+        self.assertIsNone(released["Bob"]["selection"])           # used by this Match
+        self.assertEqual(len(self.requests), 1)
+
+    def test_a_start_acknowledgement_alone_never_starts_the_countdown(self):
+        self.join("Alice")
+        self.choose("Alice", "4all")
+        self.say("Alice", "ready")
+        view = self.everyone_checks_in(COUNTDOWN * 3)["Alice"]
+        self.assertIsNone(view["countdown"])
+        self.assertEqual(view["selection"]["state"], "preparing")
+        self.assertFalse(view["waiting_for_server"])
+
+    def test_the_map_already_running_is_reused_without_a_restart(self):
+        self.server("ready", "inv-1", "4all")
+        self.outcome = "reused"
+        self.join("Alice"); self.join("Bob")
+        self.say("Bob", "ready")
+        self.choose("Alice", "4all")
+        self.assertEqual(self.say("Alice", "ready")["lobby"]["countdown"], None)   # not confirmed yet
+        self.prepared("inv-1")                                    # the supervisor binds its running map
+        started = self.everyone_checks_in(1)["Bob"]
+        self.assertEqual(started["countdown"], COUNTDOWN)
+        self.assertEqual(started["selection"]["state"], "ready")
+        # A later, unrelated restart is not taken for one the Lobby asked for.
+        self.server("starting", "inv-2", "4all")
+        off = self.everyone_checks_in(1)["Bob"]
+        self.assertIsNone(off["countdown"])
+        self.assertIn("Countdown called off", off["notice"])
+
+    def test_host_start_now_waits_for_preparation(self):
+        self.join("Alice"); self.join("Bob")
+        self.choose("Alice", "4all")
+        self.server("starting", "inv-2", "4all")
+        self.everyone_checks_in(1)
+        reply = self.say("Alice", "start")
+        self.assertIsNone(reply["error"])
+        self.assertIsNone(reply["lobby"]["countdown"])
+        self.prepared("inv-2")
+        self.assertEqual(self.everyone_checks_in(1)["Bob"]["countdown"], COUNTDOWN)
+        released = self.everyone_checks_in(COUNTDOWN)
+        self.assertTrue(released["Alice"]["you"]["go"])
+        self.assertEqual(released["Bob"]["you"]["phase"], "gathering")
+
+    def test_a_choice_during_the_countdown_keeps_its_deadline_and_waits_when_it_passes(self):
+        self.join("Alice"); self.join("Bob"); self.join("Cara", files="downloading")
+        self.choose("Alice", "ndu")                             # settled on the map already running
+        self.prepared("inv-1")
+        for name in ("Alice", "Bob"):
+            self.say(name, "ready")
+        self.say("Cara", "ready", files="downloading")
+        started = self.everyone_checks_in(0)["Alice"]
+        self.assertEqual(started["countdown"], COUNTDOWN)
+        before = self.roster(started)
+        self.clock.now += 2
+        chosen = self.choose("Alice", "4all")["lobby"]
+        self.assertEqual(chosen["countdown"], COUNTDOWN - 2)     # the original deadline
+        self.assertEqual(chosen["selection"]["state"], "preparing")
+        self.server("stopping", "inv-1", "ndu")
+        self.clock.now += 1
+        self.say("Cara", files="downloading")
+        self.server("starting", "inv-2", "4all")
+        self.clock.now += 1
+        held = self.say("Cara", files="downloading")["lobby"]
+        self.assertEqual(held["countdown"], COUNTDOWN - 4)
+        self.clock.now += 2                                     # the deadline passes during preparation
+        for name in self.tokens:
+            waiting = self.say(name, files="downloading" if name == "Cara" else "done")["lobby"]
+            self.assertIsNone(waiting["countdown"])
+            self.assertEqual(waiting["selection"], {"map": "4all", "title": "F4ll", "state": "waiting"})
+            self.assertEqual(self.roster(waiting), before)
+            self.assertFalse(waiting["you"]["go"])
+            self.assertIsNone(waiting["notice"])
+        self.clock.now += 10
+        self.prepared("inv-2")
+        self.clock.now += 0.5
+        alice = self.say("Alice")["lobby"]
+        self.assertTrue(alice["you"]["go"])                       # first in the Join line, alone
+        self.assertEqual(alice["you"]["phase"], "connecting")
+        bob = self.say("Bob")["lobby"]
+        self.assertEqual(bob["you"]["phase"], "line")
+        cara = self.say("Cara", files="downloading")["lobby"]
+        self.assertTrue(cara["you"]["autojoin"])                 # joins by itself once the download finishes
+        self.assertEqual([m["host"] for m in alice["members"]], [True, False, False])
+
+    def test_a_refused_preparation_says_why_and_holds_the_start_without_a_new_ballot(self):
+        self.join("Alice"); self.join("Bob")
+        self.outcome = "start-limit-hit"
+        refused = self.choose("Alice", "4all")["lobby"]
+        self.assertEqual(refused["selection"], {"map": "4all", "title": "F4ll", "state": "start_limit"})  # Dispatch's start-limit message
+        self.say("Alice", "ready"); self.say("Bob", "ready")
+        for view in self.everyone_checks_in(COUNTDOWN).values():
+            self.assertIsNone(view["countdown"])
+            self.assertIsNone(view["ballot"])                    # the upcoming map stays settled
+            self.assertEqual(view["selection"]["state"], "start_limit")
+        self.assertEqual(len(self.requests), 1)
+        self.outcome = "reused"                                  # the Host picks again once a start is free
+        self.choose("Alice", "ndu")
+        self.prepared("inv-1")
+        self.assertEqual(self.everyone_checks_in(1)["Bob"]["countdown"], COUNTDOWN)
+
+    def test_a_start_limit_refusal_keeps_the_choice_and_holds_the_countdown(self):
+        self.join("Alice"); self.join("Bob")
+        self.say("Bob", "ready")
+        self.outcome = "start-limit-hit"
+        refused = self.choose("Alice", "4all")["lobby"]
+        self.assertEqual(refused["selection"], {"map": "4all", "title": "F4ll", "state": "start_limit"})
+        before = self.roster(self.say("Alice", "ready")["lobby"])
+        for name, view in self.everyone_checks_in(COUNTDOWN * 2).items():
+            self.assertIsNone(view["countdown"], name)              # never on the map still running
+            self.assertEqual(view["selection"]["state"], "start_limit", name)
+            self.assertEqual(self.roster(view), before, name)
+            self.assertFalse(view["you"]["go"], name)
+        self.assertEqual(len(self.requests), 1)                     # check-ins don't send it again
+
+    def test_a_failed_preparation_holds_the_join_line_and_keeps_everyone_in_place(self):
+        self.join("Alice"); self.join("Bob")
+        self.say("Bob", "ready")
+        self.choose("Alice", "4all")
+        before = self.roster(self.say("Alice", "start")["lobby"])
+        self.server("stopping", "inv-1", "ndu")
+        self.everyone_checks_in(1)
+        self.server("starting", "inv-2", "4all")
+        self.everyone_checks_in(1)
+        self.run_failed("inv-2")
+        for name, view in self.everyone_checks_in(COUNTDOWN * 2).items():
+            self.assertEqual(view["selection"], {"map": "4all", "title": "F4ll", "state": "failed"}, name)
+            self.assertIsNone(view["countdown"], name)
+            self.assertIsNone(view["notice"], name)                  # not an Owner stop or a crash
+            self.assertEqual(self.roster(view), before, name)
+            self.assertFalse(view["you"]["go"], name)
+        self.assertEqual(len(self.requests), 1)                     # no retry by itself
+
+    def test_the_host_retries_a_failed_map_and_a_still_valid_start_signal_is_honoured(self):
+        self.join("Alice"); self.join("Bob")
+        self.say("Bob", "ready")
+        self.choose("Alice", "4all")
+        before = self.roster(self.say("Alice", "start")["lobby"])
+        self.server("starting", "inv-2", "4all")
+        self.everyone_checks_in(1)
+        self.run_failed("inv-2")
+        failed = self.everyone_checks_in(1)
+        first = self.requests[-1]
+        self.assertEqual(self.say("Bob", "retry")["error"], "not_allowed")   # the Host's action only
+        self.assertEqual(len(self.requests), 1)
+        retried = self.say("Alice", "retry")
+        self.assertIsNone(retried["error"])
+        self.assertEqual(len(self.requests), 2)
+        again = self.requests[-1]
+        self.assertEqual((again["map"], again["selection"]), (first["map"], first["selection"]))
+        self.assertNotEqual(again["attempt"], first["attempt"])              # a distinguishable attempt
+        self.server("starting", "inv-3", "4all")
+        self.progress(again, "preparing")
+        for name, view in self.everyone_checks_in(1).items():
+            self.assertEqual(view["selection"]["state"], "preparing", name)
+            self.assertEqual(self.roster(view), before, name)
+        # The failed attempt's late success cannot complete the retry.
+        self.prepared("inv-3", first)
+        for name, view in self.everyone_checks_in(2).items():
+            self.assertIsNone(view["countdown"], name)
+            self.assertEqual(view["selection"]["state"], "preparing", name)
+        self.prepared("inv-3", again)
+        started = self.everyone_checks_in(1)
+        for name, view in started.items():
+            self.assertEqual(view["countdown"], COUNTDOWN, name)
+            self.assertEqual(view["selection"]["state"], "ready", name)
+            self.assertEqual(self.roster(view), before, name)
+        released = self.everyone_checks_in(COUNTDOWN)
+        self.assertTrue(released["Alice"]["you"]["go"])
+        self.assertEqual(released["Bob"]["you"]["phase"], "line")
+        self.assertEqual(len(self.requests), 2)
+
+    def test_retry_is_only_for_a_failed_choice(self):
+        self.join("Alice")
+        self.assertEqual(self.say("Alice", "retry")["error"], "not_allowed")     # nothing chosen
+        self.choose("Alice", "4all")
+        self.assertEqual(self.say("Alice", "retry")["error"], "not_allowed")     # still preparing
+        self.assertEqual(len(self.requests), 1)
+
+    def test_the_latest_choice_wins_even_from_a_to_b_to_a(self):
+        self.join("Alice"); self.join("Bob")
+        self.choose("Alice", "4all")
+        first = self.requests[-1]
+        superseded = self.choose("Alice", "fake")["lobby"]
+        self.assertEqual(superseded["selection"], {"map": "fake", "title": "fake", "state": "preparing"})
+        second = self.requests[-1]
+        latest = self.choose("Alice", "4all")["lobby"]
+        third = self.requests[-1]
+        self.assertEqual(len({first["selection"], second["selection"], third["selection"]}), 3)
+        self.assertEqual(latest["selection"], {"map": "4all", "title": "F4ll", "state": "preparing"})
+        self.say("Bob", "ready")
+        before = self.roster(self.say("Alice", "ready")["lobby"])
+        stale = [
+            ("the first choice of the same map ready", lambda: self.prepared("inv-3", first)),
+            ("the second choice ready", lambda: self.prepared("inv-3", second)),
+            ("the second choice failing", lambda: self.run_failed("inv-3", second)),
+            ("the first choice failing", lambda: self.run_failed("inv-3", first, "start-limit-hit")),
+        ]
+        for label, publish in stale:
+            publish()
+            for name, view in self.everyone_checks_in(2).items():
+                self.assertIsNone(view["countdown"], f"{label} ({name})")
+                self.assertEqual(view["selection"], {"map": "4all", "title": "F4ll", "state": "preparing"}, label)
+                self.assertEqual(self.roster(view), before, label)
+                self.assertIsNone(view["notice"], label)
+        self.prepared("inv-4", third)            # the latest choice's own run, after the stale ones
+        for name, view in self.everyone_checks_in(1).items():
+            self.assertEqual(view["countdown"], COUNTDOWN, name)
+            self.assertEqual(view["selection"], {"map": "4all", "title": "F4ll", "state": "ready"}, name)
+            self.assertIsNone(view["ballot"], name)          # the settled map is kept: no fresh ballot
+            self.assertEqual(self.roster(view), before, name)
+        self.assertEqual(len(self.requests), 3)
+
+    def test_a_superseding_choice_after_the_deadline_shows_waiting_for_the_latest_map(self):
+        self.join("Alice"); self.join("Bob")
+        self.choose("Alice", "ndu")                             # settled on the map already running
+        self.prepared("inv-1")
+        self.say("Bob", "ready")
+        started = self.say("Alice", "ready")["lobby"]
+        self.assertEqual(started["countdown"], COUNTDOWN)
+        self.clock.now += COUNTDOWN - 1
+        self.choose("Alice", "4all")
+        self.clock.now += 2                                   # the deadline passes during preparation
+        self.assertEqual(self.say("Bob")["lobby"]["selection"]["state"], "waiting")
+        superseded = self.choose("Alice", "fake")["lobby"]
+        self.assertEqual(superseded["selection"], {"map": "fake", "title": "fake", "state": "waiting"})
+        # The superseded choice's run fails late: the supervisor is already on the latest.
+        self.server("failed", "inv-2", "4all")
+        self.progress(self.requests[-1], "preparing")
+        view = self.everyone_checks_in(1)["Bob"]
+        self.assertEqual(view["selection"], {"map": "fake", "title": "fake", "state": "waiting"})
+        self.prepared("inv-3")
+        alice = self.everyone_checks_in(0.5)["Alice"]
+        self.assertTrue(alice["you"]["go"])                   # admitted without another Countdown
+
+    def test_the_host_chooses_another_map_after_a_failure(self):
+        self.join("Alice"); self.join("Bob")
+        self.choose("Alice", "4all")
+        self.say("Bob", "ready")
+        before = self.roster(self.say("Alice", "ready")["lobby"])
+        self.server("starting", "inv-2", "4all")
+        self.everyone_checks_in(1)
+        self.run_failed("inv-2")
+        self.assertEqual(self.everyone_checks_in(1)["Bob"]["selection"]["state"], "failed")
+        other = self.choose("Alice", "fake")
+        self.assertIsNone(other["error"])
+        self.assertEqual(other["lobby"]["selection"], {"map": "fake", "title": "fake", "state": "preparing"})
+        self.assertEqual(self.requests[-1]["map"], "fake")
+        self.server("starting", "inv-3", "fake")
+        self.progress(self.requests[-1], "preparing")
+        held = self.everyone_checks_in(1)
+        for name, view in held.items():
+            self.assertEqual(view["selection"]["state"], "preparing", name)
+            self.assertEqual(self.roster(view), before, name)
+        self.prepared("inv-3")
+        for name, view in self.everyone_checks_in(1).items():
+            self.assertEqual(view["countdown"], COUNTDOWN, name)
+            self.assertEqual(self.roster(view), before, name)
+
+    def test_after_a_start_limit_the_host_changes_the_choice_and_retries_it(self):
+        self.join("Alice"); self.join("Bob")
+        self.choose("Alice", "ndu")                             # settled on the map already running
+        self.prepared("inv-1")
+        self.say("Bob", "ready")
+        before = self.roster(self.say("Alice", "ready")["lobby"])
+        self.clock.now += 1
+        self.outcome = "start-limit-hit"
+        self.choose("Alice", "4all")                 # during the Countdown: its deadline is kept
+        changed = self.choose("Alice", "fake")["lobby"]
+        self.assertEqual(changed["selection"], {"map": "fake", "title": "fake", "state": "start_limit"})
+        self.assertIsNone(changed["countdown"])
+        for name, view in self.everyone_checks_in(COUNTDOWN).items():
+            self.assertEqual(view["selection"]["state"], "start_limit", name)
+            self.assertEqual(self.roster(view), before, name)
+            self.assertFalse(view["you"]["go"], name)
+        self.outcome = "preparing"                   # a start is available again
+        self.assertIsNone(self.say("Alice", "retry")["error"])
+        latest = self.requests[-1]
+        self.assertEqual(latest["map"], "fake")
+        self.assertEqual(self.say("Bob")["lobby"]["selection"]["state"], "waiting")   # the deadline has passed
+        self.prepared("inv-2", latest)
+        alice = self.everyone_checks_in(0.5)["Alice"]
+        self.assertTrue(alice["you"]["go"])         # the still-valid start signal is honoured
+        self.assertEqual(self.roster(self.say("Bob")["lobby"])[0][:2], ("Alice", True))
+        self.assertEqual(len(self.requests), 4)     # settling, two refused choices, the retry
+
+    def test_a_start_limit_found_while_waiting_for_an_empty_server_is_published_and_shown(self):
+        self.join("Alice")
+        self.choose("Alice", "4all")
+        self.progress(self.requests[-1], "waiting")
+        self.assertEqual(self.say("Alice")["lobby"]["selection"]["state"], "preparing")
+        self.progress(self.requests[-1], "failed", "start-limit-hit")     # the old map keeps running
+        view = self.say("Alice", "ready")["lobby"]
+        self.assertEqual(view["selection"]["state"], "start_limit")
+        self.assertIsNone(view["countdown"])
+        self.assertNotIn("preparation", self.say("Alice")["status"])      # the Lobby's own evidence
+
+    def test_an_unanswered_preparation_is_not_a_failure_and_its_later_confirmation_starts_the_countdown(self):
+        # The supervisor is still stopping the previous game: the reply to the next
+        # selection times out, but the selection is taken up and confirmed later.
+        self.join("Alice"); self.join("Bob")
+        self.say("Bob", "ready")
+        self.outcome = "no-reply"
+        chosen = self.choose("Alice", "4all")
+        self.assertIsNone(chosen["error"])
+        self.assertEqual(chosen["lobby"]["selection"], {"map": "4all", "title": "F4ll", "state": "preparing"})
+        before = self.roster(self.say("Alice", "ready")["lobby"])
+        request = self.requests[-1]
+        self.server("stopping", "inv-1", "ndu")
+        self.progress(request, "preparing")
+        for name, view in self.everyone_checks_in(1).items():
+            self.assertEqual(view["selection"]["state"], "preparing", name)
+            self.assertIsNone(view["countdown"], name)
+            self.assertIsNone(view["notice"], name)                  # the restart the Lobby asked for
+        self.server("starting", "inv-2", "4all")
+        self.progress(request, "preparing")
+        self.everyone_checks_in(1)
+        self.prepared("inv-2")
+        for name, view in self.everyone_checks_in(1).items():
+            self.assertEqual(view["selection"]["state"], "ready", name)
+            self.assertEqual(view["countdown"], COUNTDOWN, name)
+            self.assertEqual(self.roster(view), before, name)
+        released = self.everyone_checks_in(COUNTDOWN)
+        self.assertTrue(released["Alice"]["you"]["go"])
+        self.assertEqual(released["Bob"]["you"]["phase"], "line")
+        self.assertEqual(len(self.requests), 1)                      # taken up: never asked again
+
+    def test_an_unanswered_preparation_the_supervisor_never_took_up_is_asked_again(self):
+        self.join("Alice")
+        self.outcome = "no-reply"                 # the supervisor's socket is not answering
+        self.choose("Alice", "4all")
+        first = self.requests[-1]
+        for seconds in (5, 14):                   # still waiting at 5 and 19 seconds
+            view = self.everyone_checks_in(seconds)["Alice"]
+            self.assertEqual(view["selection"]["state"], "preparing")
+            self.assertEqual(self.requests, [first])
+        self.everyone_checks_in(1)
+        self.assertEqual(self.requests, [first, first])       # the same selection and attempt
+        for seconds in (10, 9):                   # another timeout starts a fresh wait
+            self.everyone_checks_in(seconds)
+            self.assertEqual(len(self.requests), 2)
+        self.outcome = "not_running"              # it answers again: the game is stopped
+        view = self.everyone_checks_in(1)["Alice"]
+        self.assertEqual(self.requests, [first, first, first])
+        self.assertEqual(view["selection"]["state"], "failed")
+        self.everyone_checks_in(10)
+        self.everyone_checks_in(10)
+        self.assertEqual(len(self.requests), 3)               # answered: never again
+
+    def test_published_preparation_or_run_keeps_an_unanswered_request_from_being_resent(self):
+        self.join("Alice")
+        self.outcome = "no-reply"
+        self.choose("Alice", "4all")
+        request = self.requests[-1]
+        self.progress(request, "waiting")
+        for _ in range(2):
+            self.everyone_checks_in(10)
+        self.assertEqual(self.requests, [request])
+        self.prepared("inv-2", request)            # only the run now names this attempt
+        for _ in range(2):
+            self.everyone_checks_in(10)
+        self.assertEqual(self.requests, [request])
+
+    def test_resending_waits_twenty_seconds_after_the_last_matching_progress(self):
+        self.join("Alice")
+        self.outcome = "no-reply"
+        self.choose("Alice", "4all")
+        request = self.requests[-1]
+        self.server("ready", "inv-1", players=["Zed"])  # waiting for the old game to empty
+        self.progress(request, "waiting")
+        self.everyone_checks_in(10)
+        self.server("ready", "inv-1")
+        self.progress(dict(request, attempt="0" * 16), "waiting")
+        self.everyone_checks_in(10)
+        self.everyone_checks_in(9)
+        self.assertEqual(self.requests, [request])
+        self.everyone_checks_in(1)
+        self.assertEqual(self.requests, [request, request])
+
+    def test_a_recorded_failure_holds_the_countdown_even_if_that_attempt_is_confirmed_later(self):
+        # The view holds the Join line while a failure is shown; the rules must agree, or
+        # players would be released under "Couldn't prepare".
+        self.join("Alice"); self.join("Bob")
+        self.say("Bob", "ready")
+        self.choose("Alice", "4all")
+        request = self.requests[-1]
+        before = self.roster(self.say("Alice", "ready")["lobby"])
+        self.progress(request, "failed", "timeout")
+        self.everyone_checks_in(1)
+        self.prepared("inv-2", request)                       # a late run for the failed attempt
+        for seconds in (1, COUNTDOWN, COUNTDOWN):
+            for name, view in self.everyone_checks_in(seconds).items():
+                self.assertEqual(view["selection"]["state"], "failed", name)
+                self.assertIsNone(view["countdown"], name)
+                self.assertEqual(self.roster(view), before, name)
+                self.assertFalse(view["you"]["go"], name)
+        self.assertIsNone(self.say("Alice", "retry")["error"])     # the Host's retry is the way on
+        self.prepared("inv-3", self.requests[-1])
+        self.assertEqual(self.everyone_checks_in(1)["Bob"]["selection"]["state"], "ready")
+
+    def test_malformed_preparation_progress_is_ignored(self):
+        self.join("Alice")
+        self.choose("Alice", "4all")
+        request = self.requests[-1]
+        failed = {"map": request["map"], "selection": request["selection"], "attempt": request["attempt"], "state": "failed"}
+        bad = [
+            {**failed, "state": "exploded"}, {**failed, "attempt": request["attempt"].upper()},
+            {**failed, "selection": None}, {**failed, "map": "../4all"}, "failed", ["failed"],
+        ]
+        for progress in bad:
+            evidence = json.loads(self.readiness.read_text())
+            evidence["preparation"] = progress
+            self.readiness.write_text(json.dumps(evidence))
+            view = self.say("Alice")["lobby"]
+            self.assertEqual(view["selection"]["state"], "preparing", progress)
+
+
+
+class LobbyOwnerPrecedenceEndpoint(MapLobbyFixture, unittest.TestCase):
+    """Owner start, restart, stop and map choice win over outstanding Lobby work: ballots,
+    staged picks, preparation in flight and its late results."""
+
+    def failed_preparation(self):
+        """Bob is Ready, the Host chose 4all and pressed Start now, and 4all failed to prepare."""
+        self.join("Alice"); self.join("Bob")
+        self.say("Bob", "ready")
+        self.choose("Alice", "4all")
+        before = self.roster(self.say("Alice", "start")["lobby"])
+        self.server("starting", "inv-2", "4all")
+        self.everyone_checks_in(1)
+        self.run_failed("inv-2")
+        self.assertEqual(self.everyone_checks_in(1)["Bob"]["selection"]["state"], "failed")
+        return before
+
+    def test_an_owner_start_after_a_failed_preparation_drops_the_failed_choice_and_start(self):
+        before = self.failed_preparation()
+        self.owner_acts()                                  # the Owner presses Start
+        self.server("starting", "inv-3", "ndu")
+        for name, view in self.everyone_checks_in(1).items():
+            self.assertIsNone(view["selection"], name)
+            self.assertIsNone(view["countdown"], name)
+            self.assertEqual(self.roster(view), before, name)
+        self.assertEqual(self.say("Alice", "retry")["error"], "not_allowed")   # nothing left to retry
+        self.say("Bob", "unready")
+        self.server("ready", "inv-3", "ndu")
+        for name, view in self.everyone_checks_in(1).items():
+            self.assertIsNone(view["countdown"], name)        # the Host's Start now was called off
+            self.assertIsNone(view["ballot"], name)
+            self.assertIsNone(view["selection"], name)
+        self.assertEqual(len(self.requests), 1)
+
+    def test_an_owner_stop_calls_off_the_countdown_and_preparation_and_only_an_owner_start_resumes(self):
+        self.join("Alice"); self.join("Bob")
+        self.choose("Alice", "ndu")                               # settled on the running map
+        self.prepared("inv-1")
+        self.say("Bob", "ready")
+        before = self.roster(self.say("Alice", "ready")["lobby"])
+        self.assertIsNotNone(self.everyone_checks_in(1)["Bob"]["countdown"])
+        self.choose("Alice", "4all")                              # preparation in flight
+        sent = len(self.requests)
+        self.owner_acts()                                         # the Owner presses Stop
+        self.server("stopping", "inv-1", "ndu")
+        for name, view in self.everyone_checks_in(1).items():
+            self.assertIsNone(view["countdown"], name)
+            self.assertIsNone(view["selection"], name)
+            self.assertIn("Countdown called off", view["notice"], name)
+            self.assertEqual(self.roster(view), before, name)
+        self.server("stopped", "inv-1", "ndu")
+        self.assertEqual(self.choose("Alice", "fake")["lobby"]["selection"], None)
+        self.assertEqual(self.say("Alice", "start")["error"], "not_allowed")
+        for name, view in self.everyone_checks_in(BALLOT + COUNTDOWN).items():
+            self.assertIsNone(view["ballot"], name)
+            self.assertIsNone(view["selection"], name)
+            self.assertFalse(view["you"]["go"], name)
+        self.assertEqual(len(self.requests), sent)                # nothing asks the supervisor to start it
+        self.owner_acts()                                         # the Owner presses Start
+        self.server("ready", "inv-2", "ndu")
+        again = self.everyone_checks_in(1)["Bob"]                 # everyone still Ready: a fresh ballot
+        self.assertIsNotNone(again["ballot"])
+        self.assertIsNone(again["selection"])
+
+    def test_an_owner_map_choice_supersedes_preparation_and_its_late_results(self):
+        self.join("Alice"); self.join("Bob")
+        self.choose("Alice", "4all")
+        hosts = self.requests[-1]
+        self.say("Bob", "ready")
+        before = self.roster(self.say("Alice", "ready")["lobby"])
+        self.owner_acts("fake")                                 # the Owner picks fake: an immediate restart
+        self.server("starting", "inv-2", "fake")
+        self.progress(hosts, "preparing")                       # late progress of the Host's request
+        for name, view in self.everyone_checks_in(1).items():
+            self.assertIsNone(view["selection"], name)
+            self.assertIsNone(view["countdown"], name)
+        self.server("ready", "inv-2", "fake")
+        self.progress(hosts, "failed", "timeout")                # ... and its late failure
+        for name, view in self.everyone_checks_in(1).items():
+            self.assertEqual(view["selection"], {"map": "fake", "title": "fake", "state": "ready"}, name)
+            self.assertEqual(view["countdown"], COUNTDOWN, name)      # everyone is still Ready
+            self.assertIsNone(view["ballot"], name)
+            self.assertEqual(self.roster(view), before, name)
+        self.assertEqual(self.say("Alice", "retry")["error"], "not_allowed")
+        self.assertEqual(self.requests, [hosts])
+        self.owner_acts()                                       # an Owner Restart that keeps fake
+        self.server("ready", "inv-3", "fake")
+        again = self.everyone_checks_in(1)["Bob"]
+        self.assertIsNone(again["selection"])                   # nothing newly chosen by the Owner:
+        self.assertIsNotNone(again["ballot"])                   # the Lobby votes again
+
+    def test_an_owner_action_seen_before_the_game_changes_still_closes_the_ballot(self):
+        self.join("Alice"); self.join("Bob")
+        self.say("Alice", "ready")
+        opened = self.say("Bob", "ready")["lobby"]
+        self.assertIsNotNone(opened["ballot"])
+        self.owner_acts()                         # the fence is published before the game stops
+        for seconds in (1, BALLOT):
+            for name, view in self.everyone_checks_in(seconds).items():
+                self.assertIsNone(view["ballot"], (name, seconds))
+                self.assertIsNone(view["selection"], (name, seconds))
+        self.assertEqual(self.requests, [])       # the called-off ballot settles nothing
+
+    def test_a_malformed_owner_fence_is_ignored(self):
+        self.join("Alice"); self.join("Bob")
+        self.say("Alice", "ready")
+        self.assertIsNotNone(self.say("Bob", "ready")["lobby"]["ballot"])
+        for bad in ({"epoch": "5", "choice": "ndu"}, {"epoch": True, "choice": "ndu"}, {"epoch": -1, "choice": "ndu"},
+                    {"epoch": 5, "choice": "../ndu"}, {"epoch": 5.0, "choice": "ndu"}, {"epoch": 2 ** 60, "choice": "ndu"},
+                    "5", [5], None):
+            evidence = json.loads(self.readiness.read_text())
+            evidence["owner"] = bad
+            self.readiness.write_text(json.dumps(evidence))
+            self.assertIsNotNone(self.say("Alice")["lobby"]["ballot"], bad)    # not taken for an Owner action
+        self.choose("Alice", "4all")
+        self.assertEqual(self.requests[-1]["owner"], 4)                       # the last valid fence
+
+    def test_a_request_decided_before_an_owner_action_is_not_shown_as_a_failure(self):
+        self.join("Alice"); self.join("Bob")
+        self.outcome = "owner_action"           # the supervisor fenced it: the Owner acted first
+        refused = self.choose("Alice", "4all")["lobby"]
+        self.assertEqual(refused["selection"]["state"], "preparing")
+        self.assertEqual(self.say("Alice", "retry")["error"], "not_allowed")
+        self.owner_acts("4all")                 # ... the Owner chose 4all and restarted
+        self.server("ready", "inv-2", "4all")
+        view = self.everyone_checks_in(1)["Bob"]
+        self.assertNotEqual((view["selection"] or {}).get("state"), "failed")
+
+
+class LobbyBallotEndpoint(MapLobbyFixture, unittest.TestCase):
+    """A start signal on an unsettled upcoming map opens a seven-second, two-map ballot that
+    every gathering player can vote in; the server owns its deadline and result."""
+
+    def ballot(self, view):
+        ballot = view["ballot"]
+        return ballot and [(c["map"], c["title"]) for c in ballot["candidates"]]
+
+    def test_everyone_ready_opens_a_ballot_of_two_distinct_catalogue_maps(self):
+        self.picks.pairs.append(("fake", "4all"))
+        self.join("Alice"); self.join("Bob")
+        self.say("Alice", "ready")
+        before = self.roster(self.say("Bob", "ready")["lobby"])
+        for name, view in self.everyone_checks_in().items():
+            self.assertEqual(self.ballot(view), [("fake", "fake"), ("4all", "F4ll")], name)
+            self.assertEqual(view["ballot"]["left"], BALLOT, name)
+            self.assertEqual(view["ballot"]["total"], BALLOT, name)
+            self.assertIsNone(view["countdown"], name)
+            self.assertIsNone(view["selection"], name)
+            self.assertEqual(self.roster(view), before, name)
+        self.assertEqual(self.requests, [])
+
+
+    def open_ballot(self, *names, ready=None):
+        """Everyone named joins and those in ready (default all) mark Ready. That opens the
+        ballot when everyone is Ready; otherwise the Host (the first name) presses Start now."""
+        for name in names:
+            self.join(name)
+        for name in names if ready is None else ready:
+            self.say(name, "ready")
+        view = self.say(names[0], "checkin" if ready is None else "start")["lobby"]
+        self.assertIsNotNone(view["ballot"])
+        return view["ballot"]["id"]
+
+    def vote(self, name, map_name, ballot):
+        return self.say(name, "vote", map=map_name, ballot=ballot)
+
+    def votes(self, view):
+        return {c["map"]: c["votes"] for c in view["ballot"]["candidates"]}
+
+    def test_every_gathering_player_has_one_changeable_vote_ready_or_not(self):
+        self.picks.pairs.append(("ndu", "4all"))
+        ballot = self.open_ballot("Alice", "Bob", "Cara", ready=["Bob"])     # the Host's Start now
+        self.assertIsNone(self.vote("Cara", "4all", ballot)["error"])          # not Ready, still votes
+        self.assertIsNone(self.vote("Alice", "ndu", ballot)["error"])
+        self.assertIsNone(self.vote("Bob", "ndu", ballot)["error"])
+        self.assertIsNone(self.vote("Bob", "4all", ballot)["error"])           # changed, not added
+        self.assertIsNone(self.vote("Bob", "4all", ballot)["error"])           # the same again counts once
+        views = self.everyone_checks_in(1)
+        for name, view in views.items():
+            self.assertEqual(self.votes(view), {"ndu": 1, "4all": 2}, name)
+        self.assertEqual([views[n]["you"]["vote"] for n in ("Alice", "Bob", "Cara")], ["ndu", "4all", "4all"])
+
+    def test_votes_outside_the_current_ballot_or_its_candidates_are_rejected(self):
+        self.join("Alice")
+        self.assertEqual(self.vote("Alice", "ndu", "0" * 16)["error"], "ballot_closed")   # none open yet
+        self.picks.pairs.append(("ndu", "4all"))
+        self.say("Alice", "ready")
+        ballot = self.say("Alice")["lobby"]["ballot"]["id"]
+        refused = [
+            ("ndu", "0" * 16, "ballot_closed"), ("ndu", None, "ballot_closed"), ("ndu", ["x"], "ballot_closed"),
+            ("fake", ballot, "unknown_map"),          # in the catalogue, not on this ballot
+            ("missing", ballot, "unknown_map"), (None, ballot, "unknown_map"), (["ndu"], ballot, "unknown_map"),
+        ]
+        for map_name, ballot_id, code in refused:
+            self.assertEqual(self.vote("Alice", map_name, ballot_id)["error"], code, (map_name, ballot_id))
+        view = self.say("Alice")["lobby"]
+        self.assertEqual(self.votes(view), {"ndu": 0, "4all": 0})
+        self.assertIsNone(view["you"]["vote"])
+        self.clock.now += BALLOT
+        self.assertEqual(self.vote("Alice", "4all", ballot)["error"], "ballot_closed")   # past its deadline
+
+    def test_the_ballot_closes_after_its_original_seven_seconds_and_the_most_votes_win(self):
+        self.picks.pairs.append(("ndu", "4all"))
+        ballot = self.open_ballot("Alice", "Bob", "Cara")
+        before = self.roster(self.say("Alice")["lobby"])
+        self.vote("Alice", "ndu", ballot)
+        self.clock.now += 2
+        self.vote("Bob", "4all", ballot)
+        self.clock.now += 2
+        self.vote("Cara", "4all", ballot)
+        self.say("Bob", "unready"); self.say("Bob", "ready")        # Ready changes keep the deadline
+        self.join("Dan"); self.say("Dan", "ready")                   # so does a newcomer
+        self.vote("Alice", "4all", ballot); self.vote("Alice", "ndu", ballot)
+        self.clock.now += BALLOT - 4 - 0.1
+        for view in self.everyone_checks_in().values():
+            self.assertEqual(view["ballot"]["left"], 0.1)
+            self.assertIsNone(view["selection"])
+        self.assertEqual(self.requests, [])
+        closed = self.everyone_checks_in(0.1)
+        for name, view in closed.items():
+            self.assertIsNone(view["ballot"], name)
+            self.assertEqual(view["selection"], {"map": "4all", "title": "F4ll", "state": "preparing"}, name)
+            self.assertIsNone(view["countdown"], name)
+            self.assertEqual(self.roster(view)[:3], [(n, h, True, "gathering") for n, h, _, _ in before], name)
+        self.assertEqual(self.picks.tied, [])                       # a clear win needs no random pick
+        self.assertEqual([(r["cmd"], r["map"]) for r in self.requests], [("prepare", "4all")])
+        self.prepared("inv-2")
+        self.assertEqual(self.everyone_checks_in(1)["Alice"]["countdown"], COUNTDOWN)
+        released = self.everyone_checks_in(COUNTDOWN)
+        self.assertTrue(released["Alice"]["you"]["go"])
+        self.assertEqual([released[n]["you"]["phase"] for n in ("Bob", "Cara", "Dan")], ["line", "line", "line"])
+        for view in released.values():                              # the next Match chooses afresh
+            self.assertIsNone(view["selection"])
+            self.assertIsNone(view["ballot"])
+
+    def test_a_tie_including_no_votes_picks_a_candidate_at_random(self):
+        for votes, pick in (({}, "4all"), ({}, "ndu"), ({"Alice": "ndu", "Bob": "4all"}, "4all")):
+            with self.subTest(votes=votes, pick=pick):
+                self.setUp()
+                self.picks.pairs.append(("ndu", "4all"))
+                self.picks.ties.append(pick)
+                ballot = self.open_ballot("Alice", "Bob")
+                for name, map_name in votes.items():
+                    self.vote(name, map_name, ballot)
+                view = self.everyone_checks_in(BALLOT)["Bob"]
+                self.assertEqual(self.picks.tied, [["ndu", "4all"]])
+                self.assertEqual(view["selection"]["map"], pick)
+                self.assertEqual(self.requests[-1]["map"], pick)
+                self.tearDown()
+
+
+    def test_a_late_arrival_votes_in_the_time_left(self):
+        self.picks.pairs.append(("ndu", "4all"))
+        ballot = self.open_ballot("Alice", "Bob")
+        self.vote("Alice", "ndu", ballot)
+        self.clock.now += 5
+        arrived = self.join("Dan")
+        self.assertEqual(arrived["ballot"]["id"], ballot)
+        self.assertEqual(arrived["ballot"]["left"], BALLOT - 5)
+        self.assertIsNone(self.vote("Dan", "4all", ballot)["error"])
+        self.assertIsNone(self.vote("Bob", "4all", ballot)["error"])
+        self.assertEqual(self.everyone_checks_in(2)["Dan"]["selection"]["map"], "4all")
+
+    def test_a_departed_players_vote_is_removed(self):
+        self.picks.pairs.append(("ndu", "4all"))
+        ballot = self.open_ballot("Alice", "Bob", "Cara")
+        self.vote("Cara", "4all", ballot)                   # then Cara's tab is gone
+        self.vote("Alice", "ndu", ballot)
+        self.clock.now += 6
+        self.say("Alice"); self.say("Bob")
+        # No check-in reaches the Lobby again until Cara has been silent for longer than DROP_AFTER.
+        self.clock.now += DROP_AFTER - 6 + 0.5
+        view = self.say("Bob")["lobby"]
+        self.assertEqual([m["name"] for m in view["members"]], ["Alice", "Bob"])
+        self.assertEqual(view["selection"]["map"], "ndu")   # 1-0, not a 1-1 tie
+        self.assertEqual(self.picks.tied, [])
+
+
+    def test_turning_ready_off_finishes_the_ballot_and_a_later_start_signal_reuses_the_winner(self):
+        self.picks.pairs.append(("ndu", "4all"))
+        ballot = self.open_ballot("Alice", "Bob")
+        self.vote("Bob", "4all", ballot)
+        self.clock.now += 2
+        paused = self.say("Bob", "unready")["lobby"]
+        self.assertEqual(paused["ballot"]["id"], ballot)             # voting goes on
+        self.assertEqual(paused["ballot"]["left"], BALLOT - 2)
+        closed = self.everyone_checks_in(BALLOT - 2)["Alice"]
+        self.assertIsNone(closed["ballot"])
+        self.assertEqual(closed["selection"]["map"], "4all")         # the winner is prepared anyway
+        self.assertEqual([r["map"] for r in self.requests], ["4all"])
+        self.prepared("inv-2")
+        idle = self.everyone_checks_in(COUNTDOWN)["Alice"]
+        self.assertIsNone(idle["countdown"])                         # no start signal, no Countdown
+        self.assertEqual(idle["selection"]["state"], "ready")
+        again = self.say("Bob", "ready")["lobby"]                    # a fresh start signal
+        self.assertIsNone(again["ballot"])
+        self.assertEqual(again["countdown"], COUNTDOWN)
+        self.assertEqual(again["selection"]["map"], "4all")
+        self.assertEqual(self.picks.pairs, [])
+        self.assertEqual(len(self.requests), 1)
+
+    def test_turning_ready_off_cancels_the_start_and_keeps_the_selected_map(self):
+        self.picks.pairs.append(("ndu", "4all"))
+        ballot = self.open_ballot("Alice", "Bob")
+        self.vote("Alice", "4all", ballot)
+        self.everyone_checks_in(BALLOT)
+        self.prepared("inv-2")
+        self.assertEqual(self.everyone_checks_in(1)["Bob"]["countdown"], COUNTDOWN)
+        stopped = self.say("Bob", "unready")["lobby"]
+        self.assertIsNone(stopped["countdown"])
+        self.assertIsNone(stopped["ballot"])
+        self.assertEqual(stopped["selection"], {"map": "4all", "title": "F4ll", "state": "ready"})
+        self.assertEqual(self.say("Alice", "start")["lobby"]["countdown"], COUNTDOWN)   # Start now reuses it too
+        self.assertEqual(len(self.requests), 1)
+
+
+    def release_maps(self, *names):
+        """Replace the Release's catalogue with just these maps (none: no readable catalogue)."""
+        pk3 = Path(self.app.config["MAPS_PK3"])
+        pk3.unlink()
+        if names:
+            with zipfile.ZipFile(pk3, "w") as archive:
+                for name in names:
+                    archive.writestr(f"maps/{name}.bsp", b"bsp")
+
+    def test_a_single_eligible_map_is_selected_without_a_ballot(self):
+        self.release_maps("4all")
+        self.join("Alice"); self.join("Bob")
+        self.say("Alice", "ready")
+        view = self.say("Bob", "ready")["lobby"]
+        self.assertIsNone(view["ballot"])
+        self.assertEqual(view["selection"], {"map": "4all", "title": "4all", "state": "preparing"})
+        self.assertEqual([r["map"] for r in self.requests], ["4all"])
+        self.prepared("inv-2")
+        self.assertEqual(self.everyone_checks_in(1)["Alice"]["countdown"], COUNTDOWN)
+
+    def test_no_eligible_map_explains_why_the_match_cannot_start(self):
+        self.release_maps()
+        self.join("Alice"); self.join("Bob")
+        self.say("Bob", "ready")
+        for start in ("start", "ready"):
+            self.say("Alice", start)
+            for name, view in self.everyone_checks_in(COUNTDOWN + BALLOT).items():
+                self.assertIsNone(view["ballot"], name)
+                self.assertIsNone(view["selection"], name)
+                self.assertIsNone(view["countdown"], name)
+                self.assertEqual(view["notice"], NO_MAP, name)
+                self.assertEqual([m["phase"] for m in view["members"]], ["gathering", "gathering"], name)
+        self.assertEqual(self.requests, [])
+        self.assertIsNone(self.say("Bob", "unready")["lobby"]["notice"])   # nothing is starting
+
+
+    def test_a_host_choice_before_voting_settles_the_map(self):
+        self.join("Alice"); self.join("Bob")
+        self.choose("Alice", "fake")
+        self.say("Alice", "ready")
+        view = self.say("Bob", "ready")["lobby"]
+        self.assertIsNone(view["ballot"])
+        self.assertEqual(view["selection"]["map"], "fake")
+        self.assertEqual([r["map"] for r in self.requests], ["fake"])
+
+    def test_a_host_choice_during_voting_closes_the_ballot_at_once(self):
+        self.picks.pairs.append(("ndu", "4all"))
+        ballot = self.open_ballot("Alice", "Bob")
+        self.vote("Bob", "4all", ballot)
+        self.clock.now += 2
+        chosen = self.choose("Alice", "fake")["lobby"]             # not even a candidate
+        self.assertIsNone(chosen["ballot"])
+        self.assertEqual(chosen["selection"], {"map": "fake", "title": "fake", "state": "preparing"})
+        self.assertEqual(self.vote("Bob", "ndu", ballot)["error"], "ballot_closed")
+        self.clock.now += BALLOT
+        self.assertEqual(self.say("Bob")["lobby"]["selection"]["map"], "fake")   # no late result
+        self.assertEqual([r["map"] for r in self.requests], ["fake"])
+        self.assertEqual(self.picks.tied, [])
+
+    def test_a_host_choice_after_voting_replaces_the_winner(self):
+        self.picks.pairs.append(("ndu", "4all"))
+        ballot = self.open_ballot("Alice", "Bob")
+        self.vote("Bob", "4all", ballot)
+        self.everyone_checks_in(BALLOT)
+        replaced = self.choose("Alice", "ndu")["lobby"]
+        self.assertEqual(replaced["selection"]["map"], "ndu")
+        self.assertIsNone(replaced["ballot"])
+        self.assertEqual([r["map"] for r in self.requests], ["4all", "ndu"])
+        self.prepared("inv-3")
+        self.assertEqual(self.everyone_checks_in(1)["Bob"]["countdown"], COUNTDOWN)
+
+
+    def test_candidates_carry_their_picture_where_the_release_has_one(self):
+        self.picks.pairs.append(("4all", "ndu"))
+        self.open_ballot("Alice")
+        view = self.say("Alice")["lobby"]
+        self.assertEqual([(c["map"], c["image"]) for c in view["ballot"]["candidates"]], [("4all", False), ("ndu", True)])
+        self.assertEqual(self.client.get("/api/lobby/map/ndu.png").status_code, 200)
+
+    def test_a_new_host_inherits_an_open_ballot_and_can_settle_it(self):
+        self.picks.pairs.append(("ndu", "4all"))
+        self.join("Alice"); self.join("Bob"); self.join("Cara")
+        self.say("Alice", "ready")                                  # then Alice's tab is gone
+        self.clock.now += 9
+        self.say("Bob", "ready"); self.say("Cara", "ready")
+        ballot = self.say("Cara")["lobby"]["ballot"]["id"]
+        self.vote("Cara", "4all", ballot)
+        self.clock.now += DROP_AFTER - 9 + 0.5                        # Alice leaves mid-ballot
+        bob = self.say("Bob")["lobby"]
+        self.assertEqual([(m["name"], m["host"]) for m in bob["members"]], [("Bob", True), ("Cara", False)])
+        self.assertEqual(bob["ballot"]["id"], ballot)                # the ballot goes on
+        self.assertEqual(self.votes(bob), {"ndu": 0, "4all": 1})
+        self.assertTrue(bob["maps"])                                  # the new Host sees the catalogue
+        chosen = self.choose("Bob", "fake")["lobby"]
+        self.assertIsNone(chosen["ballot"])
+        self.assertEqual(chosen["selection"]["map"], "fake")
+        self.assertEqual(self.choose("Cara", "ndu")["error"], "not_allowed")
+
+    def test_a_new_host_inherits_the_selection_and_countdown_and_can_change_the_map(self):
+        self.picks.pairs.append(("ndu", "4all"))
+        self.join("Alice"); self.join("Bob"); self.join("Cara")
+        self.say("Alice", "ready"); self.say("Bob", "ready")
+        ballot = self.say("Cara", "ready")["lobby"]["ballot"]["id"]
+        self.vote("Alice", "4all", ballot)                          # then Alice's tab is gone
+        self.clock.now += BALLOT
+        self.say("Bob"); self.say("Cara")
+        self.clock.now += 5
+        self.prepared("inv-1")                                       # the running game, now on 4all for it
+        self.assertEqual(self.say("Bob")["lobby"]["countdown"], COUNTDOWN)
+        self.clock.now += 3.5                                        # Alice silent for DROP_AFTER + 0.5
+        bob = self.say("Bob")["lobby"]
+        self.assertEqual([(m["name"], m["host"], m["ready"]) for m in bob["members"]],
+                         [("Bob", True, True), ("Cara", False, True)])
+        self.assertEqual(bob["countdown"], COUNTDOWN - 3.5)          # the Countdown goes on
+        self.assertEqual(bob["selection"]["map"], "4all")
+        changed = self.choose("Bob", "ndu")["lobby"]
+        self.assertEqual(changed["countdown"], COUNTDOWN - 3.5)      # its original deadline stays
+        self.assertEqual(changed["selection"]["map"], "ndu")
+        self.assertEqual([r["map"] for r in self.requests], ["4all", "ndu"])
+        self.clock.now += 2
+        self.assertEqual(self.say("Cara")["lobby"]["selection"]["state"], "waiting")
+        self.prepared("inv-2")
+        self.clock.now += 0.5
+        self.assertTrue(self.say("Bob")["lobby"]["you"]["go"])
+        self.assertEqual(self.say("Cara")["lobby"]["you"]["phase"], "line")
+
+
+    def test_an_owner_stop_calls_off_an_open_ballot(self):
+        self.picks.pairs.append(("ndu", "4all"))
+        ballot = self.open_ballot("Alice", "Bob")
+        self.vote("Bob", "4all", ballot)
+        self.server("stopped", "inv-1")
+        for seconds in (1, BALLOT):
+            for name, view in self.everyone_checks_in(seconds).items():
+                self.assertIsNone(view["ballot"], (name, seconds))
+                self.assertIsNone(view["selection"], (name, seconds))
+        for name, view in self.everyone_checks_in().items():
+            self.assertIsNone(view["selection"], name)
+            self.assertEqual(self.roster(view), [("Alice", True, True, "gathering"), ("Bob", False, True, "gathering")])
+        self.assertEqual(self.requests, [])
+        self.server("ready", "inv-2")                                # the Owner starts it again
+        again = self.everyone_checks_in(1)["Bob"]                    # everyone still Ready: a fresh ballot
+        self.assertNotEqual(again["ballot"]["id"], ballot)
+        self.assertEqual(sorted(self.votes(again).values()), [0, 0])
+        self.assertIsNone(again["you"]["vote"])
+
+
+class LobbyStagedMapEndpoint(MapLobbyFixture, unittest.TestCase):
+    """A Host choice during a live Match is staged for the next one; preparation waits until
+    the Match is over (Game Over shown and every returning page back, or the last player
+    gone) and the supervisor then needs its own fresh evidence that the server is empty."""
+
+    def setUp(self):
+        super().setUp()
+        self.invocation = "inv-1"
+        self.on_server: list[str] = []
+        self.settled: list[dict] = []          # preparations that only bound the running map
+
+    def live(self, *players):
+        """The supervisor's latest probe of the running game lists these players."""
+        self.on_server = list(players)
+        self.server("ready", self.invocation, self.current_map, players=players)
+
+    current_map = "ndu"
+
+    def run_tag(self):
+        return hashlib.sha256(self.invocation.encode()).hexdigest()[:12]
+
+    def report(self, name, op="checkin", **report):
+        body = {"files": "done", "state": "gathering", "run": self.run_tag(), **report}
+        return self.post({"op": op, "token": self.tokens[name], "report": body})
+
+    def start_match(self, *names):
+        """Everyone Ready, the Countdown, then the Join line lets each player in and they play.
+        An unsettled upcoming map is settled first on the running one (no ballot): the Host
+        picks it and the supervisor binds the current run to it. That binding is kept apart
+        from self.requests, which records only the staged choices these tests are about."""
+        if self.say(names[0])["lobby"]["selection"] is None:
+            outcome, self.outcome = self.outcome, "reused"
+            self.choose(names[0], self.current_map)
+            self.settled.append(self.requests.pop())
+            self.outcome = outcome
+            self.prepared(self.invocation, self.settled[-1])
+        for name in names:
+            self.say(name, "ready")
+        self.say(names[0], "start")                # the Host's Start now: others may be here, not Ready
+        self.clock.now += COUNTDOWN + 0.1
+        for name in names:
+            self.clock.now += CHAIN_GAP + 0.1
+            self.assertEqual(self.report(name)["lobby"]["you"]["phase"], "connecting", name)
+            self.report(name, state="playing", connected=True)
+        self.live(*names)
+        view = self.report(names[0], state="playing", connected=True)["lobby"]
+        self.assertTrue(view["match_running"])
+        return view
+
+    def playing(self, name, **extra):
+        return self.report(name, state="playing", connected=True, **extra)["lobby"]
+
+    def game_over(self, name):
+        return self.report(name, state="playing", connected=True, game_over=GAME_OVER)
+
+    def back_in_lobby(self, name):
+        """The page has shown Game Over, stopped its game and checks in fresh."""
+        return self.report(name, fresh=True)["lobby"]
+
+    def test_a_host_choice_during_a_live_match_is_staged_for_the_next_one(self):
+        self.join("Alice"); self.join("Bob"); self.join("Cara")
+        self.start_match("Alice", "Bob")
+        reply = self.choose("Alice", "4all")
+        self.assertIsNone(reply["error"])
+        self.assertEqual(self.requests, [])                   # nothing disturbs the running Match
+        for name in ("Alice", "Bob", "Cara"):
+            view = self.report(name, state="playing" if name != "Cara" else "gathering", connected=name != "Cara")
+            lobby = view["lobby"]
+            self.assertEqual(lobby["selection"], {"map": "4all", "title": "F4ll", "state": "staged"}, name)
+            self.assertTrue(lobby["match_running"])
+            self.assertEqual(view["map"]["name"], "ndu")           # the running Match keeps its map
+        self.assertEqual(self.requests, [])
+
+    def test_an_owner_map_choice_restarts_the_live_match_and_replaces_the_staged_pick(self):
+        self.join("Alice"); self.join("Bob"); self.join("Cara")
+        self.start_match("Alice", "Bob")
+        self.choose("Alice", "4all")                           # staged for the next Match
+        self.owner_acts("fake")                                # the Owner's picker restarts the game at once
+        self.invocation, self.current_map = "inv-2", "fake"
+        self.server("starting", "inv-2", "fake")
+        for name in ("Alice", "Bob"):
+            view = self.report(name, left=True)["lobby"]      # their game went down with the old run
+            self.assertIsNone(view["selection"], name)         # the staged pick is gone
+        self.live()
+        for name, view in self.everyone_checks_in(1).items():
+            self.assertEqual(view["selection"], {"map": "fake", "title": "fake", "state": "ready"}, name)
+            self.assertIsNone(view["ballot"], name)
+        for name in ("Alice", "Bob", "Cara"):
+            self.say(name, "ready")
+        started = self.everyone_checks_in(1)["Cara"]
+        self.assertIsNotNone(started["countdown"])            # on the Owner's map, no ballot
+        self.assertIsNone(started["ballot"])
+        self.assertEqual(self.requests, [])                    # no preparation: the Owner's run is it
+
+    def test_drop_in_joins_the_running_match_while_a_different_map_is_staged(self):
+        self.join("Alice"); self.join("Bob"); self.join("Cara")
+        self.start_match("Alice", "Bob")
+        self.choose("Alice", "4all")
+        self.clock.now += CHAIN_GAP + 0.1
+        dropped = self.report("Cara", "dropin")
+        self.assertIsNone(dropped["error"])
+        self.clock.now += CHAIN_GAP + 0.1
+        cara = self.report("Cara")["lobby"]
+        self.assertTrue(cara["you"]["go"])                     # connects to the running Match ...
+        self.assertEqual(cara["you"]["phase"], "connecting")
+        self.assertEqual(cara["you"]["run"], self.run_tag())   # ... on its current server run
+        self.report("Cara", state="playing", connected=True)
+        self.live("Alice", "Bob", "Cara")
+        view = self.playing("Cara")
+        self.assertEqual(view["selection"]["state"], "staged")  # still for the next Match
+        self.assertEqual(self.requests, [])
+
+    def test_after_game_over_preparation_waits_for_every_returning_page(self):
+        self.join("Alice"); self.join("Bob"); self.join("Cara")
+        self.start_match("Alice", "Bob")
+        self.choose("Alice", "4all")
+        self.say("Cara", "ready")
+        before = [(m[0], m[1]) for m in self.roster(self.say("Cara")["lobby"])]
+        self.clock.now += 1
+        over = self.game_over("Alice")
+        self.assertTrue(over["game_over_ack"])
+        self.assertFalse(over["lobby"]["match_running"])
+        self.live()                                   # the server list alone would allow it now
+        # Both pages are still showing Game Over: nothing is prepared yet.
+        for _ in range(3):
+            self.clock.now += 1
+            self.say("Cara")
+            self.playing("Bob")                      # Bob's game hasn't seen its Game Over line yet
+        self.assertEqual(self.requests, [])
+        self.assertEqual(self.say("Cara")["lobby"]["selection"]["state"], "staged")
+        self.clock.now += 1
+        self.back_in_lobby("Alice")
+        self.say("Cara")
+        self.assertEqual(self.requests, [])          # Bob is still on his result
+        self.clock.now += 1
+        self.back_in_lobby("Bob")
+        self.assertEqual(len(self.requests), 1)
+        self.assertEqual(self.requests[0]["map"], "4all")
+        for name in self.tokens:
+            view = self.say(name)["lobby"]
+            self.assertEqual(view["selection"]["state"], "preparing", name)
+            self.assertEqual([(m[0], m[1]) for m in self.roster(view)], before)
+        self.assertEqual(len(self.requests), 1)
+
+    def test_after_game_over_preparation_also_waits_for_the_server_list_to_clear(self):
+        self.join("Alice"); self.join("Bob")
+        self.start_match("Alice", "Bob")
+        self.choose("Alice", "4all")
+        self.game_over("Alice")
+        self.back_in_lobby("Alice"); self.back_in_lobby("Bob")
+        self.live("Bob")                              # probed after they left: Bob's game is still on it
+        self.clock.now += 1
+        self.say("Alice"); self.say("Bob")
+        self.assertEqual(self.requests, [])
+        self.live()
+        self.clock.now += 1
+        self.say("Alice")
+        self.assertEqual([r["map"] for r in self.requests], ["4all"])
+
+    def test_a_match_ended_by_its_last_player_leaving_prepares_once_the_server_list_is_empty(self):
+        self.join("Alice"); self.join("Bob")
+        self.start_match("Alice")
+        self.choose("Alice", "4all")
+        self.clock.now += 1
+        left = self.report("Alice", left=True)["lobby"]           # her game disconnected
+        self.assertEqual(left["you"]["phase"], "gathering")
+        self.assertTrue(left["match_running"])                    # the last probe still lists her
+        self.assertEqual(left["selection"]["state"], "staged")
+        self.clock.now += 1
+        self.say("Bob")
+        self.assertEqual(self.requests, [])
+        self.live()                                                # a later probe finds nobody
+        self.clock.now += 1
+        view = self.say("Bob")["lobby"]
+        self.assertEqual([r["map"] for r in self.requests], ["4all"])
+        self.assertEqual(view["selection"]["state"], "preparing")
+        self.assertEqual([m[0:2] for m in self.roster(view)], [("Alice", True), ("Bob", False)])
+
+    def finish_match(self, *names):
+        self.game_over(names[0])
+        self.live()
+        for name in names:
+            self.clock.now += 1
+            self.back_in_lobby(name)
+
+    def test_a_map_staged_during_the_match_settles_the_next_one_without_a_ballot(self):
+        self.join("Alice"); self.join("Bob")
+        self.start_match("Alice", "Bob")
+        self.choose("Alice", "4all")
+        self.finish_match("Alice", "Bob")
+        self.say("Alice", "ready"); self.say("Bob", "ready")
+        for name, view in self.everyone_checks_in(1).items():
+            self.assertIsNone(view["ballot"], name)                  # the staged choice is the next map
+            self.assertEqual(view["selection"]["map"], "4all", name)
+        self.assertEqual([r["map"] for r in self.requests], ["4all"])
+
+    def test_each_match_uses_up_its_selection_and_the_next_gets_its_own(self):
+        self.join("Alice"); self.join("Bob")
+        self.start_match("Alice", "Bob")
+        self.choose("Alice", "4all")
+        self.finish_match("Alice", "Bob")
+        first = self.requests[-1]
+        self.invocation, self.current_map = "inv-2", "4all"
+        self.prepared("inv-2", first)
+        self.everyone_checks_in(1)
+        self.start_match("Alice", "Bob")                          # the staged map's Match
+        view = self.playing("Alice")
+        self.assertIsNone(view["selection"])                      # used up by this Match
+        self.finish_match("Alice", "Bob")
+        after = self.say("Alice")["lobby"]
+        self.assertIsNone(after["selection"])                      # the following Match has no choice yet
+        self.assertEqual(len(self.requests), 1)
+        # A Host choice staged during the following Match is that Match's own.
+        self.start_match("Alice", "Bob")
+        self.choose("Alice", "ndu")
+        self.assertEqual(self.playing("Bob")["selection"]["state"], "staged")
+        self.finish_match("Alice", "Bob")
+        self.assertEqual([r["map"] for r in self.requests], ["4all", "ndu"])
+        self.assertNotEqual(self.requests[1]["selection"], first["selection"])
 
 
 if __name__ == "__main__":

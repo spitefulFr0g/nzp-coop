@@ -18,7 +18,9 @@
     dispatchOpenSlots: $('dispatch-open-slots'), dispatchStart: $('dispatch-start'), dispatchCapacity: $('dispatch-capacity'), dispatchReady: $('dispatch-ready'),
     nightArt: $('night-art'), mapArt: $('map-art'), mapImage: $('map-image'), mapLabel: $('map-label'), mapTitle: $('map-title'), mapAuthor: $('map-author'),
     game: $('game-view'), gameStatus: $('game-status'), canvas: $('game-canvas'), back: $('back-button'),
-    fill: $('fill-button'), fullscreen: $('fullscreen-button'), matchCard: $('match-card')
+    fill: $('fill-button'), fullscreen: $('fullscreen-button'), matchCard: $('match-card'),
+    mapChoice: $('map-choice'), mapSelect: $('map-select'), mapSet: $('map-set'), mapRetry: $('map-retry'),
+    ballot: $('ballot'), ballotLeft: $('ballot-left'), ballotOptions: $('ballot-options')
   };
   const filePaths = { 'default.fmf': 'default.fmf', 'nzp/game.pk3': 'nzp/game.pk3', 'nzp/progs.pk3': 'nzp/progs.pk3' };
   const fileWeights = { 'default.fmf': 0, 'nzp/game.pk3': 98, 'nzp/progs.pk3': 2 };
@@ -46,11 +48,14 @@
   let countdownTimer = null;
   let countdownEnd = 0;
   let inflight = null;
-  let pending = null;
+  let queued = [];          // requests waiting for the one in flight, in order
   let pendingGameOver = null;
   let leavingOnPurpose = false;
   const engine = { sockets: [], audio: [] };   // the engine's connections and sound, to stop them after Game Over
   let problemShown = false;
+  let retrySent = false;    // the Host's Retry is on its way
+  let mapPicked = false;    // the Host changed the map picker since it was last filled in
+  let ballotShown = '';     // the ballot whose candidate buttons are on the page
 
   // The engine adds a capture-phase beforeunload listener that always blocks
   // leaving. This one is registered first, so it can let an intentional
@@ -162,10 +167,12 @@
     return data;
   }
 
-  // One request at a time; an action pressed meanwhile goes next.
+  // One request at a time. Actions pressed meanwhile are sent next, each in turn;
+  // a check-in waits only when nothing else is queued, since every request checks in.
   function send(op = 'checkin', extra = {}) {
     if (inflight) {
-      if (op !== 'checkin' || !pending) pending = { op, extra };
+      if (op !== 'checkin') queued = [...queued.filter((q) => q.op !== 'checkin'), { op, extra }];
+      else if (!queued.length) queued.push({ op, extra });
       return inflight;
     }
     inflight = (async () => {
@@ -217,11 +224,8 @@
         inflight = null;
         me.joining = false;
         els.join.disabled = false;
-        if (pending) {
-          const next = pending;
-          pending = null;
-          send(next.op, next.extra);
-        }
+        const next = queued.shift();
+        if (next) send(next.op, next.extra);
       }
     })();
     return inflight;
@@ -237,6 +241,8 @@
   function actionError(code) {
     const words = {
       match_full: 'The match is full (4 of 4).',
+      unknown_map: 'That map isn’t in this release.',
+      ballot_closed: 'Voting for that map has closed.',
       not_allowed: 'That isn’t possible right now.',
       unknown_action: 'The lobby did not understand that.'
     };
@@ -835,6 +841,89 @@
     els.mapAuthor.textContent = map.author ? `by ${map.author}` : '';
   }
 
+  // The next map: what everyone sees while it is prepared, and the Host's picker.
+  const SELECTION_FAILED = ['failed', 'start_limit'];
+  function selectionText(selection) {
+    if (!selection) return '';
+    if (selection.state === 'waiting') return `Waiting for ${selection.title}`;
+    if (selection.state === 'preparing') return `Preparing ${selection.title}`;
+    if (selection.state === 'failed') return `Couldn’t prepare ${selection.title}`;
+    if (selection.state === 'start_limit') return 'Server start limit reached. Try again in a few minutes.';
+    return '';
+  }
+  // A Host choice made during a live Match waits for the next one.
+  function stagedText(selection) {
+    return selection && selection.state === 'staged' ? `Next match: ${selection.title}` : '';
+  }
+
+  // The map ballot: two candidate buttons, built once per ballot and updated in place so
+  // keyboard focus survives polling. aria-pressed and "Your vote" mark this player's vote.
+  function renderBallot(lobby, you) {
+    const ballot = lobby.ballot;
+    const show = Boolean(ballot && Array.isArray(ballot.candidates) && ballot.candidates.length);
+    els.ballot.hidden = !show;
+    if (!show) { ballotShown = ''; els.ballotOptions.replaceChildren(); return; }
+    if (ballotShown !== ballot.id) {
+      ballotShown = ballot.id;
+      const id = ballot.id;
+      els.ballotOptions.replaceChildren(...ballot.candidates.map((candidate) => {
+        const option = el('button', 'ballot-option');
+        option.type = 'button';
+        option.dataset.map = candidate.map;
+        if (candidate.image) {
+          const picture = el('img');
+          picture.alt = '';
+          picture.addEventListener('error', () => picture.remove());
+          picture.src = `/api/lobby/map/${encodeURIComponent(candidate.map)}.png`;
+          option.append(picture);
+        }
+        option.append(el('span', 'ballot-name', candidate.title), el('span', 'ballot-votes'));
+        option.addEventListener('click', () => { clearMessage(); send('vote', { ballot: id, map: candidate.map }); });
+        return option;
+      }));
+    }
+    const canVote = Boolean(you && you.phase === 'gathering');
+    for (const option of els.ballotOptions.children) {
+      const candidate = ballot.candidates.find((c) => c.map === option.dataset.map) || { votes: 0 };
+      const mine = Boolean(you && you.vote === option.dataset.map);
+      const count = `${candidate.votes} ${candidate.votes === 1 ? 'vote' : 'votes'}`;
+      option.setAttribute('aria-pressed', String(mine));
+      option.disabled = !canVote;
+      option.querySelector('.ballot-votes').textContent = mine ? `✓ Your vote · ${count}` : count;
+    }
+    els.ballotLeft.textContent = `${Math.max(0, Math.ceil(Number(ballot.left) || 0))} s`;
+  }
+
+  function renderMapChoice(lobby, you) {
+    const maps = Array.isArray(lobby.maps) ? lobby.maps : [];
+    // Also during a live Match: the choice is staged for the next one.
+    const show = Boolean(you && you.host && you.phase === 'gathering' && maps.length);
+    els.mapChoice.hidden = !show;
+    // Retry the failed (or refused) map: updated in place, so keyboard focus survives polling.
+    const retry = show && !lobby.match_running && Boolean(lobby.selection) && SELECTION_FAILED.includes(lobby.selection.state);
+    if (!retry && !els.mapRetry.hidden && document.activeElement === els.mapRetry) els.mapSelect.focus();
+    els.mapRetry.hidden = !retry;
+    if (retry) els.mapRetry.setAttribute('aria-label', `Retry ${lobby.selection.title}`);
+    retrySent = false;
+    if (!show) { mapPicked = false; return; }
+    // Updated in place, never rebuilt on a check-in: focus and the Host's pick survive polling.
+    const key = maps.map((m) => `${m.name}\n${m.title}`).join('\n');
+    if (els.mapSelect.dataset.catalogue !== key) {
+      const keep = els.mapSelect.value;
+      els.mapSelect.replaceChildren(...maps.map((m) => {
+        const option = el('option', '', m.title);
+        option.value = m.name;
+        return option;
+      }));
+      els.mapSelect.dataset.catalogue = key;
+      if (mapPicked && maps.some((m) => m.name === keep)) els.mapSelect.value = keep;
+    }
+    if (!mapPicked) {
+      const current = (lobby.selection && lobby.selection.map) || (view.map && view.map.name);
+      if (current && maps.some((m) => m.name === current)) els.mapSelect.value = current;
+    }
+  }
+
   function tickCountdown() {
     const left = Math.max(0, (countdownEnd - performance.now()) / 1000);
     const total = (view && view.lobby.countdown_total) || 5;
@@ -864,7 +953,12 @@
     // The server banner (state, waiting for the server, countdown called off).
     let bannerText = lobby.notice || serverBannerText(status);
     if (lobby.waiting_for_server) bannerText = 'Everyone’s ready, waiting for the server. The countdown begins by itself once it’s up.';
-    setBanner(status.state === 'stopped' ? 'stopped' : status.state, bannerText);
+    const preparing = selectionText(lobby.selection);
+    if (preparing && !lobby.notice) bannerText = preparing;
+    const failed = Boolean(lobby.selection) && SELECTION_FAILED.includes(lobby.selection.state);
+    setBanner(preparing && !lobby.notice ? (failed ? 'failed' : 'starting') : status.state === 'stopped' ? 'stopped' : status.state, bannerText);
+    renderMapChoice(lobby, you);
+    renderBallot(lobby, you);
 
     renderRoster(lobby);
     els.dispatchCapacity.textContent = lobby.match_running
@@ -922,17 +1016,22 @@
       title = 'Match in progress';
       const playing = lobby.playing;
       const mapTitle = (view.map && view.map.title) || status.map_title || 'The match';
-      panel(lobby.full ? 'Match full' : 'Match in progress', `${mapTitle} · ${playing}/${lobby.max_players} playing`);
+      const next = stagedText(lobby.selection);
+      panel(lobby.full ? 'Match full' : 'Match in progress', `${mapTitle} · ${playing}/${lobby.max_players} playing${next ? ` · ${next}` : ''}`);
       if (lobby.full) actions.push(button('Match full', 'dropin', { disabled: true }));
       else actions.push(button(f.state === 'done' ? 'Drop in →' : 'Drop in (downloading…)', 'dropin', { disabled: f.state !== 'done' }));
     } else {
       if (lobby.countdown !== null && lobby.countdown !== undefined) title = `Starting in ${Math.max(1, Math.ceil(lobby.countdown))}`;
+      else if (lobby.selection && lobby.selection.state === 'start_limit') title = 'Server start limit reached';
+      else if (preparing) title = preparing;
+      else if (lobby.ballot) title = 'Voting for the next map';
+      else if (stagedText(lobby.selection)) title = stagedText(lobby.selection);
       else if (lobby.waiting_for_server) title = 'Waiting for the server';
       actions.push(you.ready
         ? button('✓ Ready', 'unready', { cls: 'on ready-action' })
         : button('Ready', 'ready', { cls: 'ready-action' }));
       if (you.host) {
-        els.dispatchStart.append(button('Start now', 'start', { cls: 'ghost', disabled: status.state !== 'ready' }));
+        els.dispatchStart.append(button('Start now', 'start', { cls: 'ghost', disabled: status.state !== 'ready' && !lobby.selection }));
       }
     }
     els.title.textContent = title;
@@ -960,6 +1059,21 @@
     send('join');
   });
   els.name.addEventListener('input', () => { if (els.nameError.textContent) showNameError(''); });
+  els.mapSelect.addEventListener('change', () => { mapPicked = true; });
+  els.mapChoice.addEventListener('submit', (event) => {
+    event.preventDefault();
+    if (!els.mapSelect.value) return;
+    clearMessage();
+    mapPicked = false;
+    send('choose', { map: els.mapSelect.value });
+  });
+  els.mapRetry.addEventListener('click', () => {
+    // Sent once until the next answer; not disabled, so keyboard focus stays on it.
+    if (retrySent) return;
+    retrySent = true;
+    clearMessage();
+    send('retry');
+  });
   els.back.addEventListener('click', () => { leavingOnPurpose = true; location.reload(); });
 
   // ----- game window: fill the browser window, or real full screen -----------

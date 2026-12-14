@@ -58,10 +58,21 @@
             </div>
             <div class="message-box" id="launch-message" role="status" aria-live="polite" hidden></div>
             <div class="lobby-actions" id="actions"></div>
+            <form class="map-choice" id="map-choice" hidden>
+              <label class="field-label" for="map-select">Next map</label>
+              <div class="map-choice-row">
+                <select id="map-select" name="map"></select>
+                <button class="btn ghost" id="map-set" type="submit">Set map</button>
+                <button class="btn" id="map-retry" type="button" hidden>Retry</button>
+              </div>
+            </form>
             <nav class="dispatch-menu" aria-label="Lobby information">
               <a href="#squad-title">Squad details <span aria-hidden="true">›</span></a>
-              <a href="#last-match-title">Last match <span aria-hidden="true">›</span></a>
             </nav>
+            <section class="ballot" id="ballot" aria-labelledby="ballot-title" hidden>
+              <h3 class="ballot-title" id="ballot-title">Vote for the next map <span id="ballot-left"></span></h3>
+              <div class="ballot-options" id="ballot-options"></div>
+            </section>
             <p class="release-note" id="release-note">Checking the game server…</p>
           </div>
           <div class="lobby-roster">

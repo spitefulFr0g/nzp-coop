@@ -39,6 +39,7 @@ browser ──► :8080 nginx ─┬─ /auth/login, /auth/logout ────�
 owner   ──► :8081 nginx ─┬─ /login (rate limited), / and /api/* ► admin app (unix socket)
                          └─ /healthz ──────────────────────────► admin app
 admin app ─► /run/nzp/control.sock ─► supervisor (start, stop, restart, logs, rotate-password)
+auth app  ─► /run/nzp/lobby.sock ───► supervisor (prepare: the Lobby's next map, nothing else)
 ```
 
 - The game listens only on `tcp://127.0.0.1:27500` inside the container, WebSocket
@@ -68,6 +69,64 @@ use `ping`, `status`, `start`, `stop`, `restart`, `logs` and `rotate-password`; 
 root (that is, `docker exec … nzp-ctl`) may use `restart-app`. `nzp-ctl` is the
 command-line client.
 
+`/run/nzp/lobby.sock` (root:nzp-auth 0660) is the player app's own socket, served the
+same way. Its peer (nzp-auth) may use only `prepare`: `{"cmd": "prepare", "map": <name>,
+"selection": <16 hex>, "attempt": <16 hex>, "owner": <epoch>}`, sent when the Lobby settles the next map: a
+closed ballot, the only map in the catalogue, or the Host's choice. The auth app has
+checked the session and the Origin of the request that settled it, that a direct choice
+comes from the current Host and a vote from a gathering member, and that the map is in the
+Release's catalogue. A Host choice made during a live Match is staged: the Lobby sends it
+only once that Match is over, that is, nobody is in it or listed on the server and every
+page Game Over sent back has shown its result and checked in fresh (or the last player has
+left). The Lobby's own count is not proof the server is empty: the supervisor still waits
+for its own probe, below. The supervisor checks the arguments and the catalogue again,
+then answers at once:
+
+- `reused` when the running game is already on that map: no restart; the next probe of
+  this run (started after the request) publishes it ready for the selection and attempt.
+- `preparing`: the game is restarted on that map, and the new run's evidence carries the
+  selection and attempt. A server that has been ready is restarted only once a probe
+  started after the request finds nobody on it; until then the old game keeps running and
+  is probed every 3 s through the shared limiter. The start budget is checked on request
+  and again before the running game is stopped.
+- an error: `unknown_map`, `not_running` (a stopped game stays stopped),
+  `start-limit-hit` or `owner_action` (below).
+
+The auth app waits 3 s for an answer. The supervisor may still be stopping the previous
+game when the call times out, so the Lobby keeps the selection dispatched without
+recording a refusal. It resends the same request only after 20 s in which neither the
+supervisor's published `preparation` nor the running game names the request's selection
+and attempt. Each unanswered resend starts another 20 s wait.
+
+One preparation is outstanding at a time and the latest request wins: a superseded one
+starts nothing, even when a refusal supersedes it. A repeat of the current selection and
+attempt starts nothing new: it gets the first answer, or the failure once that attempt
+has failed. `readiness.json` carries the latest request's progress as `preparation`
+(`map`, `selection`, `attempt`, `state`: `waiting`, `preparing`, `ready` or `failed`,
+with a `reason` on failure). A probe confirms only the selection and attempt bound when
+it started, so an earlier attempt's late result cannot complete a retry. A prepared run
+that exits or is not ready within the readiness timeout fails for its selection and
+attempt and is not restarted; `prepare` with a new attempt (or another map) may then
+start the game again, within the start budget.
+
+A crash restart keeps the Lobby's map; an owner start, restart or stop drops Lobby work
+and goes back to the owner's choice (`map/choice`, which `prepare` never writes). Each of
+those Owner actions first publishes a new fence in `readiness.json`, `owner`: an `epoch`
+that only Owner actions move on, and the Owner's map `choice` then (null at boot). `prepare`
+carries the epoch the Lobby last saw, and a request from before the latest Owner action is
+refused with `owner_action` and starts nothing, so a late Lobby request cannot undo it.
+
+The Lobby takes a new epoch for an Owner action, however its own work stands: it drops its
+restart expectation, every preparation it requested (so their late progress and evidence no
+longer count), the ballot and the selection, and calls off the start signal and Countdown,
+holding new ones until the game shows the change (the run it saw stops or is replaced). A
+stopped game stays stopped: the Lobby sends nothing while it is down unless its own
+preparation failed, and the supervisor refuses `not_running` to everything but an Owner
+Start. When the action brings a different Owner `choice`, that map becomes the Lobby's
+selection once the Owner's run of it is ready (it is not prepared again); an action that
+keeps the choice leaves the next map to a ballot or the Host. The Owner picker still
+restarts a running game at once, a live Match included, and clears a staged Host pick.
+
 ## Game lifecycle and readiness
 
 The supervisor publishes the game's state in `/run/nzp/game/state.json`
@@ -76,7 +135,19 @@ The supervisor publishes the game's state in `/run/nzp/game/state.json`
 (over loopback, through a limiter of at most 10 queries per 30 s; FTE bans at more
 than 15) reports the expected map. It is probed every 3 s while starting and every
 15 s while ready. A start that is not ready within 100 s is stopped and reported as
-failed. More than 6 starts in 5 minutes are refused. The game always runs with the
+failed. A run prepared for the Lobby adds `selection` and `attempt` to its
+`readiness.json`; the Lobby starts its Countdown (or releases one whose deadline passed
+while it waited, "Waiting for" the map) only when the current run's ready evidence shows
+the selected map with the latest selection and attempt. A refusal, or published progress
+that the latest selection's current attempt failed, keeps the selection (shown as
+"Couldn't prepare" the map, or the start-limit message), holds the Join line (even should
+that attempt's run turn up ready later) and keeps
+places, Host, Ready and a still-valid start signal; the Host's `retry` sends a new attempt
+for the same selection, and a new choice a new selection. Progress for any other selection
+or attempt is ignored, and a game that is down while the supervisor works on one of the
+Lobby's own requests is not taken for an Owner stop or a crash, nor is a new run published
+for the latest selection's still-unconfirmed attempt (so it keeps that selection rather than
+opening a fresh ballot). More than 6 starts in 5 minutes are refused. The game always runs with the
 listener-rebind shim (`LD_PRELOAD=/opt/nzp/lib/nzp-reuseaddr.so`) so a restart can
 listen again at once.
 

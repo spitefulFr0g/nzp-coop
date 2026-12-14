@@ -4,7 +4,9 @@ The supervisor (nzp_supervisor) owns the game process. It publishes
 state.json (systemd-like properties: ActiveState, SubState, InvocationID,
 Result) and readiness.json in a world-readable state directory, which both web
 apps read. Only the owner app (and root) may use the control socket to start,
-stop or restart the game, read its logs or rotate the player password.
+stop or restart the game, read its logs or rotate the player password. The
+player app has its own lobby socket, where it may only ask for the Lobby's
+next map to be prepared.
 """
 from __future__ import annotations
 
@@ -13,6 +15,7 @@ import socket
 from typing import Any
 
 DEFAULT_SOCKET = "/run/nzp/control.sock"
+DEFAULT_LOBBY_SOCKET = "/run/nzp/lobby.sock"   # the player app's socket: prepare only
 DEFAULT_STATE_FILE = "/run/nzp/game/state.json"
 _MAX_REPLY = 256 * 1024
 _STATE_KEYS = ("ActiveState", "SubState", "InvocationID", "Result")

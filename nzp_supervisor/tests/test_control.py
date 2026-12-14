@@ -35,6 +35,10 @@ class FakeGame:
     def logs(self):
         return "line one\nline two\n"
 
+    async def prepare(self, name, selection, attempt, owner):
+        self.calls.append(("prepare", name, selection, attempt, owner))
+        return {"ok": True, "outcome": "preparing"}
+
 
 class ControlTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
@@ -119,6 +123,62 @@ class ControlTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(reply["status"]["active_state"], "inactive")
         with self.assertRaises(ControlError):
             await asyncio.to_thread(client_request, {"cmd": "status"}, path=self.path + ".missing", timeout=1)
+
+
+SELECTION, ATTEMPT = "0123456789abcdef", "fedcba9876543210"
+
+
+class LobbySocketTests(ControlTests):
+    """The player app's own socket: its peer may only ask for Lobby map preparation."""
+
+    async def asyncSetUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.path = str(Path(self.temp.name) / "lobby.sock")
+        self.game = FakeGame()
+        self.server = ControlServer(self.path, game=self.game, rotate=None, restart_app=None,
+                                    owner_uids=set(), root_uids={os.getuid() + 12345}, lobby_uids={os.getuid()})
+        await self.server.start()
+
+    def prepare(self, **overrides):
+        return {"cmd": "prepare", "map": "4all", "selection": SELECTION, "attempt": ATTEMPT, "owner": 3, **overrides}
+
+    async def test_fixed_commands(self):
+        reply = await self.call(self.prepare())
+        self.assertEqual(reply, {"ok": True, "outcome": "preparing"})
+        self.assertEqual(self.game.calls, [("prepare", "4all", SELECTION, ATTEMPT, 3)])   # under the Owner fence it carries
+
+    async def test_the_player_app_may_use_only_prepare(self):
+        for cmd in ("ping", "status", "start", "stop", "restart", "logs", "rotate-password", "restart-app"):
+            self.assertEqual((await self.call({"cmd": cmd, "name": "auth"}))["error"], "forbidden", cmd)
+        self.assertEqual(self.game.calls, [])
+
+    async def test_prepare_arguments_are_validated_before_any_process_work(self):
+        for bad in ({"map": "../x"}, {"map": "+exec evil"}, {"map": 4}, {"map": "a" * 33},
+                    {"map": "4all\n"}, {"selection": "short"}, {"selection": SELECTION + "\n"}, {"selection": None}, {"attempt": "G" * 16}, {"attempt": SELECTION.upper()},
+                    {"owner": None}, {"owner": "3"}, {"owner": True}, {"owner": -1}, {"owner": 2 ** 63}, {"owner": 3.0}):
+            reply = await self.call(self.prepare(**bad))
+            self.assertEqual(reply["error"], "bad_request", bad)
+        self.assertEqual(self.game.calls, [])
+
+    async def test_owner_peers_may_not_prepare(self):
+        await self.server.close()
+        self.server = ControlServer(self.path, game=self.game, rotate=None, restart_app=None,
+                                    owner_uids={os.getuid()}, root_uids={os.getuid() + 12345})
+        await self.server.start()
+        self.assertEqual((await self.call(self.prepare()))["error"], "forbidden")
+        self.assertEqual(self.game.calls, [])
+
+    async def test_callers_other_than_the_owner_app_are_refused(self):
+        await self.server.close()
+        self.server = ControlServer(self.path, game=self.game, rotate=None, restart_app=None,
+                                    owner_uids=set(), root_uids=set(), lobby_uids={os.getuid() + 12345})
+        await self.server.start()
+        self.assertEqual((await self.call(self.prepare()))["error"], "forbidden")
+        self.assertEqual(self.game.calls, [])
+
+    test_restart_app_is_root_only = None
+    test_client_helper_round_trip_and_errors = None
+    test_unknown_malformed_or_oversized_requests_are_refused = None
 
 
 if __name__ == "__main__":

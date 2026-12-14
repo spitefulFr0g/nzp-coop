@@ -21,8 +21,10 @@ from flask.sessions import SecureCookieSessionInterface
 from itsdangerous import URLSafeTimedSerializer
 from werkzeug.security import check_password_hash
 
-from .control import DEFAULT_STATE_FILE, read_state
-from .lobby import MAX_PLAYERS, Lobby, LobbyError
+from . import fixtures
+from .control import DEFAULT_LOBBY_SOCKET, DEFAULT_STATE_FILE, ControlError, read_state
+from .control import request as control_request
+from .lobby import BALLOT, COUNTDOWN, MAX_PLAYERS, Lobby, LobbyError
 from .maps import MAP_NAME as _MAP_FILE_NAME, available_maps, map_image
 
 _LOGIN_PAGE = """<!doctype html>
@@ -48,6 +50,7 @@ _LOGIN_PAGE = """<!doctype html>
 _READINESS_MAX_BYTES = 4096
 _CREDENTIALS_KEY = "nzp.player_credentials"
 _MAP_NAME = re.compile(r"^[a-z0-9_-]{1,32}$")
+_LOBBY_ID = re.compile(r"[0-9a-f]{16}")
 
 
 def origins_from(value: str) -> tuple[str, ...]:
@@ -189,6 +192,10 @@ def read_game_status(
         base.update(state="starting", reason="game_readiness_incomplete")
         return base
     base.update(state="ready", ready=True, reason=None, probed=updated)
+    # The Lobby selection and attempt this run was prepared for (the Lobby's start gate).
+    selection, attempt = evidence.get("selection"), evidence.get("attempt")
+    if isinstance(selection, str) and _LOBBY_ID.fullmatch(selection) and isinstance(attempt, str) and _LOBBY_ID.fullmatch(attempt):
+        base.update(selection=selection, attempt=attempt)
     # Which co-op map is running (the map this run was started on).
     name, title = evidence.get("map"), evidence.get("map_title")
     if isinstance(name, str) and _MAP_NAME.match(name):
@@ -202,6 +209,56 @@ def read_game_status(
         count = evidence.get("player_count")
         base["player_count"] = count if isinstance(count, int) and not isinstance(count, bool) and 0 <= count <= 64 else len(base["players"])
     return base
+
+
+_PREPARATION_STATES = ("waiting", "preparing", "ready", "failed")
+
+
+def _readiness_entry(readiness_file: str, key: str) -> Any:
+    """One top-level entry of readiness.json, whatever state the game is in; None when unreadable."""
+    try:
+        with open(readiness_file, "rb") as evidence_file:
+            raw = evidence_file.read(_READINESS_MAX_BYTES + 1)
+        if len(raw) > _READINESS_MAX_BYTES:
+            return None
+        return json.loads(raw).get(key)
+    except (OSError, ValueError, AttributeError):
+        return None
+
+
+def read_owner(readiness_file: str) -> dict[str, Any] | None:
+    """The supervisor's Owner fence ("owner" in readiness.json): an epoch every Owner start,
+    restart and stop moves on, and the Owner's map choice then (None before the first). The
+    Lobby treats a new epoch as an Owner action and sends the epoch it last saw with each
+    preparation request. None when absent or malformed."""
+    found = _readiness_entry(readiness_file, "owner")
+    if not isinstance(found, dict):
+        return None
+    epoch, choice = found.get("epoch"), found.get("choice")
+    if type(epoch) is not int or not 0 <= epoch < 2 ** 53:
+        return None
+    if choice is not None and not (isinstance(choice, str) and _MAP_NAME.match(choice)):
+        return None
+    return {"epoch": epoch, "choice": choice}
+
+
+def read_preparation(readiness_file: str) -> dict[str, str] | None:
+    """The supervisor's progress on the Lobby's latest preparation request ("preparation"
+    in readiness.json), whatever state the game is in: a prepared run that fails leaves the
+    game failed. It names its map, selection and attempt, so the Lobby applies it only to
+    that exact request. None when absent or malformed."""
+    found = _readiness_entry(readiness_file, "preparation")
+    if not isinstance(found, dict):
+        return None
+    name, selection, attempt, state = (found.get(k) for k in ("map", "selection", "attempt", "state"))
+    if not (isinstance(name, str) and _MAP_NAME.match(name) and isinstance(selection, str) and _LOBBY_ID.fullmatch(selection)
+            and isinstance(attempt, str) and _LOBBY_ID.fullmatch(attempt) and state in _PREPARATION_STATES):
+        return None
+    progress = {"map": name, "selection": selection, "attempt": attempt, "state": state}
+    reason = found.get("reason")
+    if state == "failed":
+        progress["reason"] = reason if isinstance(reason, str) and re.fullmatch(r"[a-z-]{1,32}", reason) else "failed"
+    return progress
 
 
 def _started_map(path: str) -> str | None:
@@ -249,7 +306,12 @@ def create_app(config: dict[str, Any] | None = None) -> Flask:
         STARTED_MAP_FILE=os.environ.get("NZP_STARTED_MAP_FILE", "/run/nzp/game/map.json"),
         LOBBY_CLOCK=time.monotonic,
         STATUS_CACHE_SECONDS=1.0,
+        LOBBY_SOCKET=os.environ.get("NZP_LOBBY_SOCKET", DEFAULT_LOBBY_SOCKET),
+        PREPARE_MAP=None,   # tests replace the supervisor's lobby socket with a fake
+        LOBBY_RANDOM=None,  # tests script the ballot's random picks; None: the system's randomness
         MAX_PLAYERS=max_players,
+        # None unless an isolated verification instance names a fixture file (web/fixtures.py).
+        FIXTURES=fixtures.from_environ(os.environ),
     )
     if config:
         app.config.update(config)
@@ -281,8 +343,18 @@ def create_app(config: dict[str, Any] | None = None) -> Flask:
     app.extensions["nzp_session_key"] = session_key
     app.session_interface = _PlayerSessionInterface()
 
-    lobby = Lobby(clock=app.config["LOBBY_CLOCK"], max_players=app.config["MAX_PLAYERS"])
+    def ballot_maps() -> list[dict[str, Any]]:
+        """The maps a ballot may offer: the Release's co-op catalogue."""
+        return [{"map": m.name, "title": m.title, "image": m.image is not None}
+                for m in available_maps(app.config["MAPS_PK3"])]
+
+    found = app.config["FIXTURES"]
+    lobby = Lobby(clock=app.config["LOBBY_CLOCK"], max_players=app.config["MAX_PLAYERS"],
+                  countdown=found.countdown_seconds if found else COUNTDOWN,
+                  ballot=found.ballot_seconds if found else BALLOT,
+                  catalogue=ballot_maps, rng=app.config["LOBBY_RANDOM"])
     app.extensions["nzp_lobby"] = lobby
+    scripted = fixtures.ScriptedPreparation(found.preparation_script()) if found and found.preparation else None
     status_cache: dict[str, Any] = {"at": float("-inf"), "value": None}
 
     attempts: dict[str, deque[float]] = defaultdict(deque)
@@ -426,7 +498,15 @@ def create_app(config: dict[str, Any] | None = None) -> Flask:
                 app.config["RELEASE_ID"], app.config["READINESS_FILE"], app.config["GAME_STATE"],
                 app.config["READINESS_MAX_AGE"], include_run=True,
             )
+            preparation = read_preparation(app.config["READINESS_FILE"])
+            if preparation is not None:
+                status_cache["value"]["preparation"] = preparation
+            owner = read_owner(app.config["READINESS_FILE"])
+            if owner is not None:
+                status_cache["value"]["owner"] = owner
             status_cache["at"] = now
+        if scripted is not None:
+            return scripted.overlay(status_cache["value"], now)
         return status_cache["value"]
 
     def next_map(status: dict[str, Any]) -> dict[str, Any] | None:
@@ -445,6 +525,26 @@ def create_app(config: dict[str, Any] | None = None) -> Flask:
         if info is None:
             return {"name": name, "title": status.get("map_title") or name, "author": "", "image": False}
         return {"name": info.name, "title": info.title, "author": info.author, "image": info.image is not None}
+
+    def prepare_map(payload: dict[str, str]) -> dict[str, Any] | None:
+        """Ask the supervisor (lobby socket: prepare only) to run the selected map.
+        None: no answer (a timeout, say, while the supervisor stops the previous game).
+        That is not a refusal: the request may well have arrived."""
+        if scripted is not None:
+            reply = scripted.request(payload, app.config["LOBBY_CLOCK"]())
+            if reply is not None:
+                return reply
+        try:
+            if app.config["PREPARE_MAP"] is not None:
+                return app.config["PREPARE_MAP"](payload)
+            return control_request(payload, path=app.config["LOBBY_SOCKET"], timeout=3.0)
+        except ControlError:
+            return None
+
+    def catalogue_map(name: Any):
+        if not isinstance(name, str) or not _MAP_FILE_NAME.fullmatch(name):
+            return None
+        return next((m for m in available_maps(app.config["MAPS_PK3"]) if m.name == name), None)
 
     @app.post("/api/lobby")
     def lobby_api():
@@ -480,12 +580,28 @@ def create_app(config: dict[str, Any] | None = None) -> Flask:
                         error, code = "unknown_member", 409
                     else:
                         game_over_ack = lobby.report(member, report, now) is True
-                        lobby.act(member, op if isinstance(op, str) else "", now)
+                        if op == "choose":
+                            info = catalogue_map(body.get("map"))
+                            if info is None:
+                                raise LobbyError("unknown_map")
+                            lobby.choose(member, info.name, info.title)
+                        elif op == "vote":
+                            lobby.vote(member, body.get("ballot"), body.get("map"))
+                        else:
+                            lobby.act(member, op if isinstance(op, str) else "", now)
             except LobbyError as refused:
                 error = refused.code
-            lobby.tick(status, now)
+            lobby.tick(status, now)   # may settle the upcoming map (a closed ballot, the only map)
+            # The supervisor answers at once (the restart runs on its side), and this
+            # app has one worker, so the request is sent while the lobby is held.
+            preparation = lobby.preparation(now)
+            if preparation is not None:
+                lobby.prepared(preparation, prepare_map(preparation), now)
+                lobby.tick(status, now)
             view = lobby.view(member, now)
-        public = {k: v for k, v in status.items() if k != "run"}
+            if view.get("you", {}).get("host"):
+                view["maps"] = [{"name": m.name, "title": m.title} for m in available_maps(app.config["MAPS_PK3"])]
+        public = {k: v for k, v in status.items() if k not in ("run", "selection", "attempt", "preparation", "owner")}
         payload: dict[str, Any] = {"status": public, "map": next_map(status), "lobby": view, "error": error}
         if game_over_ack:
             payload["game_over_ack"] = True

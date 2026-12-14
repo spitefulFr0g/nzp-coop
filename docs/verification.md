@@ -258,6 +258,7 @@ verification suite runs with `node --test`).
 python3 verification/lanes.py select --paths web/lobby.py docs/architecture.md
 python3 verification/lanes.py select --baseline <candidate>/MANIFEST.json   # or a sha256sum listing
 python3 verification/lanes.py fast --baseline <candidate>/MANIFEST.json --summary fast.json
+python3 verification/lanes.py integration --candidate --steps s5                  # one command, below
 python3 verification/lanes.py integration --container <name> --steps s1 s2 --summary run.json
 python3 verification/lanes.py build --tag nzp-coop:<tag> --summary build.json --log build.log
 python3 verification/lanes.py summarize fast.json run.json build.json --bytes receipt=<file>
@@ -275,7 +276,9 @@ python3 verification/lanes.py summarize fast.json run.json build.json --bytes re
 - Runtime code under `web/` or `nzp_supervisor/` selects both unit suites (each imports
   the other's modules), the image and every integration step; the owner panel only
   `owner` and `screenshots`; one scenario file only that scenario; `lib.mjs` or
-  `wait.mjs` the verification suite and all of them; `geometry.mjs` only s5.
+  `wait.mjs` the verification suite and all of them; `geometry.mjs` only s5;
+  `candidate.py` the verification suite and a syntax check; the browser runtime pin
+  (`verification/browser-runtime/`) the verification suite and every scenario.
 - A change to `launcher/` should also run the container-free layout check by hand
   (`layout.mjs`, below); no lane runs it.
 - A tracked file deleted from the working tree counts as changed. Any other error
@@ -283,17 +286,104 @@ python3 verification/lanes.py summarize fast.json run.json build.json --bytes re
 - `integration --container NAME` runs the browser steps with `NZP_CONTAINER=NAME`. If
   `NZP_CONTAINER` is already set to another container, it stops before doing anything.
 - **Start budget:** the game refuses more than 6 starts in 300 s. `integration` runs
-  steps in a fixed order (start the game if stopped, gateway, s1, s2, s4, s5, s3,
-  screenshots, owner) and, before a step that starts the game (s3 one start,
-  `check_owner.py` six), waits until the supervisor's own count
+  steps in a fixed order (start the game if stopped, gateway, s1, s2, s4, s5, s6, s7, s8,
+  s9, s10, s3, screenshots, owner) and, before a step that starts the game (s6, s7, s8 and s3
+  one start each, s10 two, `check_owner.py` six), waits until the supervisor's own count
   (`nzp-ctl status`: `starts_in_window`) leaves room. s3 does the same itself. Neither
-  queries the game.
+  queries the game. A wait is reported (`lanes: start budget: ... waiting`) and recorded
+  as the step's `budget_wait_s`; only a wait longer than `--budget-timeout` fails.
 - Each summary labels its numbers: `measured` in that run, `historical` copied from an
   earlier record, `estimate`, or `unavailable` (provider token usage and billing are
   not visible to these tools and are always listed as unavailable).
 - Runs of a step with another harness, viewport (`VW`/`VH`) or capture mode
   (`NZP_CAPTURE`) are separate variants in a summary, not retries of each other;
   `integration` records the viewport and capture mode it ran a browser step with.
+
+### One-command candidate runs (`integration --candidate`)
+
+From a clean checkout, with Docker, Git, Node and npm on `PATH`:
+
+```
+python3 verification/lanes.py integration --candidate --steps s5
+python3 verification/lanes.py integration --candidate --steps s5 --fixtures <file.json>
+```
+
+`verification/candidate.py` does the whole run and exits 0 only if every step and
+every scenario check passed (it can also be run directly with the same options):
+
+1. Checks its prerequisites and names each missing one with what it is for; exit 2.
+2. Installs the browser runtime pinned in `verification/browser-runtime/`
+   (`package-lock.json`: an exact playwright-core with its integrity hash) with
+   `npm ci` into `verification/out/browser-runtime/`, then the headless Chromium that
+   version pins, into the same directory (`PLAYWRIGHT_BROWSERS_PATH`). Both are reused
+   while the pin is unchanged. It never looks for a browser elsewhere: inherited
+   `CHROME`, `PLAYWRIGHT_CORE`, `PLAYWRIGHT_BROWSERS_PATH`, `NZP_CONTAINER` and
+   `LAUNCHER_JS` are dropped from the scenarios' environment.
+3. Builds the image as `nzp-coop:candidate-<12 hex>`, named after the Dockerfile and the
+   `.dockerignore` build context's contents, or reuses that tag when it exists.
+4. Starts it as `nzp-candidate-<run>` with Compose's hardening, its own volume, player
+   and owner ports on free loopback ports (`http://127.0.0.1:<port>`), and random
+   passwords written with mode 0600 to the run directory and mounted read-only as
+   `NZP_*_PASSWORD_FILE`. Waits for `nzp-ctl status` and `/healthz`.
+5. Runs `lanes.py integration --container nzp-candidate-<run>` with the steps, so the
+   usual order and start-budget wait apply (a new container starts with an empty
+   window). `gateway` and `owner` run too: the harness copies `/opt/nzp/manifest.json`
+   out of the candidate into the run directory (`docker cp`) and sets `NZP_GATEWAY_ARGS`
+   and `NZP_OWNER_ARGS` to this container's loopback ports and origins, its password
+   files and that manifest, with records in the run directory. `owner` runs without
+   `--map` and `--rotate`.
+6. Keeps the evidence, removes the container, its volume and the password files, and
+   (unless `--keep-profiles`) the browser profiles.
+
+Everything lands in `verification/out/candidate/<run>/` (ignored by git):
+`summary.txt` and `summary.json` (pass/fail, per-step exit, time and budget wait,
+per-scenario check counts and failed check names), `harness.log`, `runtime.log`,
+`build.log`/`build.json` when it built, `scenarios.log`, `lanes.json`, each scenario's
+`<scenario>.json`, `gateway.json`/`owner.json` and `manifest.json` for those checks
+(they write a record only when every check passed; a failing check's assertion is in
+`scenarios.log`), screenshots, `<scenario>-<browser>.log` (every console line plus
+`NAVIGATED`/`LOADED` records, kept by `lib.mjs`), `container.log`, and
+`supervisor/` (`nzp-ctl status`, `readiness.json`, `state.json`, `map.json`: the
+supervisor's own records, never a game query).
+
+The first scenario is **s5**: two players reach Game Over, return to the Lobby and go
+into the next Match.
+
+**Adding a scenario:** write `verification/lobby-browsers/<name>.mjs` with `lib.mjs`'s
+`Client`, record each check as `{name, ok, detail}` and write
+`{results, elapsed_s}` to `${OUT}/<name>.json` (a missing, empty or malformed record
+counts as a failure), set `process.exitCode = 1` on any failed check, and close every
+client in `finally` so its log is kept. Then add the name to `BROWSER`, `ORDER` and
+`STARTS` (the supervisor starts it causes) in `lanes.py`, and a selection rule if it
+is not `s<digit>.mjs`.
+
+**Verification fixtures** (`web/fixtures.py`) exist only in a candidate run given
+`--fixtures`: the file is mounted read-only and named by `NZP_VERIFICATION_FIXTURES`,
+which the supervisor passes to the web apps only when set. The Dockerfile, Compose and
+`.env.example` never set it (tested), and a named file that is missing or invalid stops
+the player app instead of being ignored. Settings, all optional:
+
+```json
+{"countdown_seconds": 2, "ballot_seconds": 3,
+ "preparation": [{"delay_s": 4, "result": "ok"}, {"delay_s": 0.5, "result": "failed"}]}
+```
+
+`countdown_seconds` and `ballot_seconds` take 0.5 to 60. `preparation` scripts the
+results (`ok`, `failed`, `start_limit`) of the next preparation attempts in order, each
+after its delay, so a later attempt can finish before an earlier one; past the script
+the real preparation runs. A scripted attempt is never sent to the supervisor: once its
+delay has passed, the player app publishes its result to the Lobby the way the supervisor
+publishes progress (`ok` marks the running game ready for that selection and attempt
+without changing its map; `failed` and `start_limit` a failed preparation; the result
+that arrived last wins). A failure with no delay is answered as an immediate refusal.
+The Lobby applies all three settings. Different-map playback always uses the real game.
+
+A scripted scenario (`lanes.SCRIPTED`: s9) carries its own fixture file and runs alone:
+`python3 verification/lanes.py integration --candidate --steps s9` mounts
+`verification/lobby-browsers/s9-fixtures.json` (unless `--fixtures` names another), and
+the harness refuses it together with other steps. The scenario reads the file its
+container runs with (`NZP_FIXTURES_FILE`) and exits 2 without it, so it can never make
+real preparations restart the game.
 
 ### Browser harness settings
 
@@ -335,6 +425,99 @@ not touch the tagline, the page title or the top bar.
 ```
 PLAYWRIGHT_CORE=... CHROME=... NZP_OUT=<dir> node verification/lobby-browsers/layout.mjs
 ```
+
+Its `mapchoice` part covers the Host's next-map control at 390×844, 1200×800 and
+320×800: it fits without sideways scroll, is reached from Ready with Tab, keeps the
+Host's arrow-key pick and focus across two polling updates, sends the choice with Enter,
+then shows "Preparing" and "Waiting for" the map title in the title and banner, shows a
+choice made during a live Match as "Next match:" the map in the Match panel with the picker
+still offered, and every Tab stop keeps a visible focus ring.
+
+Its `recovery` part covers the failure and start-limit status at the same widths: the
+Host's page and another player's show "Couldn’t prepare" the map or "Server start limit
+reached. Try again in a few minutes." in the banner with no sideways scroll; only the Host
+gets Retry (at least 44 px high), reached with Tab from Set map, keeping focus across two
+polling updates with a visible focus ring; Enter sends one retry, the page shows
+"Preparing" the map again and focus moves to the map picker.
+
+s6 (one game start, run after s5) is the browser check for the next map: two players
+Ready, the Host changes the map with the keyboard in the Countdown's last second, both
+pages show "Waiting for" the map once the deadline passes during preparation, the order,
+Host and Ready stay as they were, and both enter on the new map in Join line order
+without pressing Play again, after the supervisor's evidence shows that map for a
+selection on a new run. The release needs a second co-op map. It leaves the game on that
+map; s3's owner start returns it to the owner's choice.
+
+The `ballot` part of `layout.mjs` covers the map ballot at the same widths: both candidates fit the
+controls column where the Last match link was, with the picture where there is one, the
+Last match scores stay below the squad roster, a vote is cast with Enter and changed with
+Space from the keyboard alone, the vote (aria-pressed and "Your vote") and focus survive
+two polling updates, and every candidate has a visible focus ring.
+
+s7 (one game start, run after s6) is the browser check for a map staged during a live
+Match: both players play, the Host steps back to the Lobby, chooses another map (shown as
+"Next match:", while the supervisor's evidence keeps the old run and map and has no new
+preparation), and drops back in. Both reach Game Over. While it reads the supervisor's
+`readiness.json` every 0.3 s (a file read, never a game query), every read that ended
+before both pages logged `[launcher] back to the lobby` (less 0.25 s) must show the old
+run still ready and no preparation asked for, with at least three reads during the Game
+Over display. Both then press Ready and enter the staged map on a new run in Join line
+order, keeping their places and Host. Its samples are kept in `s7.json`.
+
+s8 (at most one game start, run after s7) is the browser check for the ballot: two
+players Ready open it, both vote from the keyboard (Bob changes his vote), both pages mark
+and count the votes, the ballot closes on its deadline with places, Host and Ready kept,
+and both enter on the winner in Join line order without pressing Play again, after the
+supervisor's evidence shows the winning map for a new selection. It prefers a candidate
+other than the running map, so the release needs a second co-op map.
+
+Since a start signal on an unsettled map opens the ballot, s1–s7 first settle the map
+already running (`keepRunningMap` in `lib.mjs`: the Host picks it, the supervisor reuses
+the run, no game start); s3 does so again after the owner's restart drops the selection,
+and s5 before its second match. s7's second Match needs no settling: the staged choice is
+its map.
+
+s9 (scripted, no game start, run alone) is the browser check for recovery: the Host's
+choice fails, both pages show "Couldn’t prepare" and the map title, only the Host gets
+Retry, the Join line is held with places, Host and Ready kept; Retry, reached with Tab and
+sent with Enter, succeeds and the still-valid start signal starts the Countdown. Then the
+Host chooses another map and the first again; the superseded choice's completion arrives
+first and starts nothing, the latest one starts the Countdown. Both players turn Ready off
+before any Countdown ends, so nobody enters the real game.
+
+s10 (two game starts, run after s9) is the spec's end-to-end acceptance check for the next
+Match on a different map. Two browser profiles join in a recorded order (Alice, then Bob;
+Alice is Host) and play a Match on the running map to Game Over. Then twice, first with the
+map chosen by the Host's picker during the ballot (which ends it at once), then with the
+map settled by the next ballot:
+
+- both pages finish showing Game Over (about four seconds each) while every read of the
+  supervisor's `readiness.json` (every 0.3 s, a file read) still shows the old run ready
+  and no preparation asked for; the first changed read comes after both have left;
+- both press Ready; the roster's places, Host and Ready are recorded, and every view on
+  both pages during "Preparing", "Waiting for" and the Countdown keeps them;
+- both pages name the selected map while it is prepared, and the supervisor's evidence
+  (state `ready`, the map, a new 16-hex selection, a new run) is published after the
+  choice and stays the same until the first page is released;
+- the Join line connects Alice, then Bob, each page reloading once by itself for the
+  Match; the join form shows only while that reload resumes the player (from the reload
+  until 5 s after it navigates: unloading the old page took up to 16.5 s on this host);
+- in the game, each player's own engine console, typed as text input, answers `mapname`
+  with the selected map and `users` (the engine's own scoreboard) with both players. Three
+  shots and a reload (`r`) lower the reserve ammunition (`echo $ammo`), which only happens
+  when the server applies that player's input. The shots come from a key the player binds
+  to `+attack` in the same console. A click on the canvas takes the pointer lock and the
+  full-window view, and after that this host answered the console 15–34 s late. The
+  supervisor's published player list names both players on that map.
+
+The judgements live in `acceptance.mjs` and are unit-tested on recorded examples by
+`verification/tests/test_acceptance.mjs` (run by the verification suite). An idle player
+is downed within about a minute, so each player's control check starts the moment that
+player is in. The Host's map has to end in Game Over before the ballot cycle can start, and
+not every catalogue map does (`weapon_test` has no zombies). So the Host picks
+`nzp_warehouse` when it is offered (`S10_HOST_MAP` overrides it), and the ballot, whose
+winner can be any map, comes last. Whether each player can see the other's character on screen is not checked
+by machine. The two gameplay pictures each player's page takes are kept as evidence.
 
 Layout fix, test first (headless Chromium; Impact and Trebuchet MS were not installed, so
 the fallback fonts rendered; `document.fonts.status` was `loaded` in every check):
@@ -616,6 +799,34 @@ The corrected final-image s5 run passes 16/16 and all five screenshot captures
 complete. The initial implementation also passed the full gateway, s1–s5 and
 screenshots integration lane.
 Results and screenshots are kept under ignored `verification/out/` paths.
+
+## Next-Match acceptance (s10)
+
+Each run used `python3 verification/lanes.py integration --candidate --steps s10` on image
+`nzp-coop:candidate-e245c5bb7a97`, built from integration/spec-8 at 5985c0f (the scenario
+files are not in the image). Each run had its own container with an empty start window, so
+no budget wait was needed (0 s). It used three starts: the first start, then one per
+preparation. Output is in `verification/out/candidate/<run>/`.
+
+| Run | Exit | Checks | Result |
+|---|---|---|---|
+| six runs before `20261214-100946` | 0 | — | A throwaway probe in place of s10, used to find the engine commands the checks read (`users`, `mapname`, `$ammo`) and how to type them (text input; a key-down reaches the engine twice). Not the scenario; not counted. |
+| `20261214-100946-1c607b` | 1 | 17/24 | Kept as failed. The engine writes `\rConnected`, which the Join line check missed. Game Over on `b1oodv4` came before the control checks finished. In the Host cycle, evidence for the same map published in an earlier Match was counted. The reload's join form was counted as a rejoin. |
+| `20261214-101533-9b9067` | 0 | 24/24 | Ballot → `hangar`, Host → `ndu` |
+| `20261214-102444-542ec1` | 1 | 23/24 | Kept as failed. The join form showed as the reload navigated, 16.5 s after the page logged it, outside a grace counted from the log line. |
+| `20261214-103014-db22e5` | 1 | 22/24 | Kept as failed. After the click that fired, Bob's console answered too late, and Game Over on `nzp_warehouse` came first. |
+| `20261214-103602-fa0750` | 1 | 12/13 | Kept as failed. The ballot chose `weapon_test`, which has no zombies, so its Match never reached Game Over within 360 s. |
+| `20261214-104458-2e4add` | 0 | 24/24 | Host → `nzp_warehouse`, ballot → `4all` |
+| `20261214-104957-648ea8` | 0 | 24/24 | Final run, on commit f578e00: Host → `nzp_warehouse`, ballot → `lexi_house` |
+
+Lanes selected for the full spec change, run on the same tree:
+
+| Check | Command | Exit | Result |
+|---|---|---|---|
+| Unit suites | the three `unittest discover` commands in `AGENTS.md` | 0, 0, 0 | web 185, supervisor 113, verification 68 tests (the last includes the node tests) |
+| Fast lane | `lanes.py fast --paths <this change>` | 0 | verification suite and `node --check` on every scenario |
+| Image | `lanes.py build --tag nzp-coop:s10-check` | 0 | 42 of 43 steps cached. The test stage ran in this session's first candidate build from the same inputs: web 185, supervisor 113 tests OK |
+| Layout | `layout.mjs` with the pinned runtime from `verification/out/browser-runtime/` | 0 | 229/229, all parts |
 
 ## Not verified
 
