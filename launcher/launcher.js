@@ -19,7 +19,8 @@
     nightArt: $('night-art'), mapArt: $('map-art'), mapImage: $('map-image'), mapLabel: $('map-label'), mapTitle: $('map-title'), mapAuthor: $('map-author'),
     game: $('game-view'), gameStatus: $('game-status'), canvas: $('game-canvas'), back: $('back-button'),
     fill: $('fill-button'), fullscreen: $('fullscreen-button'), matchCard: $('match-card'),
-    mapChoice: $('map-choice'), mapSelect: $('map-select'), mapSet: $('map-set')
+    mapChoice: $('map-choice'), mapSelect: $('map-select'), mapSet: $('map-set'),
+    ballot: $('ballot'), ballotLeft: $('ballot-left'), ballotOptions: $('ballot-options')
   };
   const filePaths = { 'default.fmf': 'default.fmf', 'nzp/game.pk3': 'nzp/game.pk3', 'nzp/progs.pk3': 'nzp/progs.pk3' };
   const fileWeights = { 'default.fmf': 0, 'nzp/game.pk3': 98, 'nzp/progs.pk3': 2 };
@@ -53,6 +54,7 @@
   const engine = { sockets: [], audio: [] };   // the engine's connections and sound, to stop them after Game Over
   let problemShown = false;
   let mapPicked = false;    // the Host changed the map picker since it was last filled in
+  let ballotShown = '';     // the ballot whose candidate buttons are on the page
 
   // The engine adds a capture-phase beforeunload listener that always blocks
   // leaving. This one is registered first, so it can let an intentional
@@ -240,6 +242,7 @@
     const words = {
       match_full: 'The match is full (4 of 4).',
       unknown_map: 'That map isn’t in this release.',
+      ballot_closed: 'Voting for that map has closed.',
       not_allowed: 'That isn’t possible right now.',
       unknown_action: 'The lobby did not understand that.'
     };
@@ -843,7 +846,46 @@
     if (!selection) return '';
     if (selection.state === 'waiting') return `Waiting for ${selection.title}`;
     if (selection.state === 'preparing') return `Preparing ${selection.title}`;
+    if (selection.state === 'failed') return `Couldn’t prepare ${selection.title}`;
     return '';
+  }
+
+  // The map ballot: two candidate buttons, built once per ballot and updated in place so
+  // keyboard focus survives polling. aria-pressed and "Your vote" mark this player's vote.
+  function renderBallot(lobby, you) {
+    const ballot = lobby.ballot;
+    const show = Boolean(ballot && Array.isArray(ballot.candidates) && ballot.candidates.length);
+    els.ballot.hidden = !show;
+    if (!show) { ballotShown = ''; els.ballotOptions.replaceChildren(); return; }
+    if (ballotShown !== ballot.id) {
+      ballotShown = ballot.id;
+      const id = ballot.id;
+      els.ballotOptions.replaceChildren(...ballot.candidates.map((candidate) => {
+        const option = el('button', 'ballot-option');
+        option.type = 'button';
+        option.dataset.map = candidate.map;
+        if (candidate.image) {
+          const picture = el('img');
+          picture.alt = '';
+          picture.addEventListener('error', () => picture.remove());
+          picture.src = `/api/lobby/map/${encodeURIComponent(candidate.map)}.png`;
+          option.append(picture);
+        }
+        option.append(el('span', 'ballot-name', candidate.title), el('span', 'ballot-votes'));
+        option.addEventListener('click', () => { clearMessage(); send('vote', { ballot: id, map: candidate.map }); });
+        return option;
+      }));
+    }
+    const canVote = Boolean(you && you.phase === 'gathering');
+    for (const option of els.ballotOptions.children) {
+      const candidate = ballot.candidates.find((c) => c.map === option.dataset.map) || { votes: 0 };
+      const mine = Boolean(you && you.vote === option.dataset.map);
+      const count = `${candidate.votes} ${candidate.votes === 1 ? 'vote' : 'votes'}`;
+      option.setAttribute('aria-pressed', String(mine));
+      option.disabled = !canVote;
+      option.querySelector('.ballot-votes').textContent = mine ? `✓ Your vote · ${count}` : count;
+    }
+    els.ballotLeft.textContent = `${Math.max(0, Math.ceil(Number(ballot.left) || 0))} s`;
   }
 
   function renderMapChoice(lobby, you) {
@@ -902,6 +944,7 @@
     if (preparing && !lobby.notice) bannerText = preparing;
     setBanner(preparing && !lobby.notice ? 'starting' : status.state === 'stopped' ? 'stopped' : status.state, bannerText);
     renderMapChoice(lobby, you);
+    renderBallot(lobby, you);
 
     renderRoster(lobby);
     els.dispatchCapacity.textContent = lobby.match_running
@@ -965,6 +1008,7 @@
     } else {
       if (lobby.countdown !== null && lobby.countdown !== undefined) title = `Starting in ${Math.max(1, Math.ceil(lobby.countdown))}`;
       else if (preparing) title = preparing;
+      else if (lobby.ballot) title = 'Voting for the next map';
       else if (lobby.waiting_for_server) title = 'Waiting for the server';
       actions.push(you.ready
         ? button('✓ Ready', 'unready', { cls: 'on ready-action' })

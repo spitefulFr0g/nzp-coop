@@ -18,12 +18,16 @@
 //     bright synthetic ones (white, yellow) that stand in for light map art;
 //   - the Host's next-map control (mapchoice): reached and used with the keyboard alone, the
 //     pick and focus kept across polling updates, Enter sends the choice, then "Preparing" and
-//     "Waiting for" the map title shown, with no sideways scroll at phone and desktop widths.
+//     "Waiting for" the map title shown, with no sideways scroll at phone and desktop widths;
+//   - the map ballot (ballot) on the left where the Last match link was: both candidates fit
+//     the controls column, a vote is cast with Enter and changed with Space from the keyboard
+//     alone, the vote and focus survive polling updates, aria-pressed and "Your vote" mark it,
+//     every candidate has a focus ring, and the Last match scores stay below the squad roster.
 //
 // Run: PLAYWRIGHT_CORE=... CHROME=... node verification/lobby-browsers/layout.mjs
 // Environment: PLAYWRIGHT_CORE, CHROME as lib.mjs; NZP_OUT output directory (default ./out);
 // LAYOUT_WIDTHS to override the widths ("390x844,1200x800");
-// LAYOUT_PARTS to run only some parts ("layout,game,caption,dispatch,responsive,mapchoice",
+// LAYOUT_PARTS to run only some parts ("layout,game,caption,dispatch,responsive,mapchoice,ballot",
 // the default all; game is the game view, focus and contrast). Exit 1 when any check fails. Writes <NZP_OUT>/layout.json,
 // layout-<theme>-<state>-<w>x<h>.png for each failing state (every state with LAYOUT_SHOTS=1)
 // and, with THEME_SHOTS=1, theme-<theme>-<page>-<w>x<h>.png at 390x844 and 1200x800.
@@ -65,7 +69,7 @@ function png(width, height, [r, g, b]) {
   return Buffer.concat([Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]), chunk('IHDR', ihdr), chunk('IDAT', zlib.deflateSync(raw)), chunk('IEND', Buffer.alloc(0))]);
 }
 const BACKDROPS = { dark: png(640, 360, [74, 62, 48]), white: png(640, 360, [255, 255, 255]), yellow: png(640, 360, [255, 240, 0]) };
-const PARTS = new Set((process.env.LAYOUT_PARTS || 'layout,game,caption,dispatch,responsive,mapchoice').split(','));
+const PARTS = new Set((process.env.LAYOUT_PARTS || 'layout,game,caption,dispatch,responsive,mapchoice,ballot').split(','));
 
 // joined: this browser is Alice (host, Ready) with a countdown running; otherwise a visitor.
 function lobbyAnswer({ image, joined = false, poll = 2, lastMatch }) {
@@ -111,7 +115,7 @@ async function openPage(size, { image = true, joined = false, poll = 2, backdrop
       let body = {};
       try { body = JSON.parse(route.request().postData() || '{}'); } catch { /* not JSON */ }
       const op = body.op || '?';
-      lobbyOps.push({ op, map: body.map, at: Date.now() });
+      lobbyOps.push({ op, map: body.map, ballot: body.ballot, at: Date.now() });
       const answer = lobbyAnswer({ image, joined, poll, lastMatch });
       customize?.(answer, body);
       return route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify(answer) });
@@ -239,7 +243,7 @@ async function paintProblems(page) {
 // The surface is the page or card colour; for the game canvas (ring drawn inside it) that is
 // the empty canvas here, not gameplay imagery.
 const FOCUS_VIEWS = {
-  lobby: ['.brand', '.account-link', '#player-name', '#join-button', '#match-card-toggle', '#actions button:not(:disabled)', '#map-select', '#map-set', '#dispatch-start button:not(:disabled)', '.dispatch-menu a', '.footer a'],
+  lobby: ['.brand', '.account-link', '#player-name', '#join-button', '#match-card-toggle', '#actions button:not(:disabled)', '#map-select', '#map-set', '#dispatch-start button:not(:disabled)', '.dispatch-menu a', '#ballot-options button:not(:disabled)', '.footer a'],
   game: ['.brand', '.account-link', '#fill-button', '#fullscreen-button', '#back-button', '#game-canvas', '.footer a']
 };
 async function focusProblems(page) {
@@ -616,6 +620,65 @@ try {
       const focus = await focusProblems(page);
       check(`next-map control focus rings ${key}`, focus.length === 0, { problems: [...focus], stops: focus.stops });
       if (process.env.LAYOUT_SHOTS) await page.screenshot({ path: path.join(OUT, `mapchoice-${key}.png`), fullPage: true });
+      await page.close();
+    }
+  }
+  if (PARTS.has('ballot')) {
+    const CANDIDATES = [{ map: 'ndu', title: 'Nacht der Untoten', image: true }, { map: '4all', title: 'F4ll', image: false }];
+    for (const size of [...KEY_SIZES, { width: 320, height: 800 }]) {
+      const key = `${size.width}x${size.height}`;
+      let vote = null;   // what the stubbed Lobby recorded for this player
+      const page = await openPage(size, { joined: true, poll: 1, customize: (answer, body) => {
+        answer.lobby.countdown = null;
+        if (body.op === 'vote' && body.ballot === 'fixture-ballot' && CANDIDATES.some((c) => c.map === body.map)) vote = body.map;
+        answer.lobby.ballot = { id: 'fixture-ballot', total: 7, left: 6,
+          candidates: CANDIDATES.map((c) => ({ ...c, votes: (c.map === vote ? 1 : 0) + (c.map === 'ndu' ? 1 : 0) })) };
+        answer.lobby.you = { ...answer.lobby.you, vote };
+      } });
+      await page.waitForSelector('#ballot:not([hidden]) .ballot-option');
+      const fit = await page.evaluate(() => {
+        const vw = document.documentElement.clientWidth;
+        const controls = document.querySelector('.lobby-controls').getBoundingClientRect();
+        const options = [...document.querySelectorAll('.ballot-option')].map((n) => n.getBoundingClientRect());
+        const roster = document.querySelector('#roster').getBoundingClientRect();
+        const scores = document.querySelector('.dispatch-last-match').getBoundingClientRect();
+        return { sideways: document.documentElement.scrollWidth > vw, count: options.length,
+          inside: options.every((b) => b.left >= controls.left - .5 && b.right <= controls.right + .5 && b.left >= 0 && b.right <= vw),
+          heights: options.map((b) => Math.round(b.height)), lastMatchLink: Boolean(document.querySelector('a[href="#last-match-title"]')),
+          scoresBelowRoster: scores.top >= roster.bottom - .5,
+          titles: [...document.querySelectorAll('.ballot-name')].map((n) => n.textContent),
+          pictures: [...document.querySelectorAll('.ballot-option')].map((n) => Boolean(n.querySelector('img'))) };
+      });
+      check(`ballot fits the controls column with scores below the roster ${key}`,
+        !fit.sideways && fit.count === 2 && fit.inside && fit.heights.every((h) => h >= 44) && !fit.lastMatchLink && fit.scoresBelowRoster
+        && fit.titles.join('|') === 'Nacht der Untoten|F4ll' && fit.pictures.join() === 'true,false', fit);
+      // Keyboard only: Tab from the menu to the first candidate, Enter votes, focus and vote survive polls.
+      await page.locator('.dispatch-menu a').first().focus();
+      await page.keyboard.press('Tab');
+      const onFirst = await page.evaluate(() => document.activeElement?.dataset.map);
+      await page.keyboard.press('Enter');
+      await page.waitForFunction(() => document.querySelector('.ballot-option[data-map="ndu"]')?.getAttribute('aria-pressed') === 'true', null, { timeout: 5000 }).catch(() => {});
+      const polled = page.lobbyOps.length;
+      await page.waitForTimeout(2600);
+      const kept = await page.evaluate(() => ({ focus: document.activeElement?.dataset.map,
+        pressed: [...document.querySelectorAll('.ballot-option')].map((n) => n.getAttribute('aria-pressed')),
+        votes: [...document.querySelectorAll('.ballot-votes')].map((n) => n.textContent),
+        title: document.querySelector('#launch-title').textContent }));
+      check(`ballot vote with Enter keeps focus and shows Your vote across polling ${key}`,
+        onFirst === 'ndu' && kept.focus === 'ndu' && kept.pressed.join() === 'true,false' && /Your vote · 2 votes/.test(kept.votes[0])
+        && kept.title === 'Voting for the next map' && page.lobbyOps.length - polled >= 2, { onFirst, kept });
+      await page.keyboard.press('Tab');
+      await page.keyboard.press('Space');
+      await page.waitForFunction(() => document.querySelector('.ballot-option[data-map="4all"]')?.getAttribute('aria-pressed') === 'true', null, { timeout: 5000 }).catch(() => {});
+      const votes = page.lobbyOps.filter((o) => o.op === 'vote').map((o) => `${o.ballot}:${o.map}`);
+      const changed = await page.evaluate(() => [...document.querySelectorAll('.ballot-option')].map((n) => n.getAttribute('aria-pressed')));
+      check(`ballot vote changes with Space ${key}`,
+        votes.join() === 'fixture-ballot:ndu,fixture-ballot:4all' && changed.join() === 'false,true' && page.errors.length === 0,
+        { votes, changed, errors: page.errors });
+      const focus = await focusProblems(page);
+      check(`ballot focus rings ${key}`, focus.length === 0 && Object.values(focus.stops).flat().filter((s) => /Nacht|F4ll/.test(s)).length >= 2,
+        { problems: [...focus], stops: focus.stops });
+      if (process.env.LAYOUT_SHOTS) await page.screenshot({ path: path.join(OUT, `ballot-${key}.png`), fullPage: true });
       await page.close();
     }
   }

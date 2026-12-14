@@ -52,6 +52,20 @@ input[aria-invalid="true"] { border-color: var(--bad); }
 .map-choice select { flex: 1 1 9rem; min-width: 0; height: var(--control-height); padding: 0 9px; border: 1px solid var(--line); border-radius: var(--radius); background: var(--field); color: var(--ink); font: inherit; font-size: 1rem; }
 .map-choice select:focus-visible { outline: 3px solid var(--focus); outline-offset: 2px; }
 .map-choice .btn { flex: 0 0 auto; }
+.ballot { margin-top: 10px; }
+.ballot[hidden] { display: none; }
+.ballot-title { display: flex; align-items: baseline; justify-content: space-between; gap: 6px; margin: 0 0 6px; color: var(--ink); font-size: .75rem; font-weight: 700; letter-spacing: .15em; text-transform: uppercase; }
+#ballot-left { color: var(--muted); font-weight: 400; letter-spacing: .05em; white-space: nowrap; }
+.ballot-options { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 8rem), 1fr)); gap: 6px; }
+.ballot-option { display: flex; flex-direction: column; min-width: 0; min-height: var(--control-height); padding: 0; border: 1px solid var(--line); border-radius: var(--radius); background: var(--field); color: var(--ink); text-align: left; cursor: pointer; overflow: hidden; }
+.ballot-option img { display: block; width: 100%; aspect-ratio: 16 / 9; object-fit: cover; }
+.ballot-name { padding: 7px 9px 2px; font-size: .875rem; font-weight: 700; overflow-wrap: anywhere; }
+.ballot-votes { padding: 0 9px 7px; color: var(--muted); font-size: .75rem; }
+.ballot-option:not(:disabled):hover { border-color: var(--accent); }
+.ballot-option[aria-pressed="true"] { border-color: var(--accent); box-shadow: inset 0 0 0 2px var(--accent); }
+.ballot-option[aria-pressed="true"] .ballot-votes { color: var(--accent); }
+.ballot-option:disabled { cursor: not-allowed; }
+.ballot-option:focus-visible { outline: 3px solid var(--focus); outline-offset: 2px; }
 .name-row input { flex: 1 1 8rem; }
 .play-button { flex: 0 0 4.25rem; min-height: var(--control-height); border: 1px solid var(--line); border-radius: var(--radius); cursor: pointer; font-size: .875rem; font-weight: 800; letter-spacing: .07em; text-transform: uppercase; transition: border-color .2s, transform .2s, opacity .2s; }
 .play-button:not(:disabled):hover { border-color: var(--accent); transform: translateY(-1px); }
