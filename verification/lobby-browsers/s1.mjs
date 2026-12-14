@@ -32,7 +32,7 @@ try {
   await b.waitFor((x) => !x.files && x.actions.includes('Ready'), 'B files done', 180000);
   s = await a.state();
   check('host sees Ready and Start now', s.actions.includes('Ready') && s.actions.includes('Start now'), s.actions);
-  await keepRunningMap(a);   // the map ballot has its own scenario (s7)
+  await keepRunningMap(a);   // the map ballot has its own scenario (s8)
 
   await a.click('Ready');
   s = await b.waitFor((x) => x.roster.some((r) => /Alice.*✓ Ready/.test(r)), 'Bob sees Alice ready');

@@ -1,25 +1,39 @@
-// Scenario 7 (map ballot): two players mark Ready, which opens the seven-second ballot
-// between two catalogue maps. Both vote from the keyboard (Bob changes his vote), the
-// ballot closes on its deadline, and both enter on the winner in Join line order without
-// pressing Play again. At most one game start (preparing the winner, when it isn't the
-// running map). Reads published evidence only: no game status queries.
-import { Client, log, readiness, startBudget, waitEmpty, waitEvidence, OUT, t } from './lib.mjs';
+// Scenario 7 (staged map): the Host steps out of a live Match to the Lobby, chooses another
+// map (staged for the next Match: the running one keeps its map and run) and drops back in.
+// Both players reach Game Over. The old server must still be running, untouched, after both
+// pages have finished showing Game Over; only then is it prepared on the staged map. Both
+// then enter that map in Join line order, keeping their places and Host.
+// One game start (the preparation). Reads the supervisor's published files only: no game
+// status queries.
+import { Client, keepRunningMap, log, readiness, sleep, startBudget, waitEmpty, OUT, t } from './lib.mjs';
 import fs from 'node:fs';
 
 const results = [];
 const check = (name, ok, detail) => { results.push({ name, ok: Boolean(ok), detail }); log(ok ? 'PASS' : 'FAIL', name, detail ? JSON.stringify(detail) : ''); };
 const people = (s) => s.roster.map((row) => row.replace(/\(you\)/, '').replace(/Joining….*|Playing/, '').trim());
-const ballot = (c) => c.page.$$eval('#ballot:not([hidden]) .ballot-option', (list) => list.map((n) => ({
-  map: n.dataset.map, title: n.querySelector('.ballot-name')?.textContent || '', pressed: n.getAttribute('aria-pressed'),
-  votes: n.querySelector('.ballot-votes')?.textContent || '', picture: Boolean(n.querySelector('img'))
-})));
+const lineTime = (c, re) => { const l = c.lines.find((x) => re.test(x)); return l ? Number(l.split(' ')[0]) : null; };
+const GO = /\[INFO\]: (Game over|Escaped) at round/;
+const BACK = /\[launcher\] back to the lobby/;
 
 const NA = process.env.NA || 'Alice', NB = process.env.NB || 'Bob';
 const a = await new Client('A').open();
 const b = await new Client('B').open();
-const seen = { A: [], B: [] };
+// The supervisor's published evidence over time: [start, end] of each read, in scenario seconds.
+const samples = [];
+let sampling = true;
+const sampler = (async () => {
+  while (sampling) {
+    const start = Number(t());
+    const r = readiness();
+    samples.push({ start, end: Number(t()), run: r?.invocation_id ?? null, state: r?.state ?? null, map: r?.map ?? null,
+      players: r?.player_count ?? null, preparation: r?.preparation ?? null });
+    await sleep(300);
+  }
+})();
+const titles = { A: [], B: [] };
 try {
   await waitEmpty(30000).catch(() => log('server not empty at start', readiness()?.player_count));
+  await startBudget(1);
   await a.waitFor((x) => /· 0 HERE/.test(x.label), 'an empty lobby', 120000);
   await a.join(NA);
   await a.waitFor((x) => !x.form, 'Alice joined');
@@ -27,81 +41,99 @@ try {
   await b.waitFor((x) => !x.form && x.roster.length === 2, 'Bob joined');
   await a.waitFor((x) => !x.files && x.actions.includes('Ready'), 'A files', 240000);
   await b.waitFor((x) => !x.files && x.actions.includes('Ready'), 'B files', 240000);
-  const before = readiness();
+  const options = await a.page.$$eval('#map-select option', (list) => list.map((o) => ({ name: o.value, title: o.textContent })));
 
-  // Everyone Ready opens the ballot on both pages.
-  await startBudget(1);
+  // The first Match, on the map already running.
+  await keepRunningMap(a);   // the map ballot has its own scenario (s8)
   await a.click('Ready');
   await b.click('Ready');
-  const openedAt = Date.now();
-  let s;
-  for (const [c, label] of [[a, 'A'], [b, 'B']]) {
-    s = await c.waitFor((x) => x.title === 'Voting for the next map', `${label} sees the ballot`, 10000);
-  }
-  const order = people(s);
-  const offered = await ballot(a);
-  const offeredB = await ballot(b);
-  check('everyone Ready opens a ballot of two distinct catalogue maps on both pages',
-    offered.length === 2 && offered[0].map !== offered[1].map && offered.every((c) => c.title)
-      && JSON.stringify(offered.map((c) => c.map)) === JSON.stringify(offeredB.map((c) => c.map)),
-    { A: offered, B: offeredB, running: before?.map });
-  // Prefer a map other than the running one, so the winner really is prepared.
-  const target = offered.find((c) => c.map !== before?.map) || offered[0];
-  const other = offered.find((c) => c.map !== target.map);
+  await a.waitFor((x) => x.inGame && /In the game/.test(x.game), 'Alice playing', 120000);
+  await b.waitFor((x) => x.inGame && /In the game/.test(x.game), 'Bob playing', 120000);
+  const old = readiness();
+  const target = options.find((o) => o.name !== old?.map);
+  if (!target) throw new Error('no other map in this release');
 
-  // Votes from the keyboard: Alice with Enter; Bob votes the other map, then changes with Space.
-  await a.page.focus(`.ballot-option[data-map="${target.map}"]`);
+  // The Host steps out to the Lobby (Bob keeps playing) and stages the next map.
+  await a.back();
+  let s = await a.waitFor((x) => /Match in progress/.test(x.panel) && x.actions.some((y) => /Drop in/.test(y)), 'Alice back in the Lobby during the Match', 60000);
+  check('the Host sees the picker during a live Match', await a.page.isVisible('#map-select'), { panel: s.panel });
+  await a.page.selectOption('#map-select', target.name);
+  await a.page.focus('#map-set');
   await a.page.keyboard.press('Enter');
-  await b.page.focus(`.ballot-option[data-map="${other.map}"]`);
-  await b.page.keyboard.press('Enter');
-  await b.page.waitForSelector(`.ballot-option[data-map="${other.map}"][aria-pressed="true"]`, { timeout: 5000 });
-  await b.page.focus(`.ballot-option[data-map="${target.map}"]`);
-  await b.page.keyboard.press('Space');
-  for (const [c, label] of [[a, 'A'], [b, 'B']]) {
-    await c.page.waitForFunction((map) => /2 votes/.test(document.querySelector(`.ballot-option[data-map="${map}"] .ballot-votes`)?.textContent || ''),
-      target.map, { timeout: 5000 }).catch(() => {});
-    const now = await ballot(c);
-    const mine = now.find((x) => x.map === target.map);
-    check(`${label}'s vote is marked and counted`, mine?.pressed === 'true' && /Your vote · 2 votes/.test(mine.votes)
-      && now.find((x) => x.map === other.map)?.pressed === 'false', now);
-  }
-  await a.shot('s7-01-ballot-a', 'acceptance');
+  s = await a.waitFor((x) => x.panel.includes(`Next match: ${target.title}`), 'the staged map shown', 15000);
+  const stagedAt = Number(t());
+  await sleep(4000);   // long enough for a preparation, had one been sent, to show
+  const staged = readiness();
+  check('a choice during the live Match is staged: the running server keeps its run and map',
+    staged?.invocation_id === old?.invocation_id && staged?.map === old?.map && staged?.state === 'ready'
+      && JSON.stringify(staged?.preparation ?? null) === JSON.stringify(old?.preparation ?? null),
+    { panel: s.panel, running: staged?.map, preparation: staged?.preparation ?? null });
+  check('Bob plays on undisturbed', (await b.state()).inGame);
 
-  // The server closes the ballot on its deadline; both pages show the winner.
-  for (const [c, label] of [[a, 'A'], [b, 'B']]) {
-    s = await c.waitFor((x) => { seen[label].push(x.title); return x.title !== 'Voting for the next map'; }, `${label} after the ballot`, 15000);
-    const closedAfter = (Date.now() - openedAt) / 1000;
-    check(`${label} sees the winner once the ballot closes`,
-      [`Preparing ${target.title}`, `Waiting for ${target.title}`].includes(s.title) || /Starting in/.test(s.title) || s.inGame,
-      { title: s.title, banner: s.banner, closedAfter_s: closedAfter });
-    check(`${label} keeps places, Host and Ready through the ballot`, JSON.stringify(people(s)) === JSON.stringify(order), { order, now: people(s) });
-  }
-  check('the ballot closes after about seven seconds', (Date.now() - openedAt) / 1000 < 15, { seconds: (Date.now() - openedAt) / 1000 });
+  // The Host drops back in to the running Match while the other map is staged.
+  await a.waitFor((x) => x.actions.includes('Drop in →'), 'Drop in available', 240000);
+  await a.click('Drop in →');
+  s = await a.waitFor((x) => x.inGame && /In the game/.test(x.game), 'Alice dropped back in', 120000);
+  check('Drop in joins the running Match while another map is staged', readiness()?.invocation_id === old?.invocation_id, s.game);
 
-  // Entry on the winner: the supervisor's evidence first, then both players in the game.
-  const evidence = await waitEvidence((r) => r.state === 'ready' && r.map === target.map && /^[0-9a-f]{16}$/.test(r.selection || '')
-    && r.selection !== before?.selection, `the winner ${target.map} confirmed for a new selection`, 150000);
-  check('the supervisor publishes the winning map for the Lobby selection',
-    target.map === before?.map || evidence.invocation_id !== before?.invocation_id,
-    { map: evidence.map, selection: evidence.selection, run_changed: evidence.invocation_id !== before?.invocation_id });
-  s = await a.waitFor((x) => { seen.A.push(x.title); return /In the game/.test(x.game); }, 'Alice playing', 150000);
-  check('Alice enters on the winner without pressing Play again', true, s.game);
-  s = await b.waitFor((x) => { seen.B.push(x.title); return /In the game/.test(x.game); }, 'Bob playing', 120000);
-  check('Bob follows in the Join line without pressing Play again', true, s.game);
-  check('the game still runs the winner once both are in', readiness()?.map === target.map, { map: readiness()?.map });
-  check('neither page left the lobby view for a manual rejoin', !seen.A.concat(seen.B).includes('Join the lobby'),
-    { A: [...new Set(seen.A)], B: [...new Set(seen.B)] });
-  await a.shot('s7-02-playing-a', 'acceptance');
+  // Game Over for both (idle players are downed by zombies).
+  log('both playing; waiting for Game Over (idle)');
+  const end = Date.now() + 360000;
+  while (Date.now() < end && (lineTime(a, BACK) === null || lineTime(b, BACK) === null)) await sleep(250);
+  const seen = { A: lineTime(a, GO), B: lineTime(b, GO) };
+  const back = { A: lineTime(a, BACK), B: lineTime(b, BACK) };
+  check('both browsers saw Game Over and finished showing it', seen.A !== null && seen.B !== null && back.A !== null && back.B !== null
+    && back.A - seen.A >= 3.9 && back.B - seen.B >= 3.9, { seen, back });
+  const finished = Math.max(back.A ?? Infinity, back.B ?? Infinity);
+
+  // Preparation, then entry on the staged map.
+  await a.waitFor((x) => x.actions.includes('Ready'), 'A gathering', 20000);
+  await b.waitFor((x) => x.actions.includes('Ready'), 'B gathering', 20000);
+  await a.click('Ready');
+  await b.click('Ready');
+  s = await a.waitFor((x) => x.roster.length === 2 && x.roster.every((r) => !/Not ready/.test(r)), 'both Ready', 10000);
+  const order = people(s);
+  check('places and Host recorded before entry', order[0].startsWith(NA) && /HOST/.test(s.roster[0]), { order, roster: s.roster });
+  const enter = await Promise.all([[a, 'A'], [b, 'B']].map(([c, label]) => c.waitFor((x) => {
+    if (titles[label].at(-1) !== x.title) titles[label].push(x.title);
+    if (!x.inGame && x.roster.length === 2 && JSON.stringify(people(x)) !== JSON.stringify(order)) titles[label].push(`ORDER ${people(x)}`);
+    return x.inGame && /In the game/.test(x.game);
+  }, `${label} in the next Match`, 240000)));
+  check('both enter the next Match without pressing Play again', enter.every((x) => x.inGame), titles);
+  check('places and Host kept through preparation', !titles.A.concat(titles.B).some((x) => /^ORDER /.test(x) || x === 'Join the lobby'), titles);
+  const now = readiness();
+  check('the supervisor runs the staged map on a new run, for a Lobby selection',
+    now?.state === 'ready' && now.map === target.name && now.invocation_id !== old?.invocation_id && /^[0-9a-f]{16}$/.test(now.selection || ''),
+    { map: now?.map, selection: now?.selection, attempt: now?.attempt });
+
+  sampling = false;
+  await sampler;
+  // Reads that ended before both pages finished Game Over (less a margin for console
+  // delivery) saw the state before then: the old run intact, and no request for the map.
+  const intact = (x) => x.run === old?.invocation_id && x.state === 'ready';
+  const unrequested = (x) => JSON.stringify(x.preparation) === JSON.stringify(old?.preparation ?? null);
+  const before = samples.filter((x) => x.start >= stagedAt && x.end <= finished - 0.25 && x.run !== null);
+  const display = before.filter((x) => x.start >= Math.max(seen.A ?? Infinity, seen.B ?? Infinity));
+  const firstOther = samples.find((x) => x.start >= stagedAt && x.run !== null && !intact(x));
+  const requested = samples.find((x) => x.preparation && x.preparation.map === target.name);
+  check('no preparation was asked for while the Match ran or either page showed Game Over',
+    Number.isFinite(finished) && before.length > 0 && before.every(unrequested),
+    { finished, reads: before.length, firstRequestSeen: requested });
+  check('the old server was untouched until both players had finished seeing Game Over',
+    Number.isFinite(finished) && display.length >= 3 && before.every(intact) && firstOther && firstOther.start > finished - 0.25,
+    { finished, displayReads: display.length, lastIntact: before.at(-1), firstDisrupted: firstOther });
 } catch (error) {
-  check('scenario error', false, String(error.message || error));
+  check('scenario finished', false, String(error.message || error));
   await a.shot('s7-error-a', 'failure').catch(() => {});
   await b.shot('s7-error-b', 'failure').catch(() => {});
 } finally {
+  sampling = false;
+  await sampler.catch(() => {});
   await a.back().catch(() => {});
   await b.back().catch(() => {});
-  fs.writeFileSync(`${OUT}/s7.json`, JSON.stringify({ results, elapsed_s: Number(t()), titles: seen, A: a.gameLines(), B: b.gameLines() }, null, 1));
-  fs.writeFileSync(`${OUT}/s7-console-A.txt`, a.lines.join('\n'));
-  fs.writeFileSync(`${OUT}/s7-console-B.txt`, b.lines.join('\n'));
+  fs.writeFileSync(`${OUT}/s7.json`, JSON.stringify({ results, elapsed_s: Number(t()), titles, samples: samples.slice(-400),
+    A: a.lines.filter((l) => /INFO|launcher|NAVIGATED|LOADED|Connected/.test(l)).slice(-60),
+    B: b.lines.filter((l) => /INFO|launcher|NAVIGATED|LOADED|Connected/.test(l)).slice(-60) }, null, 1));
   await a.close(); await b.close();
   log(`${results.filter((r) => r.ok).length}/${results.length} passed`);
   if (!results.length || results.some((r) => !r.ok)) process.exitCode = 1;

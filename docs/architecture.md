@@ -71,12 +71,16 @@ command-line client.
 
 `/run/nzp/lobby.sock` (root:nzp-auth 0660) is the player app's own socket, served the
 same way. Its peer (nzp-auth) may use only `prepare`: `{"cmd": "prepare", "map": <name>,
-"selection": <16 hex>, "attempt": <16 hex>}`, sent when the Lobby settles the next map
-between Matches: a closed ballot, the only map in the catalogue, or the Host's choice. The
-auth app has checked the session and the Origin of the request that settled it, that a
-direct choice comes from the current Host and a vote from a gathering member, and that
-the map is in the Release's catalogue. The supervisor checks the arguments and the
-catalogue again, then answers at once:
+"selection": <16 hex>, "attempt": <16 hex>}`, sent when the Lobby settles the next map: a
+closed ballot, the only map in the catalogue, or the Host's choice. The auth app has
+checked the session and the Origin of the request that settled it, that a direct choice
+comes from the current Host and a vote from a gathering member, and that the map is in the
+Release's catalogue. A Host choice made during a live Match is staged: the Lobby sends it
+only once that Match is over, that is, nobody is in it or listed on the server and every
+page Game Over sent back has shown its result and checked in fresh (or the last player has
+left). The Lobby's own count is not proof the server is empty: the supervisor still waits
+for its own probe, below. The supervisor checks the arguments and the catalogue again,
+then answers at once:
 
 - `reused` when the running game is already on that map: no restart; the next probe of
   this run (started after the request) publishes it ready for the selection and attempt.

@@ -12,7 +12,7 @@ from unittest import mock
 
 from verification import lanes
 
-ALL_BROWSER = ["s1", "s2", "s3", "s4", "s5", "s6", "s7", "screenshots"]
+ALL_BROWSER = ["s1", "s2", "s3", "s4", "s5", "s6", "s7", "s8", "screenshots"]
 ALL_INTEGRATION = ["gateway", "owner", *ALL_BROWSER]
 
 
@@ -61,9 +61,10 @@ class SelectionTests(unittest.TestCase):
         self.assertEqual(sel["static"], ["node-check"])
         self.assertEqual((sel["unit"], sel["image"], sel["integration"]), ([], False, ["s3"]))
         self.assertEqual(lanes.select(["verification/lobby-browsers/lib.mjs"])["integration"],
-                         ["s1", "s2", "s3", "s4", "s5", "s6", "s7", "screenshots"])
+                         ["s1", "s2", "s3", "s4", "s5", "s6", "s7", "s8", "screenshots"])
         self.assertEqual(lanes.select(["verification/lobby-browsers/s6.mjs"])["integration"], ["s6"])
         self.assertEqual(lanes.select(["verification/lobby-browsers/s7.mjs"])["integration"], ["s7"])
+        self.assertEqual(lanes.select(["verification/lobby-browsers/s8.mjs"])["integration"], ["s8"])
 
     def test_shared_harness_modules_run_their_unit_tests_and_every_scenario(self):
         for path in ("verification/lobby-browsers/lib.mjs", "verification/lobby-browsers/wait.mjs"):
@@ -241,10 +242,15 @@ class PlanTests(unittest.TestCase):
         self.assertEqual([step["step"] for step in plan], ["ensure-running", "s5", "s6", "s3"])
         self.assertEqual(plan[2]["starts"], 1)
 
-    def test_the_ballot_scenario_runs_after_the_map_change_and_waits_for_one_start(self):
-        plan = lanes.plan(["s3", "s7", "s6"])
-        self.assertEqual([step["step"] for step in plan], ["ensure-running", "s6", "s7", "s3"])
-        self.assertEqual(plan[2]["starts"], 1)
+    def test_the_staged_map_scenario_runs_after_the_game_over_scenario_and_waits_for_one_start(self):
+        plan = lanes.plan(["s7", "s3", "s5", "s6"])
+        self.assertEqual([step["step"] for step in plan], ["ensure-running", "s5", "s6", "s7", "s3"])
+        self.assertEqual(plan[3]["starts"], 1)
+
+    def test_the_ballot_scenario_runs_after_the_staged_map_scenario_and_waits_for_one_start(self):
+        plan = lanes.plan(["s3", "s8", "s7", "s6"])
+        self.assertEqual([step["step"] for step in plan], ["ensure-running", "s6", "s7", "s8", "s3"])
+        self.assertEqual(plan[3]["starts"], 1)
 
     def test_plan_orders_checks_and_states_each_start_need(self):
         plan = lanes.plan(["owner", "s3", "s1", "gateway"])

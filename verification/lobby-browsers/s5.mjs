@@ -36,7 +36,7 @@ try {
   // Ready is available during downloading; this scenario needs both players loaded.
   await a.waitFor((x) => !x.files && x.actions.includes('Ready'), 'A files', 240000);
   await b.waitFor((x) => !x.files && x.actions.includes('Ready'), 'B files', 240000);
-  await keepRunningMap(a);   // the map ballot has its own scenario (s7)
+  await keepRunningMap(a);   // the map ballot has its own scenario (s8)
   await a.click('Ready');
   await b.click('Ready');
   await a.waitFor((x) => x.inGame && /In the game/.test(x.game), 'Alice playing', 120000);

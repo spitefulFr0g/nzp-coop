@@ -16,7 +16,7 @@ try {
   await a.join('Alice'); await b.join('Bob');
   await a.waitFor((x) => x.actions.includes('Ready'), 'A ready button', 120000);
   await b.waitFor((x) => x.actions.includes('Ready'), 'B ready button', 120000);
-  await keepRunningMap(a);   // the map ballot has its own scenario (s7)
+  await keepRunningMap(a);   // the map ballot has its own scenario (s8)
   await a.click('Ready'); await b.click('Ready');
   await a.waitFor((x) => /Starting in/.test(x.title), 'countdown', 10000);
   log('owner stops the game server mid-countdown');

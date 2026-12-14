@@ -21,7 +21,7 @@ try {
   if (!/Nacht der Untoten/.test(s.map)) throw new Error('choose Nacht der Untoten in the owner panel and run again');
   for (const k of ['A', 'B', 'C', 'D']) await c[k].waitFor((x) => !x.form && !x.files && x.actions.length && !/Retry/.test(x.actions[0]), `${k} files`, 240000);
   log('all four downloaded');
-  await keepRunningMap(c.A);   // Nacht der Untoten stays; the map ballot has its own scenario (s7)
+  await keepRunningMap(c.A);   // Nacht der Untoten stays; the map ballot has its own scenario (s8)
   await c.B.click('Ready'); await c.C.click('Ready');
   await c.A.waitFor((x) => x.roster.filter((r) => /✓ Ready/.test(r)).length === 2, 'two ready');
   s = await c.A.state();

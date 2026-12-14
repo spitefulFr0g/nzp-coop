@@ -573,9 +573,11 @@ try {
     for (const size of [...KEY_SIZES, { width: 320, height: 800 }]) {
       const key = `${size.width}x${size.height}`;
       let selection = null;   // what the stubbed Lobby says about the next map
+      let live = false;       // a Match is running (the Host is not in it)
       const page = await openPage(size, { joined: true, poll: 1, customize: (answer, body) => {
         answer.lobby.countdown = null;
         answer.lobby.maps = MAPS;
+        if (live) Object.assign(answer.lobby, { match_running: true, playing: 1 });
         if (body.op === 'choose' && MAPS.some((m) => m.name === body.map)) selection = { map: body.map, title: MAPS.find((m) => m.name === body.map).title, state: 'preparing' };
         answer.lobby.selection = selection;
       } });
@@ -617,6 +619,15 @@ try {
       check(`next-map expired Countdown shows Waiting for the map ${key}`,
         waiting.title === 'Waiting for F4ll' && waiting.banner === 'Waiting for F4ll' && !waiting.sideways && page.errors.length === 0,
         { waiting, errors: page.errors });
+      // During a live Match the Host's choice is staged for the next one.
+      live = true;
+      selection = { ...selection, state: 'staged' };
+      await page.waitForFunction(() => /Next match: F4ll/.test(document.querySelector('#panel')?.textContent || ''), null, { timeout: 5000 }).catch(() => {});
+      const staged = await page.evaluate(() => ({ panel: document.querySelector('#panel')?.textContent || '',
+        picker: !document.querySelector('#map-choice').hidden, sideways: document.documentElement.scrollWidth > document.documentElement.clientWidth }));
+      check(`next-map choice during a live Match shows it staged ${key}`,
+        /Next match: F4ll/.test(staged.panel) && staged.picker && !staged.sideways && page.errors.length === 0,
+        { staged, errors: page.errors });
       const focus = await focusProblems(page);
       check(`next-map control focus rings ${key}`, focus.length === 0, { problems: [...focus], stops: focus.stops });
       if (process.env.LAYOUT_SHOTS) await page.screenshot({ path: path.join(OUT, `mapchoice-${key}.png`), fullPage: true });

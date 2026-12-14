@@ -33,7 +33,7 @@ try {
   await g.click('Ready');
   // 3. Others join and Ready: the countdown starts although Gus is still downloading
   for (const x of [a, b, c]) await x.waitFor((y) => y.actions.includes('Ready'), 'ready button', 120000);
-  await keepRunningMap(a);   // the map ballot has its own scenario (s7)
+  await keepRunningMap(a);   // the map ballot has its own scenario (s8)
   await a.click('Ready'); await b.click('Ready'); await c.click('Ready');
   s = await g.waitFor((x) => /Starting in/.test(x.title), 'countdown with Gus downloading', 15000);
   check('the countdown starts while a Ready player is still downloading', /game files/.test(s.files) && s.roster.length === 4 && s.roster.every((r) => /✓ Ready/.test(r)), s);
