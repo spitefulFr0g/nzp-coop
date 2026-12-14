@@ -19,7 +19,7 @@
     nightArt: $('night-art'), mapArt: $('map-art'), mapImage: $('map-image'), mapLabel: $('map-label'), mapTitle: $('map-title'), mapAuthor: $('map-author'),
     game: $('game-view'), gameStatus: $('game-status'), canvas: $('game-canvas'), back: $('back-button'),
     fill: $('fill-button'), fullscreen: $('fullscreen-button'), matchCard: $('match-card'),
-    mapChoice: $('map-choice'), mapSelect: $('map-select'), mapSet: $('map-set')
+    mapChoice: $('map-choice'), mapSelect: $('map-select'), mapSet: $('map-set'), mapRetry: $('map-retry')
   };
   const filePaths = { 'default.fmf': 'default.fmf', 'nzp/game.pk3': 'nzp/game.pk3', 'nzp/progs.pk3': 'nzp/progs.pk3' };
   const fileWeights = { 'default.fmf': 0, 'nzp/game.pk3': 98, 'nzp/progs.pk3': 2 };
@@ -52,6 +52,7 @@
   let leavingOnPurpose = false;
   const engine = { sockets: [], audio: [] };   // the engine's connections and sound, to stop them after Game Over
   let problemShown = false;
+  let retrySent = false;    // the Host's Retry is on its way
   let mapPicked = false;    // the Host changed the map picker since it was last filled in
 
   // The engine adds a capture-phase beforeunload listener that always blocks
@@ -839,10 +840,13 @@
   }
 
   // The next map: what everyone sees while it is prepared, and the Host's picker.
+  const SELECTION_FAILED = ['failed', 'start_limit'];
   function selectionText(selection) {
     if (!selection) return '';
     if (selection.state === 'waiting') return `Waiting for ${selection.title}`;
     if (selection.state === 'preparing') return `Preparing ${selection.title}`;
+    if (selection.state === 'failed') return `Couldn’t prepare ${selection.title}`;
+    if (selection.state === 'start_limit') return 'Server start limit reached. Try again in a few minutes.';
     return '';
   }
 
@@ -850,6 +854,12 @@
     const maps = Array.isArray(lobby.maps) ? lobby.maps : [];
     const show = Boolean(you && you.host && you.phase === 'gathering' && !lobby.match_running && maps.length);
     els.mapChoice.hidden = !show;
+    // Retry the failed (or refused) map: updated in place, so keyboard focus survives polling.
+    const retry = show && Boolean(lobby.selection) && SELECTION_FAILED.includes(lobby.selection.state);
+    if (!retry && !els.mapRetry.hidden && document.activeElement === els.mapRetry) els.mapSelect.focus();
+    els.mapRetry.hidden = !retry;
+    if (retry) els.mapRetry.setAttribute('aria-label', `Retry ${lobby.selection.title}`);
+    retrySent = false;
     if (!show) { mapPicked = false; return; }
     // Updated in place, never rebuilt on a check-in: focus and the Host's pick survive polling.
     const key = maps.map((m) => `${m.name}\n${m.title}`).join('\n');
@@ -900,7 +910,8 @@
     if (lobby.waiting_for_server) bannerText = 'Everyone’s ready, waiting for the server. The countdown begins by itself once it’s up.';
     const preparing = selectionText(lobby.selection);
     if (preparing && !lobby.notice) bannerText = preparing;
-    setBanner(preparing && !lobby.notice ? 'starting' : status.state === 'stopped' ? 'stopped' : status.state, bannerText);
+    const failed = Boolean(lobby.selection) && SELECTION_FAILED.includes(lobby.selection.state);
+    setBanner(preparing && !lobby.notice ? (failed ? 'failed' : 'starting') : status.state === 'stopped' ? 'stopped' : status.state, bannerText);
     renderMapChoice(lobby, you);
 
     renderRoster(lobby);
@@ -964,6 +975,7 @@
       else actions.push(button(f.state === 'done' ? 'Drop in →' : 'Drop in (downloading…)', 'dropin', { disabled: f.state !== 'done' }));
     } else {
       if (lobby.countdown !== null && lobby.countdown !== undefined) title = `Starting in ${Math.max(1, Math.ceil(lobby.countdown))}`;
+      else if (lobby.selection && lobby.selection.state === 'start_limit') title = 'Server start limit reached';
       else if (preparing) title = preparing;
       else if (lobby.waiting_for_server) title = 'Waiting for the server';
       actions.push(you.ready
@@ -1005,6 +1017,13 @@
     clearMessage();
     mapPicked = false;
     send('choose', { map: els.mapSelect.value });
+  });
+  els.mapRetry.addEventListener('click', () => {
+    // Sent once until the next answer; not disabled, so keyboard focus stays on it.
+    if (retrySent) return;
+    retrySent = true;
+    clearMessage();
+    send('retry');
   });
   els.back.addEventListener('click', () => { leavingOnPurpose = true; location.reload(); });
 

@@ -18,12 +18,16 @@
 //     bright synthetic ones (white, yellow) that stand in for light map art;
 //   - the Host's next-map control (mapchoice): reached and used with the keyboard alone, the
 //     pick and focus kept across polling updates, Enter sends the choice, then "Preparing" and
-//     "Waiting for" the map title shown, with no sideways scroll at phone and desktop widths.
+//     "Waiting for" the map title shown, with no sideways scroll at phone and desktop widths;
+//   - preparation recovery (recovery): "Couldn't prepare" the map and the start-limit message
+//     shown to everyone and readable, the Host's Retry reached and pressed with the keyboard,
+//     its focus kept across polling updates, then "Preparing" again; only the Host gets Retry,
+//     at phone and desktop widths with no sideways scroll.
 //
 // Run: PLAYWRIGHT_CORE=... CHROME=... node verification/lobby-browsers/layout.mjs
 // Environment: PLAYWRIGHT_CORE, CHROME as lib.mjs; NZP_OUT output directory (default ./out);
 // LAYOUT_WIDTHS to override the widths ("390x844,1200x800");
-// LAYOUT_PARTS to run only some parts ("layout,game,caption,dispatch,responsive,mapchoice",
+// LAYOUT_PARTS to run only some parts ("layout,game,caption,dispatch,responsive,mapchoice,recovery",
 // the default all; game is the game view, focus and contrast). Exit 1 when any check fails. Writes <NZP_OUT>/layout.json,
 // layout-<theme>-<state>-<w>x<h>.png for each failing state (every state with LAYOUT_SHOTS=1)
 // and, with THEME_SHOTS=1, theme-<theme>-<page>-<w>x<h>.png at 390x844 and 1200x800.
@@ -65,7 +69,7 @@ function png(width, height, [r, g, b]) {
   return Buffer.concat([Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]), chunk('IHDR', ihdr), chunk('IDAT', zlib.deflateSync(raw)), chunk('IEND', Buffer.alloc(0))]);
 }
 const BACKDROPS = { dark: png(640, 360, [74, 62, 48]), white: png(640, 360, [255, 255, 255]), yellow: png(640, 360, [255, 240, 0]) };
-const PARTS = new Set((process.env.LAYOUT_PARTS || 'layout,game,caption,dispatch,responsive,mapchoice').split(','));
+const PARTS = new Set((process.env.LAYOUT_PARTS || 'layout,game,caption,dispatch,responsive,mapchoice,recovery').split(','));
 
 // joined: this browser is Alice (host, Ready) with a countdown running; otherwise a visitor.
 function lobbyAnswer({ image, joined = false, poll = 2, lastMatch }) {
@@ -239,7 +243,7 @@ async function paintProblems(page) {
 // The surface is the page or card colour; for the game canvas (ring drawn inside it) that is
 // the empty canvas here, not gameplay imagery.
 const FOCUS_VIEWS = {
-  lobby: ['.brand', '.account-link', '#player-name', '#join-button', '#match-card-toggle', '#actions button:not(:disabled)', '#map-select', '#map-set', '#dispatch-start button:not(:disabled)', '.dispatch-menu a', '.footer a'],
+  lobby: ['.brand', '.account-link', '#player-name', '#join-button', '#match-card-toggle', '#actions button:not(:disabled)', '#map-select', '#map-set', '#map-retry:not([hidden])', '#dispatch-start button:not(:disabled)', '.dispatch-menu a', '.footer a'],
   game: ['.brand', '.account-link', '#fill-button', '#fullscreen-button', '#back-button', '#game-canvas', '.footer a']
 };
 async function focusProblems(page) {
@@ -616,6 +620,71 @@ try {
       const focus = await focusProblems(page);
       check(`next-map control focus rings ${key}`, focus.length === 0, { problems: [...focus], stops: focus.stops });
       if (process.env.LAYOUT_SHOTS) await page.screenshot({ path: path.join(OUT, `mapchoice-${key}.png`), fullPage: true });
+      await page.close();
+    }
+  }
+  if (PARTS.has('recovery')) {
+    const MAPS = [{ name: 'ndu', title: 'Nacht der Untoten' }, { name: '4all', title: 'F4ll' }];
+    const LIMIT = 'Server start limit reached. Try again in a few minutes.';
+    const shown = (page) => page.evaluate(() => {
+      const retry = document.querySelector('#map-retry');
+      const banner = document.querySelector('#banner');
+      const vw = document.documentElement.clientWidth;
+      const box = retry && !retry.hidden ? retry.getBoundingClientRect() : null;
+      const text = banner.hidden ? null : banner.getBoundingClientRect();
+      return { title: document.querySelector('#launch-title').textContent,
+        banner: banner.hidden ? '' : document.querySelector('#banner-text').textContent,
+        retry: Boolean(box), retryHeight: box ? Math.round(box.height) : 0,
+        inside: (!box || (box.left >= 0 && box.right <= vw)) && (!text || (text.left >= 0 && text.right <= vw)),
+        sideways: document.documentElement.scrollWidth > vw };
+    });
+    for (const size of [...KEY_SIZES, { width: 320, height: 800 }]) {
+      const key = `${size.width}x${size.height}`;
+      for (const [state, words] of [['failed', 'Couldn’t prepare F4ll'], ['start_limit', LIMIT]]) {
+        let selection = { map: '4all', title: 'F4ll', state };
+        const page = await openPage(size, { joined: true, poll: 1, customize: (answer, body) => {
+          answer.lobby.countdown = null;
+          answer.lobby.maps = MAPS;
+          if (body.op === 'retry') selection = { ...selection, state: 'preparing' };
+          answer.lobby.selection = selection;
+        } });
+        await page.waitForSelector('#map-retry:not([hidden])', { timeout: 5000 }).catch(() => {});
+        const failed = await shown(page);
+        check(`recovery ${state}: everyone sees why and the Host gets Retry ${key}`,
+          failed.banner === words && failed.retry && failed.retryHeight >= 44 && failed.inside && !failed.sideways, failed);
+        // Keyboard only: Tab from the Set map button to Retry, and keep focus across two polls.
+        await page.focus('#map-set');
+        await page.keyboard.press('Tab');
+        const polled = page.lobbyOps.length;
+        await page.waitForTimeout(2600);
+        const kept = await page.evaluate(() => document.activeElement?.id);
+        const polls = page.lobbyOps.length - polled;
+        check(`recovery ${state}: Retry reached by keyboard and focus survives polling ${key}`, kept === 'map-retry' && polls >= 2, { kept, polls });
+        const focus = await focusProblems(page);
+        check(`recovery ${state}: focus rings ${key}`, focus.length === 0, { problems: [...focus], stops: focus.stops });
+        await page.focus('#map-set');
+        await page.keyboard.press('Tab');
+        await page.keyboard.press('Enter');
+        await page.waitForFunction(() => /Preparing F4ll/.test(document.querySelector('#launch-title').textContent), null, { timeout: 5000 }).catch(() => {});
+        const after = await shown(page);
+        const sent = page.lobbyOps.filter((o) => o.op === 'retry').length;
+        const focusAfter = await page.evaluate(() => document.activeElement?.id);
+        check(`recovery ${state}: Enter on Retry sends it and shows Preparing ${key}`,
+          sent === 1 && after.title === 'Preparing F4ll' && after.banner === 'Preparing F4ll' && !after.retry && focusAfter === 'map-select'
+            && page.errors.length === 0, { sent, after, focusAfter, errors: page.errors });
+        if (process.env.LAYOUT_SHOTS) await page.screenshot({ path: path.join(OUT, `recovery-${state}-${key}.png`), fullPage: true });
+        await page.close();
+      }
+      // Another player: the same status, no Retry.
+      const page = await openPage(size, { joined: true, poll: 1, customize: (answer) => {
+        answer.lobby.countdown = null;
+        answer.lobby.members = answer.lobby.members.map((m) => ({ ...m, host: m.name === 'Bob' }));
+        answer.lobby.you = { ...answer.lobby.you, host: false };
+        answer.lobby.selection = { map: '4all', title: 'F4ll', state: 'failed' };
+      } });
+      await page.waitForFunction(() => /Couldn’t prepare F4ll/.test(document.querySelector('#banner-text').textContent), null, { timeout: 5000 }).catch(() => {});
+      const other = await shown(page);
+      check(`recovery: other players see the failure without Retry ${key}`, other.banner === 'Couldn’t prepare F4ll' && !other.retry && !other.sideways, other);
       await page.close();
     }
   }

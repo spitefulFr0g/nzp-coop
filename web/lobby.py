@@ -18,6 +18,9 @@ choice a selection and an attempt identity and asks the supervisor to prepare
 it (preparation, prepared). The Countdown starts, and an expired one releases
 its players, only once the supervisor's published evidence shows that map
 running for that selection and attempt on the current server run.
+A refused or failed preparation (published progress for that exact selection and
+attempt) keeps the selection, the start signal and everyone's place and holds the
+Join line; the Host retries it under a new attempt, or chooses another map.
 
 Each member's own browser is the authority on whether it is connecting,
 connected or playing (it reads the engine console). The lobby is the authority
