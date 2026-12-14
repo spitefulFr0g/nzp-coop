@@ -71,7 +71,7 @@ MAX_PLAYERS = 4        # the most the game allows; NZP_MAX_PLAYERS (sv_playerslo
 MAX_MEMBERS = 16
 LIST_QUIET = 8.0       # after Game Over, ignore server player lists probed earlier than this
 LIST_LEAVE = 2.0       # ... and earlier than this after the last returning page checked back in (fresh)
-REASK = 5.0            # a preparation request left unanswered and not taken up is sent again after this
+REASK = 20.0           # seconds without published progress before resending an unanswered request
 STAT_KEYS = ("rounds", "kills", "downs", "revives", "points")
 GAME_RELEASE = re.compile(r"[0-9a-f]{16}")
 
@@ -102,7 +102,7 @@ class Selection:
     failure: str | None = None       # None, FAILED or START_LIMIT: this attempt will not run
     owner: int | None = None         # the Owner's map choice, run under this fence epoch (never prepared)
     sent: dict[str, Any] | None = None   # the preparation request for this attempt, as sent
-    unanswered: float | None = None  # when that request last went without an answer
+    reask_at: float | None = None    # earliest resend time for an unanswered request
 
     def __post_init__(self):
         self.id = self.id or secrets.token_hex(8)
@@ -428,6 +428,9 @@ class Lobby:
             self.owner_hold = None
         progress = status.get("preparation")
         self._preparation_failed(progress)
+        chosen = self.selection
+        if chosen is not None and chosen.reask_at is not None and self._taken_up(chosen):
+            chosen.reask_at = now + REASK
         # The game down while the supervisor works on (or failed) one of this Lobby's own
         # preparations, the latest or one it superseded, is not an Owner stop or a crash.
         lobby_work = (isinstance(progress, dict) and progress.get("selection") in self.requested
@@ -435,7 +438,6 @@ class Lobby:
         # So is a new run for the latest selection's exact attempt that was still unconfirmed:
         # dropping that selection would reopen the ballot. A crash or Owner restart of a run
         # already confirmed for it is still an ordinary restart.
-        chosen = self.selection
         if (restarted and not lobby_work and not was_confirmed and chosen is not None and chosen.dispatched
                 and (status.get("map"), status.get("selection"), status.get("attempt")) == (chosen.map, chosen.id, chosen.attempt)):
             lobby_work = True
@@ -602,18 +604,17 @@ class Lobby:
         return not self.match_running() and not any(m.ended for m in self.members.values())
 
     def preparation(self, now: float) -> dict[str, str] | None:
-        """The preparation request still to send for the latest selection, at most once,
-        and only once the Match before it is over. A request that went unanswered is
-        sent again, unchanged, every REASK while the supervisor shows no sign of it."""
+        """Send the latest selection once the previous Match is over. Resend an
+        unanswered request unchanged after REASK seconds without published progress."""
         chosen = self.selection
         if chosen is None or not self.match_over():
             return None
         if chosen.dispatched:
-            if chosen.unanswered is None or now - chosen.unanswered < REASK or self._taken_up(chosen):
+            if chosen.reask_at is None or now < chosen.reask_at:
                 return None
-            chosen.unanswered = None
+            chosen.reask_at = None
             return chosen.sent
-        chosen.dispatched, chosen.unanswered = True, None
+        chosen.dispatched, chosen.reask_at = True, None
         if chosen.id not in self.requested:
             self.requested.append(chosen.id)
         self.expect_restart()
@@ -635,7 +636,7 @@ class Lobby:
         chosen = self.selection
         if chosen is None or (chosen.id, chosen.attempt) != (request.get("selection"), request.get("attempt")):
             return
-        chosen.unanswered = now if reply is None else None
+        chosen.reask_at = now + REASK if reply is None else None
         if reply is None:
             return
         if reply.get("ok") is True and reply.get("outcome") == "preparing":

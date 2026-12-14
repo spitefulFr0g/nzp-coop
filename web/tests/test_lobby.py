@@ -1455,17 +1455,52 @@ class LobbyMapChoiceEndpoint(MapLobbyFixture, unittest.TestCase):
         self.outcome = "no-reply"                 # the supervisor's socket is not answering
         self.choose("Alice", "4all")
         first = self.requests[-1]
-        self.clock.now += 1
-        self.assertEqual(self.say("Alice")["lobby"]["selection"]["state"], "preparing")
-        self.assertEqual(len(self.requests), 1)   # not at every check-in
-        self.outcome = "not_running"              # it answers again: the game is stopped
-        self.clock.now += 5
-        view = self.say("Alice")["lobby"]
+        for seconds in (5, 14):                   # still waiting at 5 and 19 seconds
+            view = self.everyone_checks_in(seconds)["Alice"]
+            self.assertEqual(view["selection"]["state"], "preparing")
+            self.assertEqual(self.requests, [first])
+        self.everyone_checks_in(1)
         self.assertEqual(self.requests, [first, first])       # the same selection and attempt
+        for seconds in (10, 9):                   # another timeout starts a fresh wait
+            self.everyone_checks_in(seconds)
+            self.assertEqual(len(self.requests), 2)
+        self.outcome = "not_running"              # it answers again: the game is stopped
+        view = self.everyone_checks_in(1)["Alice"]
+        self.assertEqual(self.requests, [first, first, first])
         self.assertEqual(view["selection"]["state"], "failed")
-        self.clock.now += 10
-        self.say("Alice")
-        self.assertEqual(len(self.requests), 2)               # answered: never again
+        self.everyone_checks_in(10)
+        self.everyone_checks_in(10)
+        self.assertEqual(len(self.requests), 3)               # answered: never again
+
+    def test_published_preparation_or_run_keeps_an_unanswered_request_from_being_resent(self):
+        self.join("Alice")
+        self.outcome = "no-reply"
+        self.choose("Alice", "4all")
+        request = self.requests[-1]
+        self.progress(request, "waiting")
+        for _ in range(2):
+            self.everyone_checks_in(10)
+        self.assertEqual(self.requests, [request])
+        self.prepared("inv-2", request)            # only the run now names this attempt
+        for _ in range(2):
+            self.everyone_checks_in(10)
+        self.assertEqual(self.requests, [request])
+
+    def test_resending_waits_twenty_seconds_after_the_last_matching_progress(self):
+        self.join("Alice")
+        self.outcome = "no-reply"
+        self.choose("Alice", "4all")
+        request = self.requests[-1]
+        self.server("ready", "inv-1", players=["Zed"])  # waiting for the old game to empty
+        self.progress(request, "waiting")
+        self.everyone_checks_in(10)
+        self.server("ready", "inv-1")
+        self.progress(dict(request, attempt="0" * 16), "waiting")
+        self.everyone_checks_in(10)
+        self.everyone_checks_in(9)
+        self.assertEqual(self.requests, [request])
+        self.everyone_checks_in(1)
+        self.assertEqual(self.requests, [request, request])
 
     def test_a_recorded_failure_holds_the_countdown_even_if_that_attempt_is_confirmed_later(self):
         # The view holds the Join line while a failure is shown; the rules must agree, or

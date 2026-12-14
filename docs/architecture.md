@@ -92,10 +92,11 @@ then answers at once:
 - an error: `unknown_map`, `not_running` (a stopped game stays stopped),
   `start-limit-hit` or `owner_action` (below).
 
-No answer at all (the auth app waits 3 s, and the supervisor may still be stopping the
-previous game) is not a refusal: the Lobby keeps the selection dispatched and lets the
-published progress decide. While neither that progress nor the running game names the
-request's selection and attempt, the Lobby sends the same request again every 5 s.
+The auth app waits 3 s for an answer. The supervisor may still be stopping the previous
+game when the call times out, so the Lobby keeps the selection dispatched without
+recording a refusal. It resends the same request only after 20 s in which neither the
+supervisor's published `preparation` nor the running game names the request's selection
+and attempt. Each unanswered resend starts another 20 s wait.
 
 One preparation is outstanding at a time and the latest request wins: a superseded one
 starts nothing, even when a refusal supersedes it. A repeat of the current selection and
