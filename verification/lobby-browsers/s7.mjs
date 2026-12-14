@@ -7,10 +7,10 @@
 // status queries.
 import { Client, keepRunningMap, log, readiness, sleep, startBudget, waitEmpty, OUT, t } from './lib.mjs';
 import fs from 'node:fs';
+import { people, placesKept } from './acceptance.mjs';
 
 const results = [];
 const check = (name, ok, detail) => { results.push({ name, ok: Boolean(ok), detail }); log(ok ? 'PASS' : 'FAIL', name, detail ? JSON.stringify(detail) : ''); };
-const people = (s) => s.roster.map((row) => row.replace(/\(you\)/, '').replace(/Joining….*|Playing/, '').trim());
 const lineTime = (c, re) => { const l = c.lines.find((x) => re.test(x)); return l ? Number(l.split(' ')[0]) : null; };
 const GO = /\[INFO\]: (Game over|Escaped) at round/;
 const BACK = /\[launcher\] back to the lobby/;
@@ -92,11 +92,14 @@ try {
   await a.click('Ready');
   await b.click('Ready');
   s = await a.waitFor((x) => x.roster.length === 2 && x.roster.every((r) => !/Not ready/.test(r)), 'both Ready', 10000);
-  const order = people(s);
+  const order = people(s.roster);
   check('places and Host recorded before entry', order[0].startsWith(NA) && /HOST/.test(s.roster[0]), { order, roster: s.roster });
   const enter = await Promise.all([[a, 'A'], [b, 'B']].map(([c, label]) => c.waitFor((x) => {
     if (titles[label].at(-1) !== x.title) titles[label].push(x.title);
-    if (!x.inGame && x.roster.length === 2 && JSON.stringify(people(x)) !== JSON.stringify(order)) titles[label].push(`ORDER ${people(x)}`);
+    // Ready shows until entry starts; then the rows' status is the entry's (placesKept).
+    if (!x.inGame && x.roster.length === 2 && !placesKept({ title: x.title, roster: people(x.roster) }, order)) {
+      titles[label].push(`ORDER ${people(x.roster)}`);
+    }
     return x.inGame && /In the game/.test(x.game);
   }, `${label} in the next Match`, 240000)));
   check('both enter the next Match without pressing Play again', enter.every((x) => x.inGame), titles);

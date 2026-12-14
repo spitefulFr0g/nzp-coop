@@ -4,7 +4,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import {
-  people, recordedFacts, keptFacts, resultSeenFirst, evidenceBeforeEntry, inOrder, automaticEntry, playerEvidence
+  people, recordedFacts, keptFacts, placesKept, resultSeenFirst, evidenceBeforeEntry, inOrder, automaticEntry, playerEvidence
 } from '../lobby-browsers/acceptance.mjs';
 
 const OLD = { run: 'run-old', preparation: { map: 'ndu', selection: 'aaaaaaaaaaaaaaaa', attempt: 'x', state: 'ready' } };
@@ -28,6 +28,25 @@ test('the recorded facts must hold in every view taken during preparation, and t
   const changed = keptFacts([view('A', facts), view('B', ['BobHOST✓ Ready', 'Alice✓ Ready'])], facts);
   assert.equal(changed.ok, false);
   assert.deepEqual(changed.detail.changed.map((v) => v.label), ['B']);
+});
+
+test('while players enter, places and Host must hold; Ready may give way only to the entry status', () => {
+  const facts = ['AliceHOST✓ Ready', 'Bob✓ Ready'];
+  const view = (title, rows) => ({ title, roster: people(rows) });
+  // Preparation and countdown: the recorded rows exactly, Ready included.
+  assert.equal(placesKept(view('Starting in 3', ['AliceHOST(you)✓ Ready', 'Bob✓ Ready']), facts), true);
+  assert.equal(placesKept(view('Preparing Nacht der Untoten', ['AliceHOST(you)✓ Ready', 'BobJoining… #2']), facts), false,
+    'entering before the countdown ends');
+  assert.equal(placesKept(view('Waiting for Nacht der Untoten', ['AliceHOST(you)✓ Ready', 'BobNot ready']), facts), false,
+    'Ready lost during preparation');
+  // Entry: each row is the recorded one, or the same place and Host now joining or playing.
+  assert.equal(placesKept(view('Joining the match…', ['AliceHOST(you)Joining…', 'BobJoining… #2']), facts), true);
+  assert.equal(placesKept(view('You’re next', ['AliceHOSTPlaying', 'Bob(you)✓ Ready']), facts), true);
+  assert.equal(placesKept(view('You’re next', ['BobHOST(you)Joining…', 'AliceJoining… #2']), facts), false, 'Host moved');
+  assert.equal(placesKept(view('You’re next', ['BobJoining…', 'AliceHOSTPlaying']), facts), false, 'places swapped');
+  assert.equal(placesKept(view('You’re next', ['AliceHOSTPlaying', 'Bob(you)Not ready']), facts), false,
+    'Ready lost while waiting to enter');
+  assert.equal(placesKept(view('You’re next', ['AliceHOSTPlaying']), facts), false, 'a player is missing');
 });
 
 test('the old server must stay untouched until both pages have finished showing Game Over', () => {

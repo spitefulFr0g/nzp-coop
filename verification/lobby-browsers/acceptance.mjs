@@ -21,6 +21,18 @@ export function keptFacts(views, facts) {
   return { ok: views.length > 0 && changed.length === 0, detail: { views: views.length, facts, changed: changed.slice(0, 5) } };
 }
 
+// One view of the Lobby, { title, roster: people(...) }, from the recorded facts until the
+// page is in the game. While the map is prepared and counted down the rows are the facts
+// exactly. Once entry starts a row's "✓ Ready" gives way to the entry status (which people()
+// strips), so each row is then its fact or the same place and Host without it.
+const PREPARING = /^(Preparing|Waiting for|Starting in) /;
+export function placesKept(view, facts) {
+  const rows = view.roster;
+  if (rows.length !== facts.length) return false;
+  if (PREPARING.test(view.title)) return rows.every((row, i) => row === facts[i]);
+  return rows.every((row, i) => row === facts[i] || row === facts[i].replace(/✓ Ready$/, ''));
+}
+
 // samples: [{ start, end, run, state, preparation }] in scenario seconds; seen/back: per page,
 // when it logged Game Over and when it left the result for the Lobby. Every read that ended
 // before both pages had left (less `margin` for console delivery) must show the old run
