@@ -287,8 +287,8 @@ python3 verification/lanes.py summarize fast.json run.json build.json --bytes re
   `NZP_CONTAINER` is already set to another container, it stops before doing anything.
 - **Start budget:** the game refuses more than 6 starts in 300 s. `integration` runs
   steps in a fixed order (start the game if stopped, gateway, s1, s2, s4, s5, s6, s7, s8,
-  s9, s3, screenshots, owner) and, before a step that starts the game (s6, s7, s8 and s3 one
-  start each, `check_owner.py` six), waits until the supervisor's own count
+  s9, s10, s3, screenshots, owner) and, before a step that starts the game (s6, s7, s8 and s3
+  one start each, s10 two, `check_owner.py` six), waits until the supervisor's own count
   (`nzp-ctl status`: `starts_in_window`) leaves room. s3 does the same itself. Neither
   queries the game. A wait is reported (`lanes: start budget: ... waiting`) and recorded
   as the step's `budget_wait_s`; only a wait longer than `--budget-timeout` fails.
@@ -478,6 +478,34 @@ sent with Enter, succeeds and the still-valid start signal starts the Countdown.
 Host chooses another map and the first again; the superseded choice's completion arrives
 first and starts nothing, the latest one starts the Countdown. Both players turn Ready off
 before any Countdown ends, so nobody enters the real game.
+
+s10 (two game starts, run after s9) is the spec's end-to-end acceptance check for the next
+Match on a different map. Two browser profiles join in a recorded order (Alice, then Bob;
+Alice is Host) and play a Match on the running map to Game Over. Then twice, once with the
+map settled by the ballot and once by the Host's picker during the next ballot (which ends
+it at once):
+
+- both pages finish showing Game Over (about four seconds each) while every read of the
+  supervisor's `readiness.json` (every 0.3 s, a file read) still shows the old run ready
+  and no preparation asked for; the first changed read comes after both have left;
+- both press Ready; the roster's places, Host and Ready are recorded, and every view on
+  both pages during "Preparing", "Waiting for" and the Countdown keeps them;
+- both pages name the selected map while it is prepared, and the supervisor's evidence
+  (state `ready`, the map, a new 16-hex selection, a new run) is published after the
+  choice and stays the same until the first page is released;
+- the Join line connects Alice, then Bob, each page reloading once by itself for the
+  Match; the join form shows only while that reload resumes the player (within 5 s);
+- in the game, each player's own engine console, typed as text input, answers `mapname`
+  with the selected map and `users` (the engine's own scoreboard) with both players. Three
+  shots and a reload (`r`) lower the reserve ammunition (`echo $ammo`), which only happens
+  when the server applies that player's input. The supervisor's published player list
+  names both players on that map.
+
+The judgements live in `acceptance.mjs` and are unit-tested on recorded examples by
+`verification/tests/test_acceptance.mjs` (run by the verification suite). An idle player
+is downed within about a minute, so each player's control check starts the moment that
+player is in. Whether each player can see the other's character on screen is not checked
+by machine. The two gameplay pictures each player's page takes are kept as evidence.
 
 Layout fix, test first (headless Chromium; Impact and Trebuchet MS were not installed, so
 the fallback fonts rendered; `document.fonts.status` was `loaded` in every check):
