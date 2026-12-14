@@ -1,7 +1,7 @@
 // Scenario 3: the owner stops the game mid-countdown and starts it again; the countdown
 // starts again by itself; the login/lobby app restarts mid-match and browsers rejoin;
 // Back to launcher. Owner actions use nzp-ctl, the same commands as the owner panel.
-import { Client, log, sleep, readiness, waitEmpty, ctl, OUT, ORIGIN, t, startBudget, waitHttp } from './lib.mjs';
+import { Client, keepRunningMap, log, sleep, readiness, waitEmpty, ctl, OUT, ORIGIN, t, startBudget, waitHttp } from './lib.mjs';
 import fs from 'node:fs';
 
 const results = [];
@@ -16,6 +16,7 @@ try {
   await a.join('Alice'); await b.join('Bob');
   await a.waitFor((x) => x.actions.includes('Ready'), 'A ready button', 120000);
   await b.waitFor((x) => x.actions.includes('Ready'), 'B ready button', 120000);
+  await keepRunningMap(a);   // the map ballot has its own scenario (s7)
   await a.click('Ready'); await b.click('Ready');
   await a.waitFor((x) => /Starting in/.test(x.title), 'countdown', 10000);
   log('owner stops the game server mid-countdown');
@@ -29,8 +30,13 @@ try {
   ctl('start');
   s = await a.waitFor((x) => x.server === 'Ready to play', 'reachable again', 120000);
   check('after the outage both players are still in the lobby, Ready kept, same names', s.roster.length === 2 && s.roster.every((r) => /✓ Ready/.test(r)), s.roster);
-  s = await a.waitFor((x) => /Starting in/.test(x.title) || x.inGame, 'countdown again by itself', 15000);
-  check('countdown starts again by itself once the server is ready', true, s.title);
+  // The Owner's restart dropped the Lobby's map selection, so everyone still being Ready opens
+  // the map ballot by itself; the Host keeps the running map (no further game start).
+  s = await a.waitFor((x) => /Starting in|Voting for the next map/.test(x.title) || x.inGame, 'the start signal again by itself', 15000);
+  check('everyone still Ready starts again by itself once the server is ready', true, s.title);
+  if (/Voting/.test(s.title)) await keepRunningMap(a);
+  s = await a.waitFor((x) => /Starting in/.test(x.title) || x.inGame, 'countdown again', 15000);
+  check('the countdown follows on the running map', true, s.title);
   await a.waitFor((x) => /In the game/.test(x.game), 'A playing', 90000);
   await b.waitFor((x) => /In the game/.test(x.game), 'B playing', 90000);
   check('both in the match after the restart', true);

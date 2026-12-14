@@ -1,6 +1,6 @@
 // Scenario 2: 4 players + a 5th. Start now with a not-Ready player, a 3-player join line,
 // a Drop in queued behind the release, Match full at 4, a closed tab.
-import { Client, log, sleep, readiness, sockets, waitEmpty, OUT, t } from './lib.mjs';
+import { Client, keepRunningMap, log, sleep, readiness, sockets, waitEmpty, OUT, t } from './lib.mjs';
 import fs from 'node:fs';
 
 const results = [];
@@ -21,6 +21,7 @@ try {
   if (!/Nacht der Untoten/.test(s.map)) throw new Error('choose Nacht der Untoten in the owner panel and run again');
   for (const k of ['A', 'B', 'C', 'D']) await c[k].waitFor((x) => !x.form && !x.files && x.actions.length && !/Retry/.test(x.actions[0]), `${k} files`, 240000);
   log('all four downloaded');
+  await keepRunningMap(c.A);   // Nacht der Untoten stays; the map ballot has its own scenario (s7)
   await c.B.click('Ready'); await c.C.click('Ready');
   await c.A.waitFor((x) => x.roster.filter((r) => /✓ Ready/.test(r)).length === 2, 'two ready');
   s = await c.A.state();

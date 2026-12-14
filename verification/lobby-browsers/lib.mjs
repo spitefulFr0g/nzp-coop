@@ -158,6 +158,33 @@ export function readiness() {
   try { return JSON.parse(inContainer('cat', '/run/nzp/game/readiness.json')); } catch { return null; }
 }
 
+// Published supervisor evidence until `pred` holds (no game query).
+export async function waitEvidence(pred, what, timeout = 30000) {
+  const end = Date.now() + timeout;
+  let r;
+  while (Date.now() < end) {
+    r = readiness();
+    if (r && pred(r)) return r;
+    await sleep(500);
+  }
+  throw new Error(`timed out waiting for ${what}; last evidence ${JSON.stringify(r && { state: r.state, map: r.map, selection: r.selection })}`);
+}
+
+// A start signal on an unsettled map opens a ballot. Scenarios about other things settle the
+// upcoming map first: the Host picks the map already running, the supervisor binds that run
+// to the selection (no game start), and a start signal then leads straight to the Countdown.
+// Usable before a start signal or during a ballot (a Host choice closes it).
+export async function keepRunningMap(host) {
+  const before = readiness();
+  if (!before?.map) throw new Error('no running map in the published evidence');
+  await host.page.waitForSelector(`#map-select option[value="${before.map}"]`, { state: 'attached', timeout: 30000 });
+  await host.page.selectOption('#map-select', before.map);
+  await host.page.click('#map-set');
+  await waitEvidence((r) => r.state === 'ready' && r.map === before.map && r.selection && r.selection !== before.selection
+    && r.invocation_id === before.invocation_id, `the running map ${before.map} bound to a new selection`);
+  await host.waitFor((x) => !/^(Preparing|Voting)/.test(x.title), 'the running map confirmed', 15000);
+}
+
 export function sockets() {
   // Established connections to the game's loopback port inside the container (no status query used).
   const lines = inContainer('cat', '/proc/net/tcp').split('\n').slice(1);

@@ -33,11 +33,15 @@ A lobby player who has said they're set to start; their game files may still be 
 _Avoid_: Loaded, waiting
 
 **Start signal**:
-The lobby's decision to start the next match: everyone gathering being Ready, or the host's Start now. It leads to the countdown. It ends when anyone turns Ready off, when an everyone-Ready signal stops holding (a newcomer, say), or when the game server stops being up, except through a restart the lobby asked for itself.
+The lobby's decision to start the next match: everyone gathering being Ready, or the host's Start now. It opens the ballot when the next match's map isn't chosen yet, and leads to the countdown. It ends when anyone turns Ready off, when an everyone-Ready signal stops holding (a newcomer, say), or when the game server stops being up, except through a restart the lobby asked for itself.
 _Avoid_: Start intent, trigger
 
+**Ballot**:
+The seven-second vote between two random co-op maps that a start signal opens when the next match's map isn't chosen yet. Everyone gathering has one vote they can change until it closes; the most votes win and a tie is drawn at random. The winner stays the next match's map until that match starts, even if Ready is turned off (the game server stopping, other than for a restart the lobby asked for, drops it); the host's own choice ends it or replaces its winner.
+_Avoid_: Poll, map vote, election
+
 **Countdown**:
-The short wait after a start signal and before its Ready players connect. When the host has chosen the next map, it begins only once the server runs that map; a choice made during it keeps its deadline, and the players connect once the map is ready. It is called off with its start signal; a restart the lobby asked for keeps its deadline, and the players connect once the server is back.
+The short wait after a start signal and before its Ready players connect. It begins only once the server runs the next match's map (the ballot's winner or the host's choice); a choice made during it keeps its deadline, and the players connect once the map is ready. It is called off with its start signal; a restart the lobby asked for keeps its deadline, and the players connect once the server is back.
 _Avoid_: Timer, pregame
 
 **Drop in**:

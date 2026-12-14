@@ -286,8 +286,8 @@ python3 verification/lanes.py summarize fast.json run.json build.json --bytes re
 - `integration --container NAME` runs the browser steps with `NZP_CONTAINER=NAME`. If
   `NZP_CONTAINER` is already set to another container, it stops before doing anything.
 - **Start budget:** the game refuses more than 6 starts in 300 s. `integration` runs
-  steps in a fixed order (start the game if stopped, gateway, s1, s2, s4, s5, s6, s3,
-  screenshots, owner) and, before a step that starts the game (s6 and s3 one start each,
+  steps in a fixed order (start the game if stopped, gateway, s1, s2, s4, s5, s6, s7, s3,
+  screenshots, owner) and, before a step that starts the game (s6, s7 and s3 one start each,
   `check_owner.py` six), waits until the supervisor's own count
   (`nzp-ctl status`: `starts_in_window`) leaves room. s3 does the same itself. Neither
   queries the game. A wait is reported (`lanes: start budget: ... waiting`) and recorded
@@ -423,6 +423,24 @@ Host and Ready stay as they were, and both enter on the new map in Join line ord
 without pressing Play again, after the supervisor's evidence shows that map for a
 selection on a new run. The release needs a second co-op map. It leaves the game on that
 map; s3's owner start returns it to the owner's choice.
+
+The `ballot` part of `layout.mjs` covers the map ballot at the same widths: both candidates fit the
+controls column where the Last match link was, with the picture where there is one, the
+Last match scores stay below the squad roster, a vote is cast with Enter and changed with
+Space from the keyboard alone, the vote (aria-pressed and "Your vote") and focus survive
+two polling updates, and every candidate has a visible focus ring.
+
+s7 (at most one game start, run after s6) is the browser check for the ballot: two
+players Ready open it, both vote from the keyboard (Bob changes his vote), both pages mark
+and count the votes, the ballot closes on its deadline with places, Host and Ready kept,
+and both enter on the winner in Join line order without pressing Play again, after the
+supervisor's evidence shows the winning map for a new selection. It prefers a candidate
+other than the running map, so the release needs a second co-op map.
+
+Since a start signal on an unsettled map opens the ballot, s1–s6 first settle the map
+already running (`keepRunningMap` in `lib.mjs`: the Host picks it, the supervisor reuses
+the run, no game start); s3 does so again after the owner's restart drops the selection,
+and s5 before its second match.
 
 Layout fix, test first (headless Chromium; Impact and Trebuchet MS were not installed, so
 the fallback fonts rendered; `document.fonts.status` was `loaded` in every check):

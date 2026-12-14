@@ -1,5 +1,5 @@
 // Scenario 1: two browsers, name clash, everyone Ready, join line, Back to launcher, gathering resumes.
-import { Client, log, sleep, readiness, sockets, waitEmpty, OUT, t } from './lib.mjs';
+import { Client, keepRunningMap, log, sleep, readiness, sockets, waitEmpty, OUT, t } from './lib.mjs';
 import fs from 'node:fs';
 
 const results = [];
@@ -32,6 +32,7 @@ try {
   await b.waitFor((x) => !x.files && x.actions.includes('Ready'), 'B files done', 180000);
   s = await a.state();
   check('host sees Ready and Start now', s.actions.includes('Ready') && s.actions.includes('Start now'), s.actions);
+  await keepRunningMap(a);   // the map ballot has its own scenario (s7)
 
   await a.click('Ready');
   s = await b.waitFor((x) => x.roster.some((r) => /Alice.*✓ Ready/.test(r)), 'Bob sees Alice ready');

@@ -1,6 +1,6 @@
 // Scenario 5 (game-over map): two browsers stay connected until Game Over
 // sends both back to the lobby with the last-match card, and the next match starts.
-import { Client, log, sleep, readiness, t, OUT } from './lib.mjs';
+import { Client, keepRunningMap, log, sleep, readiness, t, OUT } from './lib.mjs';
 import fs from 'node:fs';
 import { layoutProblems } from './geometry.mjs';
 
@@ -36,6 +36,7 @@ try {
   // Ready is available during downloading; this scenario needs both players loaded.
   await a.waitFor((x) => !x.files && x.actions.includes('Ready'), 'A files', 240000);
   await b.waitFor((x) => !x.files && x.actions.includes('Ready'), 'B files', 240000);
+  await keepRunningMap(a);   // the map ballot has its own scenario (s7)
   await a.click('Ready');
   await b.click('Ready');
   await a.waitFor((x) => x.inGame && /In the game/.test(x.game), 'Alice playing', 120000);
@@ -117,7 +118,9 @@ try {
   await sleep(300);
   check('Show restores it', (await card(b))?.rows.length === 2);
   // Next match straight away.
-  // Both players go into the next match: Bob Ready, then the host's Start now.
+  // Both players go into the next match: Bob Ready, then the host's Start now. Each Match
+  // chooses its own map; the Host keeps the running one.
+  await keepRunningMap(a);
   await b.click('Ready');
   await a.waitFor((x) => x.roster.some((r) => r.startsWith(NB) && /Ready/.test(r) && !/Not ready/.test(r)), 'B ready', 10000);
   const startAt = Number(t());

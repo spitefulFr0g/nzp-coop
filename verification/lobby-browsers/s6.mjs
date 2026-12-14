@@ -3,7 +3,7 @@
 // supervisor's evidence shows that map for the selection on the new run, both enter on it
 // in Join line order, without pressing Play again. Places, Host and Ready are kept.
 // One game start (the preparation). Reads published evidence only: no game status queries.
-import { Client, log, readiness, startBudget, waitEmpty, OUT, t } from './lib.mjs';
+import { Client, keepRunningMap, log, readiness, startBudget, waitEmpty, OUT, t } from './lib.mjs';
 import fs from 'node:fs';
 
 const results = [];
@@ -31,6 +31,7 @@ try {
   check('the Host sees a next-map picker with another catalogue map', Boolean(target) && await a.page.isVisible('#map-select'), { running: before?.map, options });
   check('only the Host sees the picker', !await b.page.isVisible('#map-select'));
   if (!target) throw new Error('no other map in this release');
+  await keepRunningMap(a);   // the Countdown starts on the running map, without a ballot
 
   await startBudget(1);
   await a.click('Ready');
