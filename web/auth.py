@@ -214,19 +214,40 @@ def read_game_status(
 _PREPARATION_STATES = ("waiting", "preparing", "ready", "failed")
 
 
-def read_preparation(readiness_file: str) -> dict[str, str] | None:
-    """The supervisor's progress on the Lobby's latest preparation request ("preparation"
-    in readiness.json), whatever state the game is in: a prepared run that fails leaves the
-    game failed. It names its map, selection and attempt, so the Lobby applies it only to
-    that exact request. None when absent or malformed."""
+def _readiness_entry(readiness_file: str, key: str) -> Any:
+    """One top-level entry of readiness.json, whatever state the game is in; None when unreadable."""
     try:
         with open(readiness_file, "rb") as evidence_file:
             raw = evidence_file.read(_READINESS_MAX_BYTES + 1)
         if len(raw) > _READINESS_MAX_BYTES:
             return None
-        found = json.loads(raw).get("preparation")
+        return json.loads(raw).get(key)
     except (OSError, ValueError, AttributeError):
         return None
+
+
+def read_owner(readiness_file: str) -> dict[str, Any] | None:
+    """The supervisor's Owner fence ("owner" in readiness.json): an epoch every Owner start,
+    restart and stop moves on, and the Owner's map choice then (None before the first). The
+    Lobby treats a new epoch as an Owner action and sends the epoch it last saw with each
+    preparation request. None when absent or malformed."""
+    found = _readiness_entry(readiness_file, "owner")
+    if not isinstance(found, dict):
+        return None
+    epoch, choice = found.get("epoch"), found.get("choice")
+    if type(epoch) is not int or not 0 <= epoch < 2 ** 53:
+        return None
+    if choice is not None and not (isinstance(choice, str) and _MAP_NAME.match(choice)):
+        return None
+    return {"epoch": epoch, "choice": choice}
+
+
+def read_preparation(readiness_file: str) -> dict[str, str] | None:
+    """The supervisor's progress on the Lobby's latest preparation request ("preparation"
+    in readiness.json), whatever state the game is in: a prepared run that fails leaves the
+    game failed. It names its map, selection and attempt, so the Lobby applies it only to
+    that exact request. None when absent or malformed."""
+    found = _readiness_entry(readiness_file, "preparation")
     if not isinstance(found, dict):
         return None
     name, selection, attempt, state = (found.get(k) for k in ("map", "selection", "attempt", "state"))
@@ -480,6 +501,9 @@ def create_app(config: dict[str, Any] | None = None) -> Flask:
             preparation = read_preparation(app.config["READINESS_FILE"])
             if preparation is not None:
                 status_cache["value"]["preparation"] = preparation
+            owner = read_owner(app.config["READINESS_FILE"])
+            if owner is not None:
+                status_cache["value"]["owner"] = owner
             status_cache["at"] = now
         if scripted is not None:
             return scripted.overlay(status_cache["value"], now)
@@ -575,7 +599,7 @@ def create_app(config: dict[str, Any] | None = None) -> Flask:
             view = lobby.view(member, now)
             if view.get("you", {}).get("host"):
                 view["maps"] = [{"name": m.name, "title": m.title} for m in available_maps(app.config["MAPS_PK3"])]
-        public = {k: v for k, v in status.items() if k not in ("run", "selection", "attempt", "preparation")}
+        public = {k: v for k, v in status.items() if k not in ("run", "selection", "attempt", "preparation", "owner")}
         payload: dict[str, Any] = {"status": public, "map": next_map(status), "lobby": view, "error": error}
         if game_over_ack:
             payload["game_over_ack"] = True

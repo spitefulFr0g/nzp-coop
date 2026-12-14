@@ -7,7 +7,8 @@ and root may connect (checked with SO_PEERCRED as well as file permissions).
 
 The player app gets its own socket (lobby.sock) served by the same class: its
 peer may use only prepare, the Lobby's request to run a validated catalogue
-map for the next Match, named by a selection and an attempt identity.
+map for the next Match, named by a selection and an attempt identity and fenced
+by the Owner epoch it was decided under.
 """
 from __future__ import annotations
 
@@ -109,10 +110,12 @@ class ControlServer:
             return {"ok": False, "error": "forbidden"}
         if cmd == "prepare":
             name, selection, attempt = request.get("map"), request.get("selection"), request.get("attempt")
+            owner = request.get("owner")     # the Owner fence epoch the Lobby decided under
             if not (isinstance(name, str) and MAP_NAME.fullmatch(name) and isinstance(selection, str)
-                    and LOBBY_ID.fullmatch(selection) and isinstance(attempt, str) and LOBBY_ID.fullmatch(attempt)):
+                    and LOBBY_ID.fullmatch(selection) and isinstance(attempt, str) and LOBBY_ID.fullmatch(attempt)
+                    and type(owner) is int and 0 <= owner < 2 ** 53):
                 return {"ok": False, "error": "bad_request"}
-            return await self.game.prepare(name, selection, attempt)
+            return await self.game.prepare(name, selection, attempt, owner)
         wait = request.get("wait") is True
         timeout = request.get("timeout")
         timeout = float(timeout) if isinstance(timeout, (int, float)) and not isinstance(timeout, bool) and 0 < timeout <= 120 else 60.0

@@ -71,7 +71,7 @@ command-line client.
 
 `/run/nzp/lobby.sock` (root:nzp-auth 0660) is the player app's own socket, served the
 same way. Its peer (nzp-auth) may use only `prepare`: `{"cmd": "prepare", "map": <name>,
-"selection": <16 hex>, "attempt": <16 hex>}`, sent when the Lobby settles the next map: a
+"selection": <16 hex>, "attempt": <16 hex>, "owner": <epoch>}`, sent when the Lobby settles the next map: a
 closed ballot, the only map in the catalogue, or the Host's choice. The auth app has
 checked the session and the Origin of the request that settled it, that a direct choice
 comes from the current Host and a vote from a gathering member, and that the map is in the
@@ -89,8 +89,8 @@ then answers at once:
   started after the request finds nobody on it; until then the old game keeps running and
   is probed every 3 s through the shared limiter. The start budget is checked on request
   and again before the running game is stopped.
-- an error: `unknown_map`, `not_running` (a stopped game stays stopped) or
-  `start-limit-hit`.
+- an error: `unknown_map`, `not_running` (a stopped game stays stopped),
+  `start-limit-hit` or `owner_action` (below).
 
 One preparation is outstanding at a time and the latest request wins: a superseded one
 starts nothing, even when a refusal supersedes it. A repeat of the current selection and
@@ -104,7 +104,22 @@ attempt and is not restarted; `prepare` with a new attempt (or another map) may 
 start the game again, within the start budget.
 
 A crash restart keeps the Lobby's map; an owner start, restart or stop drops Lobby work
-and goes back to the owner's choice (`map/choice`, which `prepare` never writes).
+and goes back to the owner's choice (`map/choice`, which `prepare` never writes). Each of
+those Owner actions first publishes a new fence in `readiness.json`, `owner`: an `epoch`
+that only Owner actions move on, and the Owner's map `choice` then (null at boot). `prepare`
+carries the epoch the Lobby last saw, and a request from before the latest Owner action is
+refused with `owner_action` and starts nothing, so a late Lobby request cannot undo it.
+
+The Lobby takes a new epoch for an Owner action, however its own work stands: it drops its
+restart expectation, every preparation it requested (so their late progress and evidence no
+longer count), the ballot and the selection, and calls off the start signal and Countdown,
+holding new ones until the game shows the change (the run it saw stops or is replaced). A
+stopped game stays stopped: the Lobby sends nothing while it is down unless its own
+preparation failed, and the supervisor refuses `not_running` to everything but an Owner
+Start. When the action brings a different Owner `choice`, that map becomes the Lobby's
+selection once the Owner's run of it is ready (it is not prepared again); an action that
+keeps the choice leaves the next map to a ballot or the Host. The Owner picker still
+restarts a running game at once, a live Match included, and clears a staged Host pick.
 
 ## Game lifecycle and readiness
 

@@ -22,7 +22,9 @@ log reader did on the systemd host, inside one asyncio process.
   waiting, preparing, ready or failed. A prepared run that is not ready in
   time, or exits first, fails for that selection and attempt and is not
   restarted; the Lobby may try again under a new attempt. An Owner start,
-  restart or stop goes back to the Owner's choice and drops Lobby work.
+  restart or stop goes back to the Owner's choice and drops Lobby work, and
+  first publishes a new Owner fence ("owner" in readiness.json): a prepare
+  decided under an earlier fence is refused, so it cannot undo the Owner.
 """
 from __future__ import annotations
 
@@ -180,6 +182,9 @@ class GameController:
         self._prep_outcome = "preparing"            # what that request was answered
         self._lobby_down = False                    # stopped by a failed preparation: the Lobby may retry
         self._prepare_task: asyncio.Task | None = None
+        # The Owner's fence: bumped by every Owner start, restart and stop, with the Owner's map
+        # choice then. A Lobby request carries the epoch it was decided under (see prepare).
+        self._owner: dict[str, Any] = {"epoch": 0, "choice": None}
         self._record: dict[str, Any] | None = None  # the last readiness.json written
         self._probe_seq = 0                         # probes started so far
         self._last_probe: tuple[_Run, int, list[str] | None] | None = None
@@ -250,6 +255,7 @@ class GameController:
         record.pop("preparation", None)
         if self._prep is not None:
             record["preparation"] = dict(self._prep)
+        record["owner"] = dict(self._owner)
         _atomic_json(self.paths.state_dir / "readiness.json", record)
 
     def _set_prep(self, request: _LobbyMap, state: str, reason: str | None = None) -> None:
@@ -267,11 +273,14 @@ class GameController:
         self._changed = asyncio.Event()
 
     def _drop_lobby_work(self) -> None:
-        """An Owner action: the Owner's choice again, and no Lobby work left."""
+        """An Owner action: the Owner's choice again, and no Lobby work left. A new fence
+        is published at once, before the game changes."""
         self._lobby = None
         self._pending = None
         self._prep = None
         self._lobby_down = False
+        self._owner = {"epoch": self._owner["epoch"] + 1, "choice": choose_map(self.paths)[0]}
+        self._write_record()
         self._notify()
 
     async def publish_initial(self) -> None:
@@ -302,14 +311,18 @@ class GameController:
             outcome = self._run.outcome
         return await self._await_outcome(outcome, wait, timeout)
 
-    async def prepare(self, name: str, selection: str, attempt: str) -> dict[str, Any]:
+    async def prepare(self, name: str, selection: str, attempt: str, owner: int) -> dict[str, Any]:
         """Run a catalogue map for the Lobby's next Match. Replies at once; the
-        outcome is published in readiness.json for this selection and attempt."""
+        outcome is published in readiness.json for this selection and attempt.
+        owner is the fence epoch the Lobby decided under: a request from before the
+        latest Owner action is refused, so it cannot undo that action."""
         title = catalogue_title(self.paths, name)
         if title is None:
             return {"ok": False, "error": "unknown_map"}
         request = _LobbyMap(name, title, selection, attempt)
         async with self._lock:
+            if isinstance(owner, bool) or owner != self._owner["epoch"]:
+                return {"ok": False, "error": "owner_action", "status": self.status()}
             run = self._run
             if self._prep is not None and self._prep_is(selection, attempt) and self._prep["map"] == name:
                 # A repeat of the current request: nothing new is started.

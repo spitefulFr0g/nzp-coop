@@ -33,6 +33,13 @@ A refused or failed preparation (published progress for that exact selection and
 attempt) keeps the selection, the start signal and everyone's place and holds the
 Join line; the Host retries it under a new attempt, or chooses another map.
 
+Owner actions win over all of that. Every Owner start, restart and stop moves the
+supervisor's published Owner fence on (owner); a new fence drops the Lobby's restart
+expectation, its requested preparations, ballot and selection, and calls off the start
+signal and Countdown. Preparation requests carry the fence they were decided under, so the
+supervisor refuses one that is older than the Owner's action. A different Owner map choice
+becomes the selection once the Owner's run of it is ready.
+
 Each member's own browser is the authority on whether it is connecting,
 connected or playing (it reads the engine console). The lobby is the authority
 on the roster, the countdown and when each player may connect.
@@ -92,6 +99,7 @@ class Selection:
     attempt: str = ""
     dispatched: bool = False
     failure: str | None = None       # None, FAILED or START_LIMIT: this attempt will not run
+    owner: int | None = None         # the Owner's map choice, run under this fence epoch (never prepared)
 
     def __post_init__(self):
         self.id = self.id or secrets.token_hex(8)
@@ -175,6 +183,9 @@ class Lobby:
         self.finished_matches: deque[str] = deque(maxlen=32)
         self.selection: Selection | None = None  # the Host's map for the next Match, until it starts
         self.requested: deque[str] = deque(maxlen=16)   # selections this Lobby asked the supervisor to prepare
+        self.owner: dict[str, Any] | None = None   # the supervisor's Owner fence last seen ({"epoch", "choice"})
+        self.owner_map: str | None = None          # a new Owner map choice, the selection once its run is ready
+        self.owner_hold: str | None = None         # the run still up when an Owner action was seen
 
     # ----- derived facts -------------------------------------------------
     @property
@@ -198,6 +209,9 @@ class Lobby:
         chosen = self.selection
         if chosen is None:
             return self.catalogue is None    # with a catalogue, the upcoming map is settled first
+        if chosen.owner is not None:         # the Owner's own run on that map, under that fence
+            return (self.server_ready() and self.status.get("map") == chosen.map and "selection" not in self.status
+                    and isinstance(self.owner, dict) and self.owner["epoch"] == chosen.owner)
         return (self.server_ready() and self.status.get("map") == chosen.map
                 and self.status.get("selection") == chosen.id
                 and self.status.get("attempt") == chosen.attempt)
@@ -323,10 +337,26 @@ class Lobby:
         self.restart_from = self.seen_run
         self.restart_state = self.status.get("state")
 
+    def _owner_intervened(self, before: str | None, choice: str | None) -> None:
+        """An Owner action: none of the Lobby's restarts, preparations (or their late
+        results), ballot or selection outlive it. The start signal and Countdown are
+        called off with the server change, as for any restart the Lobby didn't ask for.
+        A different Owner map choice becomes the selection once the Owner's run of it is
+        ready; an action that keeps the choice leaves the next map to the Lobby again."""
+        self.restart_from = None
+        self.requested.clear()
+        self.selection = None
+        self.ballot = None
+        if before is not None and choice is not None and choice != before:
+            self.owner_map = choice
+        elif choice != self.owner_map:
+            self.owner_map = None          # (one not taken up yet, by a failed start say, is kept)
+
     def _release(self, now: float) -> None:
         """The countdown ended: Ready players with their files go into the join line."""
         self._cancel_start()
         self.selection = None              # used by this Match
+        self.owner_map = None
         self.notice = None
         self.force_first = False
         free = self.max_players - self.taken_slots()
@@ -376,9 +406,23 @@ class Lobby:
         was_ready = self.server_ready()
         was_confirmed = self.selection is not None and self.selection_confirmed()
         self.status = status
+        # A new Owner fence: the Owner started, restarted or stopped the game. That wins over
+        # all of the Lobby's own map work, however far it got.
+        owner = status.get("owner")
+        previous = self.owner
+        intervened = isinstance(owner, dict) and previous is not None and owner["epoch"] != previous["epoch"]
+        if isinstance(owner, dict):
+            self.owner = owner
+        if intervened:
+            self._owner_intervened(previous["choice"], owner["choice"])
         # A restart can finish between two check-ins; a new game run means it happened.
         run = self.run()
         restarted = bool(self.seen_run and run and run != self.seen_run)
+        if intervened and self.server_ready() and not restarted:
+            self.owner_hold = run              # the fence comes first: that run is being stopped
+        held = self.owner_hold is not None and self.owner_hold == run and self.server_ready()
+        if not held:
+            self.owner_hold = None
         progress = status.get("preparation")
         self._preparation_failed(progress)
         # The game down while the supervisor works on (or failed) one of this Lobby's own
@@ -422,7 +466,7 @@ class Lobby:
             if now >= self.ballot.ends:
                 self._close_ballot()       # after its original length, whatever else happened
 
-        if not self.server_ready() or restarted:
+        if not self.server_ready() or restarted or intervened or held:
             if expected or lobby_work:
                 # The restart the Lobby asked for: a still-valid start signal and its deadline stay.
                 if self.start_signal == READY_SIGNAL and not self.everyone_ready():
@@ -432,7 +476,7 @@ class Lobby:
                     self.selection = None  # the server it was prepared on is gone
                     self.ballot = None     # and the start signal that opened the ballot
                 if self.countdown_end is not None or self.line:
-                    state = "starting" if restarted else status.get("state")
+                    state = "starting" if restarted or self.server_ready() else status.get("state")
                     why = {"stopping": "the server is shutting down", "starting": "the server is restarting",
                            "stopped": "the server went offline", "failed": "the server stopped"}.get(state, "the server isn't ready")
                     self.notice = f"Countdown called off: {why}. It starts again by itself once the server is back." \
@@ -446,12 +490,18 @@ class Lobby:
             self.gate = None
             for member in self.members.values():
                 member.autojoin = False
-            if not self.server_ready():
+            if not self.server_ready() or held:
                 return
         elif not was_ready:
             self.notice = None     # the server is back
         if expected and run != self.restart_from:
             self.restart_from = None   # the requested restart is up
+        if (self.owner_map is not None and self.selection is None and self.status.get("map") == self.owner_map
+                and "selection" not in self.status):
+            # The Owner's newly chosen map is running for the Owner: it is the Lobby's selection.
+            name, self.owner_map = self.owner_map, None
+            title = self.status.get("map_title") or name
+            self.selection = Selection(name, title, dispatched=True, owner=self.owner["epoch"])
 
         # Automatic joins: a Ready player whose download finished after the start.
         for member in self.ordered():
@@ -537,6 +587,7 @@ class Lobby:
         if self.host() is not member:
             raise LobbyError("not_allowed")
         self.ballot = None                 # a direct choice ends any vote at once
+        self.owner_map = None              # and is later than any Owner choice not taken up yet
         self.selection = Selection(name, title)
 
     def match_over(self) -> bool:
@@ -555,18 +606,22 @@ class Lobby:
         if chosen.id not in self.requested:
             self.requested.append(chosen.id)
         self.expect_restart()
-        return {"cmd": "prepare", "map": chosen.map, "selection": chosen.id, "attempt": chosen.attempt}
+        return {"cmd": "prepare", "map": chosen.map, "selection": chosen.id, "attempt": chosen.attempt,
+                "owner": self.owner["epoch"] if self.owner else None}
 
     def prepared(self, request: dict[str, str], reply: dict[str, Any]) -> None:
         """The supervisor's answer to a preparation request: accepted (a restart is coming),
-        reused (no restart) or refused. Only its evidence later confirms the map."""
+        reused (no restart), refused, or fenced off by a newer Owner action. Only its
+        evidence later confirms the map."""
         chosen = self.selection
         if chosen is None or (chosen.id, chosen.attempt) != (request.get("selection"), request.get("attempt")):
             return
         if reply.get("ok") is True and reply.get("outcome") == "preparing":
             return
         self.restart_from = None
-        if reply.get("ok") is not True:
+        if reply.get("ok") is not True and reply.get("error") != "owner_action":
+            # (owner_action: the Owner acted after this Lobby last looked, and its fence,
+            # published already, drops this selection on the next check-in.)
             chosen.failure = START_LIMIT if reply.get("error") == "start-limit-hit" else FAILED
 
     # ----- requests ------------------------------------------------------

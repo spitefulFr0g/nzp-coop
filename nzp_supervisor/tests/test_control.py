@@ -35,8 +35,8 @@ class FakeGame:
     def logs(self):
         return "line one\nline two\n"
 
-    async def prepare(self, name, selection, attempt):
-        self.calls.append(("prepare", name, selection, attempt))
+    async def prepare(self, name, selection, attempt, owner):
+        self.calls.append(("prepare", name, selection, attempt, owner))
         return {"ok": True, "outcome": "preparing"}
 
 
@@ -140,12 +140,12 @@ class LobbySocketTests(ControlTests):
         await self.server.start()
 
     def prepare(self, **overrides):
-        return {"cmd": "prepare", "map": "4all", "selection": SELECTION, "attempt": ATTEMPT, **overrides}
+        return {"cmd": "prepare", "map": "4all", "selection": SELECTION, "attempt": ATTEMPT, "owner": 3, **overrides}
 
     async def test_fixed_commands(self):
         reply = await self.call(self.prepare())
         self.assertEqual(reply, {"ok": True, "outcome": "preparing"})
-        self.assertEqual(self.game.calls, [("prepare", "4all", SELECTION, ATTEMPT)])
+        self.assertEqual(self.game.calls, [("prepare", "4all", SELECTION, ATTEMPT, 3)])   # under the Owner fence it carries
 
     async def test_the_player_app_may_use_only_prepare(self):
         for cmd in ("ping", "status", "start", "stop", "restart", "logs", "rotate-password", "restart-app"):
@@ -154,7 +154,8 @@ class LobbySocketTests(ControlTests):
 
     async def test_prepare_arguments_are_validated_before_any_process_work(self):
         for bad in ({"map": "../x"}, {"map": "+exec evil"}, {"map": 4}, {"map": "a" * 33},
-                    {"map": "4all\n"}, {"selection": "short"}, {"selection": SELECTION + "\n"}, {"selection": None}, {"attempt": "G" * 16}, {"attempt": SELECTION.upper()}):
+                    {"map": "4all\n"}, {"selection": "short"}, {"selection": SELECTION + "\n"}, {"selection": None}, {"attempt": "G" * 16}, {"attempt": SELECTION.upper()},
+                    {"owner": None}, {"owner": "3"}, {"owner": True}, {"owner": -1}, {"owner": 2 ** 63}, {"owner": 3.0}):
             reply = await self.call(self.prepare(**bad))
             self.assertEqual(reply["error"], "bad_request", bad)
         self.assertEqual(self.game.calls, [])

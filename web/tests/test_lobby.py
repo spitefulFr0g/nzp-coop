@@ -954,6 +954,7 @@ class MapLobbyFixture:
         self.requests: list[dict] = []
         self.outcome = "preparing"
         self.picks = Picks()
+        self.owner = {"epoch": 4, "choice": "ndu"}   # the supervisor's Owner fence (readiness.json)
         self.app = create_app({
             "TESTING": True, "SECRET_KEY": "lobby-test", "PLAYER_PASSWORD_HASH": fixture_hash("pw"),
             "PUBLIC_ORIGINS": ("https://nzp.example",), "READINESS_FILE": str(self.readiness), "READINESS_MAX_AGE": 1e12,
@@ -992,6 +993,7 @@ class MapLobbyFixture:
         }
         if selection is not None:
             evidence.update(selection=selection, attempt=attempt)
+        evidence["owner"] = dict(self.owner)
         self.readiness.write_text(json.dumps(evidence))
 
     def prepared(self, invocation, request=None):
@@ -1006,6 +1008,15 @@ class MapLobbyFixture:
                                    "attempt": request["attempt"], "state": state}
         if reason:
             evidence["preparation"]["reason"] = reason
+        self.readiness.write_text(json.dumps(evidence))
+
+    def owner_acts(self, choice=None):
+        """An Owner start, restart or stop: the supervisor publishes a new fence at once,
+        with the Owner's map choice then."""
+        self.owner = {"epoch": self.owner["epoch"] + 1, "choice": choice or self.owner["choice"]}
+        evidence = json.loads(self.readiness.read_text())
+        evidence["owner"] = dict(self.owner)
+        evidence.pop("preparation", None)                 # Lobby work is dropped
         self.readiness.write_text(json.dumps(evidence))
 
     def run_failed(self, invocation, request=None, reason="timeout"):
@@ -1054,6 +1065,12 @@ class LobbyMapChoiceEndpoint(MapLobbyFixture, unittest.TestCase):
             self.assertEqual(view["selection"], {"map": "4all", "title": "F4ll", "state": "preparing"}, name)
             self.assertEqual(self.roster(view), before)
         self.assertEqual(len(self.requests), 1)       # check-ins don't send it again
+
+    def test_a_preparation_request_carries_the_owner_fence_it_was_decided_under(self):
+        self.join("Alice")
+        self.choose("Alice", "4all")
+        self.assertEqual(self.requests[-1]["owner"], 4)
+        self.assertNotIn("owner", self.say("Alice")["status"])          # the Lobby's own evidence
 
     def test_only_the_host_chooses_and_the_host_sees_the_catalogue(self):
         alice = self.join("Alice"); bob = self.join("Bob")
@@ -1416,6 +1433,134 @@ class LobbyMapChoiceEndpoint(MapLobbyFixture, unittest.TestCase):
             view = self.say("Alice")["lobby"]
             self.assertEqual(view["selection"]["state"], "preparing", progress)
 
+
+
+class LobbyOwnerPrecedenceEndpoint(MapLobbyFixture, unittest.TestCase):
+    """Owner start, restart, stop and map choice win over outstanding Lobby work: ballots,
+    staged picks, preparation in flight and its late results."""
+
+    def failed_preparation(self):
+        """Bob is Ready, the Host chose 4all and pressed Start now, and 4all failed to prepare."""
+        self.join("Alice"); self.join("Bob")
+        self.say("Bob", "ready")
+        self.choose("Alice", "4all")
+        before = self.roster(self.say("Alice", "start")["lobby"])
+        self.server("starting", "inv-2", "4all")
+        self.everyone_checks_in(1)
+        self.run_failed("inv-2")
+        self.assertEqual(self.everyone_checks_in(1)["Bob"]["selection"]["state"], "failed")
+        return before
+
+    def test_an_owner_start_after_a_failed_preparation_drops_the_failed_choice_and_start(self):
+        before = self.failed_preparation()
+        self.owner_acts()                                  # the Owner presses Start
+        self.server("starting", "inv-3", "ndu")
+        for name, view in self.everyone_checks_in(1).items():
+            self.assertIsNone(view["selection"], name)
+            self.assertIsNone(view["countdown"], name)
+            self.assertEqual(self.roster(view), before, name)
+        self.assertEqual(self.say("Alice", "retry")["error"], "not_allowed")   # nothing left to retry
+        self.say("Bob", "unready")
+        self.server("ready", "inv-3", "ndu")
+        for name, view in self.everyone_checks_in(1).items():
+            self.assertIsNone(view["countdown"], name)        # the Host's Start now was called off
+            self.assertIsNone(view["ballot"], name)
+            self.assertIsNone(view["selection"], name)
+        self.assertEqual(len(self.requests), 1)
+
+    def test_an_owner_stop_calls_off_the_countdown_and_preparation_and_only_an_owner_start_resumes(self):
+        self.join("Alice"); self.join("Bob")
+        self.choose("Alice", "ndu")                               # settled on the running map
+        self.prepared("inv-1")
+        self.say("Bob", "ready")
+        before = self.roster(self.say("Alice", "ready")["lobby"])
+        self.assertIsNotNone(self.everyone_checks_in(1)["Bob"]["countdown"])
+        self.choose("Alice", "4all")                              # preparation in flight
+        sent = len(self.requests)
+        self.owner_acts()                                         # the Owner presses Stop
+        self.server("stopping", "inv-1", "ndu")
+        for name, view in self.everyone_checks_in(1).items():
+            self.assertIsNone(view["countdown"], name)
+            self.assertIsNone(view["selection"], name)
+            self.assertIn("Countdown called off", view["notice"], name)
+            self.assertEqual(self.roster(view), before, name)
+        self.server("stopped", "inv-1", "ndu")
+        self.assertEqual(self.choose("Alice", "fake")["lobby"]["selection"], None)
+        self.assertEqual(self.say("Alice", "start")["error"], "not_allowed")
+        for name, view in self.everyone_checks_in(BALLOT + COUNTDOWN).items():
+            self.assertIsNone(view["ballot"], name)
+            self.assertIsNone(view["selection"], name)
+            self.assertFalse(view["you"]["go"], name)
+        self.assertEqual(len(self.requests), sent)                # nothing asks the supervisor to start it
+        self.owner_acts()                                         # the Owner presses Start
+        self.server("ready", "inv-2", "ndu")
+        again = self.everyone_checks_in(1)["Bob"]                 # everyone still Ready: a fresh ballot
+        self.assertIsNotNone(again["ballot"])
+        self.assertIsNone(again["selection"])
+
+    def test_an_owner_map_choice_supersedes_preparation_and_its_late_results(self):
+        self.join("Alice"); self.join("Bob")
+        self.choose("Alice", "4all")
+        hosts = self.requests[-1]
+        self.say("Bob", "ready")
+        before = self.roster(self.say("Alice", "ready")["lobby"])
+        self.owner_acts("fake")                                 # the Owner picks fake: an immediate restart
+        self.server("starting", "inv-2", "fake")
+        self.progress(hosts, "preparing")                       # late progress of the Host's request
+        for name, view in self.everyone_checks_in(1).items():
+            self.assertIsNone(view["selection"], name)
+            self.assertIsNone(view["countdown"], name)
+        self.server("ready", "inv-2", "fake")
+        self.progress(hosts, "failed", "timeout")                # ... and its late failure
+        for name, view in self.everyone_checks_in(1).items():
+            self.assertEqual(view["selection"], {"map": "fake", "title": "fake", "state": "ready"}, name)
+            self.assertEqual(view["countdown"], COUNTDOWN, name)      # everyone is still Ready
+            self.assertIsNone(view["ballot"], name)
+            self.assertEqual(self.roster(view), before, name)
+        self.assertEqual(self.say("Alice", "retry")["error"], "not_allowed")
+        self.assertEqual(self.requests, [hosts])
+        self.owner_acts()                                       # an Owner Restart that keeps fake
+        self.server("ready", "inv-3", "fake")
+        again = self.everyone_checks_in(1)["Bob"]
+        self.assertIsNone(again["selection"])                   # nothing newly chosen by the Owner:
+        self.assertIsNotNone(again["ballot"])                   # the Lobby votes again
+
+    def test_an_owner_action_seen_before_the_game_changes_still_closes_the_ballot(self):
+        self.join("Alice"); self.join("Bob")
+        self.say("Alice", "ready")
+        opened = self.say("Bob", "ready")["lobby"]
+        self.assertIsNotNone(opened["ballot"])
+        self.owner_acts()                         # the fence is published before the game stops
+        for seconds in (1, BALLOT):
+            for name, view in self.everyone_checks_in(seconds).items():
+                self.assertIsNone(view["ballot"], (name, seconds))
+                self.assertIsNone(view["selection"], (name, seconds))
+        self.assertEqual(self.requests, [])       # the called-off ballot settles nothing
+
+    def test_a_malformed_owner_fence_is_ignored(self):
+        self.join("Alice"); self.join("Bob")
+        self.say("Alice", "ready")
+        self.assertIsNotNone(self.say("Bob", "ready")["lobby"]["ballot"])
+        for bad in ({"epoch": "5", "choice": "ndu"}, {"epoch": True, "choice": "ndu"}, {"epoch": -1, "choice": "ndu"},
+                    {"epoch": 5, "choice": "../ndu"}, {"epoch": 5.0, "choice": "ndu"}, {"epoch": 2 ** 60, "choice": "ndu"},
+                    "5", [5], None):
+            evidence = json.loads(self.readiness.read_text())
+            evidence["owner"] = bad
+            self.readiness.write_text(json.dumps(evidence))
+            self.assertIsNotNone(self.say("Alice")["lobby"]["ballot"], bad)    # not taken for an Owner action
+        self.choose("Alice", "4all")
+        self.assertEqual(self.requests[-1]["owner"], 4)                       # the last valid fence
+
+    def test_a_request_decided_before_an_owner_action_is_not_shown_as_a_failure(self):
+        self.join("Alice"); self.join("Bob")
+        self.outcome = "owner_action"           # the supervisor fenced it: the Owner acted first
+        refused = self.choose("Alice", "4all")["lobby"]
+        self.assertEqual(refused["selection"]["state"], "preparing")
+        self.assertEqual(self.say("Alice", "retry")["error"], "not_allowed")
+        self.owner_acts("4all")                 # ... the Owner chose 4all and restarted
+        self.server("ready", "inv-2", "4all")
+        view = self.everyone_checks_in(1)["Bob"]
+        self.assertNotEqual((view["selection"] or {}).get("state"), "failed")
 
 
 class LobbyBallotEndpoint(MapLobbyFixture, unittest.TestCase):
@@ -1824,6 +1969,27 @@ class LobbyStagedMapEndpoint(MapLobbyFixture, unittest.TestCase):
             self.assertTrue(lobby["match_running"])
             self.assertEqual(view["map"]["name"], "ndu")           # the running Match keeps its map
         self.assertEqual(self.requests, [])
+
+    def test_an_owner_map_choice_restarts_the_live_match_and_replaces_the_staged_pick(self):
+        self.join("Alice"); self.join("Bob"); self.join("Cara")
+        self.start_match("Alice", "Bob")
+        self.choose("Alice", "4all")                           # staged for the next Match
+        self.owner_acts("fake")                                # the Owner's picker restarts the game at once
+        self.invocation, self.current_map = "inv-2", "fake"
+        self.server("starting", "inv-2", "fake")
+        for name in ("Alice", "Bob"):
+            view = self.report(name, left=True)["lobby"]      # their game went down with the old run
+            self.assertIsNone(view["selection"], name)         # the staged pick is gone
+        self.live()
+        for name, view in self.everyone_checks_in(1).items():
+            self.assertEqual(view["selection"], {"map": "fake", "title": "fake", "state": "ready"}, name)
+            self.assertIsNone(view["ballot"], name)
+        for name in ("Alice", "Bob", "Cara"):
+            self.say(name, "ready")
+        started = self.everyone_checks_in(1)["Cara"]
+        self.assertIsNotNone(started["countdown"])            # on the Owner's map, no ballot
+        self.assertIsNone(started["ballot"])
+        self.assertEqual(self.requests, [])                    # no preparation: the Owner's run is it
 
     def test_drop_in_joins_the_running_match_while_a_different_map_is_staged(self):
         self.join("Alice"); self.join("Bob"); self.join("Cara")
