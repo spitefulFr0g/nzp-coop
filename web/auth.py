@@ -211,6 +211,35 @@ def read_game_status(
     return base
 
 
+_PREPARATION_STATES = ("waiting", "preparing", "ready", "failed")
+
+
+def read_preparation(readiness_file: str) -> dict[str, str] | None:
+    """The supervisor's progress on the Lobby's latest preparation request ("preparation"
+    in readiness.json), whatever state the game is in: a prepared run that fails leaves the
+    game failed. It names its map, selection and attempt, so the Lobby applies it only to
+    that exact request. None when absent or malformed."""
+    try:
+        with open(readiness_file, "rb") as evidence_file:
+            raw = evidence_file.read(_READINESS_MAX_BYTES + 1)
+        if len(raw) > _READINESS_MAX_BYTES:
+            return None
+        found = json.loads(raw).get("preparation")
+    except (OSError, ValueError, AttributeError):
+        return None
+    if not isinstance(found, dict):
+        return None
+    name, selection, attempt, state = (found.get(k) for k in ("map", "selection", "attempt", "state"))
+    if not (isinstance(name, str) and _MAP_NAME.match(name) and isinstance(selection, str) and _LOBBY_ID.fullmatch(selection)
+            and isinstance(attempt, str) and _LOBBY_ID.fullmatch(attempt) and state in _PREPARATION_STATES):
+        return None
+    progress = {"map": name, "selection": selection, "attempt": attempt, "state": state}
+    reason = found.get("reason")
+    if state == "failed":
+        progress["reason"] = reason if isinstance(reason, str) and re.fullmatch(r"[a-z-]{1,32}", reason) else "failed"
+    return progress
+
+
 def _started_map(path: str) -> str | None:
     """The map the supervisor recorded for the current run (world-readable)."""
     try:
@@ -296,6 +325,7 @@ def create_app(config: dict[str, Any] | None = None) -> Flask:
     lobby = Lobby(clock=app.config["LOBBY_CLOCK"], max_players=app.config["MAX_PLAYERS"],
                   countdown=found.countdown_seconds if found else COUNTDOWN)
     app.extensions["nzp_lobby"] = lobby
+    scripted = fixtures.ScriptedPreparation(found.preparation_script()) if found and found.preparation else None
     status_cache: dict[str, Any] = {"at": float("-inf"), "value": None}
 
     attempts: dict[str, deque[float]] = defaultdict(deque)
@@ -439,7 +469,12 @@ def create_app(config: dict[str, Any] | None = None) -> Flask:
                 app.config["RELEASE_ID"], app.config["READINESS_FILE"], app.config["GAME_STATE"],
                 app.config["READINESS_MAX_AGE"], include_run=True,
             )
+            preparation = read_preparation(app.config["READINESS_FILE"])
+            if preparation is not None:
+                status_cache["value"]["preparation"] = preparation
             status_cache["at"] = now
+        if scripted is not None:
+            return scripted.overlay(status_cache["value"], now)
         return status_cache["value"]
 
     def next_map(status: dict[str, Any]) -> dict[str, Any] | None:
@@ -461,6 +496,10 @@ def create_app(config: dict[str, Any] | None = None) -> Flask:
 
     def prepare_map(payload: dict[str, str]) -> dict[str, Any]:
         """Ask the supervisor (lobby socket: prepare only) to run the selected map."""
+        if scripted is not None:
+            reply = scripted.request(payload, app.config["LOBBY_CLOCK"]())
+            if reply is not None:
+                return reply
         if app.config["PREPARE_MAP"] is not None:
             return app.config["PREPARE_MAP"](payload)
         try:
@@ -525,7 +564,7 @@ def create_app(config: dict[str, Any] | None = None) -> Flask:
             view = lobby.view(member, now)
             if view.get("you", {}).get("host"):
                 view["maps"] = [{"name": m.name, "title": m.title} for m in available_maps(app.config["MAPS_PK3"])]
-        public = {k: v for k, v in status.items() if k not in ("run", "selection", "attempt")}
+        public = {k: v for k, v in status.items() if k not in ("run", "selection", "attempt", "preparation")}
         payload: dict[str, Any] = {"status": public, "map": next_map(status), "lobby": view, "error": error}
         if game_over_ack:
             payload["game_over_ack"] = True
