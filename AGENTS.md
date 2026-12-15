@@ -4,7 +4,7 @@
 
 ### Issue tracker
 
-Issues and wayfinder maps live as local markdown files under `.scratch/<feature>/`. See `docs/agents/issue-tracker.md`.
+Issues, specs and Wayfinder maps live in this repository’s GitHub Issues. See `docs/agents/issue-tracker.md`.
 
 ### Triage labels
 
