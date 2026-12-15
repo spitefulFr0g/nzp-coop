@@ -19,7 +19,17 @@ def blocks(conf: str) -> dict[str, str]:
 
 class NginxTests(unittest.TestCase):
     def render(self, **env):
-        return render_nginx(load_config(env), release_root="/opt/nzp/releases", launcher_root="/opt/nzp/app/launcher")
+        return render_nginx(load_config(env), release_root="/opt/nzp/releases", launcher_root="/opt/nzp/app/launcher",
+                            release_id="webgl-abc.qc-def.r1")
+
+    def test_both_ports_answer_the_favicon_with_the_games_icon_without_a_session(self):
+        # Browsers ask for /favicon.ico on every page, the sign-in pages included.
+        for port, block in blocks(self.render()).items():
+            favicon = re.search(r"location = /favicon\.ico \{(.*?)\}", block, re.S)
+            self.assertIsNotNone(favicon, port)
+            self.assertIn("alias /opt/nzp/releases/webgl-abc.qc-def.r1/client/nzportable.ico;", favicon.group(1))
+            self.assertNotIn("auth_request", favicon.group(1))
+            self.assertNotIn("proxy_pass", favicon.group(1))
 
     def test_mime_types_come_from_the_distribution_without_duplicates(self):
         conf = self.render()
@@ -99,7 +109,7 @@ class NginxTests(unittest.TestCase):
     def test_owner_block_has_no_game_or_release_routes(self):
         owner = blocks(self.render())["8081"]
         self.assertNotIn("/socket", owner)
-        self.assertNotIn("/releases/", owner)
+        self.assertNotRegex(owner, r"location [^{]*/releases/")  # the favicon's file path is not a route
         self.assertIn("proxy_pass http://nzp_admin", owner)
 
 

@@ -62,6 +62,7 @@ http {{
         location @nzp_login {{ return 303 /auth/login; }}
         # Container health: Nginx plus the login app over its socket; never the game.
         location = /healthz {{ access_log off; proxy_pass http://nzp_auth/auth/healthz; proxy_set_header Cookie ""; proxy_read_timeout 5s; }}
+{favicon}
 
         location = /auth/login {{ limit_req zone=nzp_login burst=10 nodelay; proxy_pass http://nzp_auth/auth/login; proxy_set_header Cookie $nzp_player_cookie; proxy_set_header Host $host; proxy_set_header X-Real-IP $remote_addr; }}
         location = /auth/logout {{ auth_request /_auth_check; proxy_pass http://nzp_auth/auth/logout; proxy_set_header Cookie $nzp_player_cookie; proxy_set_header Host $host; }}
@@ -117,6 +118,7 @@ http {{
 {real_ip}
         # Container health: Nginx plus the owner app over its socket; never the game.
         location = /healthz {{ access_log off; proxy_pass http://nzp_admin/healthz; proxy_set_header Cookie ""; proxy_read_timeout 5s; }}
+{favicon}
         location = /login {{ limit_req zone=nzp_owner_login burst=5 nodelay; proxy_pass http://nzp_admin; proxy_set_header Cookie $nzp_owner_cookie; proxy_set_header Host $host; proxy_set_header X-Real-IP $remote_addr; proxy_set_header Authorization ""; proxy_set_header Tailscale-User-Login ""; }}
         location / {{ proxy_pass http://nzp_admin; proxy_set_header Cookie $nzp_owner_cookie; proxy_set_header Host $host; proxy_set_header X-Real-IP $remote_addr; proxy_set_header Authorization ""; proxy_set_header Tailscale-User-Login ""; proxy_read_timeout 120s; }}
     }}
@@ -144,7 +146,7 @@ sv_playerslots "{max_players}"
 
 
 def render_nginx(config: Config, release_root: str = "/opt/nzp/releases",
-                 launcher_root: str = "/opt/nzp/app/launcher") -> str:
+                 launcher_root: str = "/opt/nzp/app/launcher", *, release_id: str) -> str:
     origin_map = "\n".join(f'        "{origin}" 1;' for origin in config.public_origins)
     if config.trusted_proxies:
         lines = [f"        set_real_ip_from {network};" for network in config.trusted_proxies]
@@ -152,8 +154,11 @@ def render_nginx(config: Config, release_root: str = "/opt/nzp/releases",
         real_ip = "\n".join(lines)
     else:
         real_ip = "        # NZP_TRUSTED_PROXIES is empty: the client IP is the TCP peer."
+    # The game's own icon, public: browsers ask for it on the sign-in pages too.
+    favicon = (f"        location = /favicon.ico {{ alias {release_root}/{release_id}/client/nzportable.ico; "
+               f'add_header Cache-Control "public, max-age=86400"; }}')
     return _NGINX.format(
-        run=RUN, origin_map=origin_map, auth_socket=AUTH_SOCKET, admin_socket=ADMIN_SOCKET,
+        favicon=favicon, run=RUN, origin_map=origin_map, auth_socket=AUTH_SOCKET, admin_socket=ADMIN_SOCKET,
         game_port=GAME_PORT, player_port=config.player_port, owner_port=config.owner_port,
         real_ip=real_ip, launcher_root=launcher_root, release_root=release_root,
     )

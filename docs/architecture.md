@@ -35,8 +35,10 @@ browser ──► :8080 nginx ─┬─ /auth/login, /auth/logout ────�
                          ├─ /socket ── auth_request (session + release tag) + Origin check
                          │             └────────────────────────► game, ws://127.0.0.1:27500
                          ├─ /healthz ──────────────────────────► auth app
+                         ├─ /favicon.ico ── the release's nzportable.ico (no session)
                          └─ anything else: 404
 owner   ──► :8081 nginx ─┬─ /login (rate limited), / and /api/* ► admin app (unix socket)
+                         ├─ /favicon.ico ── the release's nzportable.ico (no session)
                          └─ /healthz ──────────────────────────► admin app
 admin app ─► /run/nzp/control.sock ─► supervisor (start, stop, restart, logs, rotate-password)
 auth app  ─► /run/nzp/lobby.sock ───► supervisor (prepare: the Lobby's next map, nothing else)

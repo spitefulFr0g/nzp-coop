@@ -242,7 +242,8 @@ class Supervisor:
                          "(see the owner panel); players were signed out"}[player.source])
 
         write_file(RUN / "nginx" / "nginx.conf", render_nginx(self.config, release_root="/opt/nzp/releases",
-                                                              launcher_root=str(APP / "launcher")))
+                                                              launcher_root=str(APP / "launcher"),
+                                                              release_id=self.release["release_id"]))
         write_file(RUN / "game" / "ftesrv.cfg", render_ftesrv_cfg(self.config))
         say(f"player origins: {' '.join(self.config.public_origins)}; owner origins: {' '.join(self.config.owner_origins)}")
         say(f"player port {self.config.player_port}, owner port {self.config.owner_port}; release {self.release['release_id']}")
