@@ -22,8 +22,10 @@
     mapChoice: $('map-choice'), mapSelect: $('map-select'), mapSet: $('map-set'), mapRetry: $('map-retry'),
     ballot: $('ballot'), ballotLeft: $('ballot-left'), ballotOptions: $('ballot-options')
   };
-  const filePaths = { 'default.fmf': 'default.fmf', 'nzp/game.pk3': 'nzp/game.pk3', 'nzp/progs.pk3': 'nzp/progs.pk3' };
-  const fileWeights = { 'default.fmf': 0, 'nzp/game.pk3': 98, 'nzp/progs.pk3': 2 };
+  // The release's client.json lists the files the engine loads: these three, then
+  // its community map pk3s (nzp/map-<name>.pk3). Nothing else is accepted from it.
+  const BASE_FILES = ['default.fmf', 'nzp/game.pk3', 'nzp/progs.pk3'];
+  const MAP_FILE = /^nzp\/map-[a-z0-9_-]{1,32}\.pk3$/;
   const ASSET_CACHE_PREFIX = 'nzp-assets-';
   const SESSION_KEY = 'nzp-lobby';
   const NAME_KEY = 'nzp-name';
@@ -332,22 +334,46 @@
   // Patched server releases share the download cache for their client ID.
   const clientId = (releaseId) => releaseId.split('.qc-')[0];
 
+  // The files to load, from the release's client.json, each weighted by its size.
+  async function releaseFiles(root) {
+    const response = await fetch(root + 'client.json', { credentials: 'same-origin', cache: 'no-store' });
+    if (response.status === 401 || response.status === 403) {
+      const error = new Error('Sign in is required to download the game files.');
+      error.loginRequired = true;
+      throw error;
+    }
+    if (!response.ok) throw new Error(`The list of game files could not be loaded (HTTP ${response.status}).`);
+    let listing = null;
+    try { listing = await response.json(); } catch { /* handled below */ }
+    const files = listing && Array.isArray(listing.files) ? listing.files : [];
+    const paths = files.map((f) => f && f.path);
+    const valid = files.length >= BASE_FILES.length
+      && BASE_FILES.every((p, i) => paths[i] === p)
+      && paths.slice(BASE_FILES.length).every((p) => typeof p === 'string' && MAP_FILE.test(p))
+      && new Set(paths).size === paths.length
+      && files.every((f) => Number.isSafeInteger(f.bytes) && f.bytes > 0);
+    if (!valid) throw new Error('The list of game files is not valid. Reload the page and retry.');
+    const total = files.reduce((sum, f) => sum + f.bytes, 0);
+    return files.map((f) => ({ path: f.path, weight: f.bytes * 100 / total }));
+  }
+
   async function download(releaseId) {
     if (me.files.state === 'downloading' || (me.files.state === 'done' && me.files.releaseId === releaseId)) return;
     me.files = { state: 'downloading', pct: 0, error: '', data: null, releaseId };
     render();
     const root = releaseRoot(releaseId);
     try {
+      const wanted = await releaseFiles(root);
       const cache = await openAssetCache(clientId(releaseId));
       const files = {};
       let before = 0;
-      for (const [name, relativePath] of Object.entries(filePaths)) {
-        const path = relativePath.split('/').map(encodeURIComponent).join('/');
+      for (const { path: name, weight } of wanted) {
+        const path = name.split('/').map(encodeURIComponent).join('/');
         files[name] = await readFile(root + path, name, (pct) => {
-          me.files.pct = Math.min(99, before + fileWeights[name] * pct / 100);
+          me.files.pct = Math.min(99, before + weight * pct / 100);
           renderFiles();
         }, cache, releaseRoot(clientId(releaseId)) + path);
-        before += fileWeights[name];
+        before += weight;
       }
       // Warm the HTTP cache for the engine itself, so starting it later is quick.
       await Promise.all(['ftewebgl.js', 'ftewebgl.wasm'].map((f) => fetch(root + f, { credentials: 'same-origin' }).then((r) => r.arrayBuffer()).catch(() => null)));

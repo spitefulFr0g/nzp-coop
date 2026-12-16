@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import tempfile
 import time
 import unittest
@@ -1934,6 +1935,25 @@ class LobbyBallotEndpoint(MapLobbyFixture, unittest.TestCase):
         view = self.say("Alice")["lobby"]
         self.assertEqual([(c["map"], c["image"]) for c in view["ballot"]["candidates"]], [("4all", False), ("ndu", True)])
         self.assertEqual(self.client.get("/api/lobby/map/ndu.png").status_code, 200)
+
+    def test_a_mixed_case_community_map_is_prepared_and_reported_by_its_exact_name(self):
+        from web.tests.test_maps import make_map_pk3
+        extra = Path(self.temp.name) / "map-extra.pk3"
+        make_map_pk3(extra)
+        self.app.config["MAPS_PK3"] = os.pathsep.join([self.app.config["MAPS_PK3"], str(extra)])
+        self.join("Alice"); self.join("Bob")
+        view = self.choose("Alice", "TR2_Manor")["lobby"]
+        self.assertEqual(view["selection"]["map"], "TR2_Manor")
+        self.assertEqual(view["selection"]["title"], "Croft Manor")
+        self.assertEqual([r["map"] for r in self.requests], ["TR2_Manor"])
+        self.progress(self.requests[-1], "preparing")
+        self.prepared("inv-2")
+        self.say("Alice", "ready")
+        view = self.say("Bob", "ready")["lobby"]
+        self.assertEqual(view["countdown"], COUNTDOWN)
+        self.assertEqual(self.client.get("/api/lobby/map/TR2_Manor.png").status_code, 200)
+        self.assertEqual(self.client.get("/api/lobby/map/tr2_manor.png").status_code, 404)
+        self.assertEqual(self.client.get("/api/status").get_json()["map"], "TR2_Manor")
 
     def test_a_new_host_inherits_an_open_ballot_and_can_settle_it(self):
         self.picks.pairs.append(("ndu", "4all"))

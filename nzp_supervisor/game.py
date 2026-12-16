@@ -64,9 +64,42 @@ class Timing:
 @dataclass(frozen=True)
 class GamePaths:
     state_dir: Path
-    pk3: Path
+    pk3: Path                         # the stock game.pk3
     choice: Path
     default_map: str = "ndu"
+    map_pk3s: tuple[Path, ...] = ()   # the release's community map pk3s, after the stock one
+
+
+def _catalogue_archive(paths: GamePaths, name: str) -> Path | None:
+    """The pk3 that offers map `name` in this release's catalogue, else None.
+
+    Same rule as web/maps.py: pk3s are read stock first, an unreadable one is
+    skipped, and a name an earlier pk3 offers in any letter case shadows it."""
+    if not isinstance(name, str) or not MAP_NAME.fullmatch(name):
+        return None
+    wanted = f"maps/{name}.bsp"
+    for pk3 in (paths.pk3, *paths.map_pk3s):
+        try:
+            with zipfile.ZipFile(pk3) as archive:
+                names = archive.namelist()
+        except (OSError, zipfile.BadZipFile):
+            continue
+        if wanted in names:
+            return pk3
+        if wanted.lower() in (n.lower() for n in names):
+            return None
+    return None
+
+
+def _catalogue_title(paths: GamePaths, name: str) -> str | None:
+    pk3 = _catalogue_archive(paths, name)
+    if pk3 is None:
+        return None
+    try:
+        with zipfile.ZipFile(pk3) as archive:
+            return _title(archive, name) or name
+    except (OSError, zipfile.BadZipFile):
+        return None
 
 
 def _title(archive: zipfile.ZipFile, name: str) -> str:
@@ -90,16 +123,13 @@ def choose_map(paths: GamePaths, log: Callable[[str], None] = lambda _m: None) -
     if not MAP_NAME.match(name):
         log("invalid map choice; using the default map")
         name = paths.default_map
-    try:
-        with zipfile.ZipFile(paths.pk3) as archive:
-            names = set(archive.namelist())
-            for candidate in (name, paths.default_map, "ndu"):
-                if f"maps/{candidate}.bsp" in names:
-                    if candidate != name:
-                        log(f"map {name} is not in this release; using {candidate}")
-                    return candidate, _title(archive, candidate) or candidate
-    except (OSError, zipfile.BadZipFile) as exc:
-        log(f"cannot read game.pk3 ({exc.__class__.__name__}); using ndu")
+    for candidate in dict.fromkeys((name, paths.default_map, "ndu")):
+        title = _catalogue_title(paths, candidate)
+        if title is not None:
+            if candidate != name:
+                log(f"map {name} is not in this release; using {candidate}")
+            return candidate, title
+    log("no usable map in this release; using ndu")
     return "ndu", "ndu"
 
 
@@ -142,15 +172,7 @@ class _LobbyMap:
 
 def catalogue_title(paths: GamePaths, name: str) -> str | None:
     """The map's title when it is in this release's catalogue, else None."""
-    if not isinstance(name, str) or not MAP_NAME.fullmatch(name):
-        return None
-    try:
-        with zipfile.ZipFile(paths.pk3) as archive:
-            if f"maps/{name}.bsp" not in set(archive.namelist()):
-                return None
-            return _title(archive, name) or name
-    except (OSError, zipfile.BadZipFile):
-        return None
+    return _catalogue_title(paths, name)
 
 
 class GameController:

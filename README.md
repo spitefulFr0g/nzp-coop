@@ -158,6 +158,26 @@ isolated TLS proxy test passed on an earlier image (see
 [docs/verification.md](docs/verification.md)); it did not use these examples and was
 not repeated on the current image.
 
+## Maps
+
+Every co-op map in the pinned NZ:P release is offered, plus five community maps from
+the NZ:P [Map Releases](https://github.com/nzp-team/nzportable/discussions/categories/map-releases)
+board, each pinned by SHA-256 in `pins/artifacts.json`:
+
+| Map | Name for `NZP_DEFAULT_MAP` | Author |
+|---|---|---|
+| Kino der Toten | `nzp_kinodertoten` | NZ:P Team and LexiAshe |
+| Town | `town` | glitcheking |
+| Der Riese | `derriese` | glitcheking |
+| Harvest Festival | `tink_HarvestFestival` | DrTinkletits |
+| Croft Manor | `TR2_Manor` | F0mx |
+
+Map names are case-sensitive. Browsers download every map once with the rest of the
+game files (about 38 MB for these five) and keep them until the release changes. The
+community maps state no license, and three are fan remakes of other games' maps: see
+[NOTICE.md](NOTICE.md) before giving a built image to anyone.
+[docs/updating-nzp.md](docs/updating-nzp.md) says how to add, update or remove a map.
+
 ## Running it
 
 ```sh

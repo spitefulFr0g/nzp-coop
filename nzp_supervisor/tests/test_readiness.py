@@ -24,6 +24,12 @@ class ParseTests(unittest.TestCase):
         players = parse_status_reply(reply("ndu", ["Alice", "BOT:Zed", "Bob\x07"]), "ndu")
         self.assertEqual(players, ["Alice", "Bob"])
 
+    def test_a_mixed_case_map_is_recognised_in_any_letter_case(self):
+        self.assertEqual(parse_status_reply(reply("TR2_Manor", ["Alice"]), "TR2_Manor"), ["Alice"])
+        self.assertEqual(parse_status_reply(reply("tr2_manor", ["Alice"]), "TR2_Manor"), ["Alice"])
+        with self.assertRaises(ValueError):
+            parse_status_reply(reply("TR2_Manor2"), "TR2_Manor")
+
     def test_other_map_or_non_connectionless_reply_is_not_ready(self):
         with self.assertRaises(ValueError):
             parse_status_reply(reply("nzp_xmas"), "ndu")

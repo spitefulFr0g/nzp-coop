@@ -13,6 +13,7 @@ and is not legal advice.
 | Game code `nzp/progs.pk3` | [nzp-team/quakec](https://github.com/nzp-team/quakec) commit `7ab55bf7c4dbd3550921687ab7a002d0d8f7a7aa`, via the client repository above | GPL-2.0-or-later |
 | **Modified** server game code `nzp/qwprogs.dat` (`/opt/nzp/runtime/nzp/`) | Built from quakec `7ab55bf7…` plus `game/game-over.patch` (in this repository and at `/usr/share/doc/nzp-coop/game-over.patch`) by `build/build_game_code.py` | GPL-2.0-or-later (modified work; see below) |
 | Game content `nzp/game.pk3` | NZ:P Team assets, via the client repository above; shipped unmodified | CC BY-SA 4.0 (© NZ:P Team), with third-party items under their own terms (see below) |
+| Community maps `nzp/map-<name>.pk3` | Five maps from the NZ:P [Map Releases](https://github.com/nzp-team/nzportable/discussions/categories/map-releases) board, pinned by SHA-256 in `pins/artifacts.json`; game content repacked unchanged (see below) | No license stated by their authors (see below) |
 | `default.fmf`, `nzportable.ico` | Client repository above | No license declared upstream (NZ:P Team) |
 
 The GPL-2.0 text is at `/usr/share/common-licenses/GPL-2` in the image (Debian
@@ -35,6 +36,29 @@ the `Sky_Waldon01` skybox (see `gfx/env/READMEWaldon.txt` inside the pk3:
 "Commercial use restricted") and "Black Wall Texture 5" used by the b1ood maps.
 **Do not sell an NZP Co-op image or bundle it with a commercial product.**
 Free self-hosting is the intended use.
+
+## Community maps
+
+These maps are downloaded at build time from the links their authors posted, checked
+against the pinned size and SHA-256, and repacked: only their game folders are kept,
+and no file is changed.
+
+| Map (BSP name) | Author | Release post | Pinned download (SHA-256) |
+|---|---|---|---|
+| Kino der Toten (`nzp_kinodertoten`) | NZ:P Team (MotoLegacy) with LexiAshe; later fixes by DerpedCrusader | [#708](https://github.com/nzp-team/nzportable/discussions/708) | `kino.zip` (`d606ef21…`) |
+| Town (`town`) | glitcheking | [#470](https://github.com/nzp-team/nzportable/discussions/470) | `town update.zip` (`2ef79d56…`) |
+| Der Riese (`derriese`) | glitcheking | [#885](https://github.com/nzp-team/nzportable/discussions/885) | `derriese.zip` (`125d41c9…`) |
+| Harvest Festival 1.1 (`tink_HarvestFestival`) | DrTinkletits; easter egg song by Jacob Giguere; skybox by [HAU]TOT | [#1288](https://github.com/nzp-team/nzportable/discussions/1288) | `Harvest_Festival_1.1.zip` (`9afed8bc…`) |
+| Croft Manor 1.1.0 (`TR2_Manor`) | F0mx | [#963](https://github.com/nzp-team/nzportable/discussions/963) | `Croft_Manor.zip` (`ca1800f3…`) |
+
+**None of the five states a license.** Harvest Festival's `licenses/` file is empty,
+and Kino der Toten ships its sources without one. Without a license, the authors keep
+all rights. Town and Der Riese are fan remakes of Call of Duty maps, and Croft Manor is
+a fan map of a Tomb Raider level; those games' names and designs belong to their owners.
+
+**An image built with these maps is for your own private self-hosting. Do not give it
+to anyone else.** To build an image you may give to others, remove the `maps` entries
+from `pins/artifacts.json` first (see `docs/updating-nzp.md`).
 
 ## Images you build and give to others
 

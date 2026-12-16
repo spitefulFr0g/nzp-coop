@@ -25,7 +25,7 @@ from . import fixtures
 from .control import DEFAULT_LOBBY_SOCKET, DEFAULT_STATE_FILE, ControlError, read_state
 from .control import request as control_request
 from .lobby import BALLOT, COUNTDOWN, MAX_PLAYERS, Lobby, LobbyError
-from .maps import MAP_NAME as _MAP_FILE_NAME, available_maps, map_image
+from .maps import MAP_NAME as _MAP_NAME, available_maps, map_image
 
 _LOGIN_PAGE = """<!doctype html>
 <html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width">
@@ -49,7 +49,6 @@ _LOGIN_PAGE = """<!doctype html>
 
 _READINESS_MAX_BYTES = 4096
 _CREDENTIALS_KEY = "nzp.player_credentials"
-_MAP_NAME = re.compile(r"^[a-z0-9_-]{1,32}$")
 _LOBBY_ID = re.compile(r"[0-9a-f]{16}")
 
 
@@ -269,7 +268,7 @@ def _started_map(path: str) -> str | None:
     except (OSError, ValueError):
         return None
     name = data.get("map") if isinstance(data, dict) else None
-    return name if isinstance(name, str) and _MAP_FILE_NAME.match(name) else None
+    return name if isinstance(name, str) and _MAP_NAME.match(name) else None
 
 
 def create_app(config: dict[str, Any] | None = None) -> Flask:
@@ -542,7 +541,7 @@ def create_app(config: dict[str, Any] | None = None) -> Flask:
             return None
 
     def catalogue_map(name: Any):
-        if not isinstance(name, str) or not _MAP_FILE_NAME.fullmatch(name):
+        if not isinstance(name, str) or not _MAP_NAME.fullmatch(name):
             return None
         return next((m for m in available_maps(app.config["MAPS_PK3"]) if m.name == name), None)
 
@@ -613,7 +612,7 @@ def create_app(config: dict[str, Any] | None = None) -> Flask:
     def lobby_map_picture(name: str):
         if session.get("authenticated") is not True or not session.permanent:
             abort(401)
-        if not _MAP_FILE_NAME.match(name):
+        if not _MAP_NAME.match(name):
             abort(404)
         data = map_image(app.config["MAPS_PK3"], name)
         if data is None:

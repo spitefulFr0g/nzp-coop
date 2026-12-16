@@ -273,6 +273,8 @@ python3 verification/lanes.py summarize fast.json run.json build.json --bytes re
   nothing: no tests, no build, no container. `NOTICE.md` and `LICENSE` are copied into
   the image, so they select an image check only. A path no rule knows selects
   everything.
+- `build/` and `pins/` also select the build suite (`build/tests`: map pins, the map
+  repack and the release layout); a change under `build/tests/` selects only that suite.
 - Runtime code under `web/` or `nzp_supervisor/` selects both unit suites (each imports
   the other's modules), the image and every integration step; the owner panel only
   `owner` and `screenshots`; one scenario file only that scenario; `lib.mjs` or
@@ -828,6 +830,34 @@ Lanes selected for the full spec change, run on the same tree:
 | Image | `lanes.py build --tag nzp-coop:s10-check` | 0 | 42 of 43 steps cached. The test stage ran in this session's first candidate build from the same inputs: web 185, supervisor 113 tests OK |
 | Layout | `layout.mjs` with the pinned runtime from `verification/out/browser-runtime/` | 0 | 229/229, all parts |
 
+## Community maps (issue 23)
+
+Five community maps are pinned in `pins/artifacts.json` and repacked into
+`nzp/map-<name>.pk3` by the build. Runs used `lanes.py integration --candidate` on this
+branch; output is in `verification/out/candidate/<run>/` and `verification/out/maps/`.
+
+| Check | Run or command | Exit | Result |
+|---|---|---|---|
+| Unit suites | the four `unittest discover` commands in `AGENTS.md` | 0 | web, supervisor, verification (with the node tests) and build (29 tests: map pins, repacking, `client.json`, retries, the download store) |
+| Fast lane | `lanes.py fast --paths <this change>` | 0 | all unit suites and the compile checks |
+| Real repack | `build_maps` against the pinned `game.pk3` | 0 | no stock file replaced; the same pk3 hashes as the image build (repacking is deterministic) |
+| Gateway + s10 | `20261215-124721-386c0b` | 0 | gateway 56/56 (`client.json` and each map pk3 protected, `nzp/map-..%2fx.pk3` refused); s10 24/24, Host → `nzp_kinodertoten`, ballot → `town`, both players' engines reported each `mapname` and reached Game Over |
+| s10, Host → `TR2_Manor` | `20261215-125230-d24e48` | 0 | 24/24 |
+| s10, Host → `tink_HarvestFestival` | `20261215-125639-9abf51` | 0 | 24/24 (mixed-case name: readiness now compares case-insensitively) |
+| s10, Host → `derriese` | `20261215-130038-24778a` | 0 | 24/24 |
+| Final branch, gateway + s10 | `20261215-132210-710dd5` | 0 | gateway 56/56, s10 24/24 (Host → `nzp_warehouse`, ballot → `nzp_warehouse2`). The changed fetch step reran with the download cache in 9.4 s, and the release id matched the first build's (`webgl-7f04e065-fte-f68a2b5-maps-876412f9.qc-08751d54.r249529537`) |
+| Layout | `layout.mjs` | 1 | 228/229: one Tab focus-ring check failed. `main` fails one focus-ring check of the same kind on the same machine (228/229), so it is not caused by this change |
+
+The first candidate build spent 950 s fetching: an Internet Archive download stalled until
+its 60 s read timeout. A later build fetched everything in 27 s. Two changes followed:
+
+- A map download that fails (timeout, connection error, short file) is tried three times.
+- Downloads are kept by SHA-256 in the `nzp-downloads` BuildKit cache mount. Proof: after
+  a pin-file edit invalidated the fetch step, a rebuild whose fetch step had no network at
+  all (`RUN --network=none`, release API check skipped) verified every client file, all
+  five maps and both engine archives from the cache in 8.3 s. `--no-cache` and
+  `--no-cache-filter` give the step an empty cache mount, so they always download.
+
 ## Not verified
 
 - **Reverse proxies and HTTPS beyond an isolated test**: two isolated TLS proxy tests
@@ -856,6 +886,9 @@ Lanes selected for the full spec change, run on the same tree:
   with software WebGL.
 - **Other architectures**: only linux/amd64 was built and run; nothing else is supported.
 - **`read_only: true`** root filesystem: not tried, so not documented.
+- **Community maps in long games**: each map was played by two headless players to Game
+  Over on round 1 only. Not tried: Kino der Toten's teleporter with two players, Croft
+  Manor's ending, and Town's performance in late rounds.
 - **Long-running behaviour**: no soak test; each instance ran for minutes to tens of
   minutes.
 - **Upgrade from older releases**: only the in-place upgrades between this work's own

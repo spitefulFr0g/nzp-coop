@@ -145,14 +145,19 @@ def main():
     assert status == 303 and headers.get('location') == '/auth/login', (status, headers.get('location'))
     record('launcher redirects to relative /auth/login', status=status)
     root = f'/releases/{args.release}/'
-    for path in [root + a for a in ASSETS] + ['/launcher/launcher.js', '/api/status']:
+    prefix = f'releases/{args.release}/client/'
+    # Every browser file the image ships (community map pk3s and client.json too), from its manifest.
+    served = {name[len(prefix):]: item for name, item in (manifest or {}).get('files', {}).items() if name.startswith(prefix)}
+    extra = sorted(p for p in served if p not in ASSETS)
+    for path in [root + a for a in [*ASSETS, *extra]] + ['/launcher/launcher.js', '/api/status']:
         status, headers, _, body = gw.request(path)
         assert status == 401, (path, status)
         assert 'html' not in headers.get('content-type', '') and b'<html' not in body.lower(), path
         record('unauthenticated access denied without HTML', path=path, status=status)
     for path in ('/api/start', '/api/stop', '/api/restart', '/api/logs', '/admin/', '/.env', '/etc/passwd',
                  '/login', '/logout', '/api/password/reveal', '/api/map', '/admin.js', '/maps/ndu.png',
-                 f'/releases/{args.release}/manifest.json', f'/releases/{args.release}/../manifest.json'):
+                 f'/releases/{args.release}/manifest.json', f'/releases/{args.release}/../manifest.json',
+                 f'/releases/{args.release}/nzp/qwprogs.dat', f'/releases/{args.release}/nzp/map-..%2fx.pk3'):
         status, *_ = gw.request(path)
         assert status in (400, 401, 403, 404, 405), (path, status)
         record('no public administrative or unlisted route', path=path, status=status)
@@ -197,9 +202,8 @@ def main():
         assert status == 200 and state.get('release_id') == args.release, state
         assert state.get('release_tag') == hashlib.sha256(args.release.encode()).hexdigest()[:12], state
         record('status reachable after login, with the release tag', status=status, game_state=state.get('state'))
-        prefix = f'releases/{args.release}/client/'
-        expected = {name[len(prefix):]: item for name, item in (manifest or {}).get('files', {}).items() if name.startswith(prefix)}
-        for asset, (ctype_expect, _) in ASSETS.items():
+        expected = served
+        for asset, (ctype_expect, _) in [*ASSETS.items(), *((p, (None, None)) for p in extra)]:
             status, headers, _, body = gw.request(root + asset)
             assert status == 200, (asset, status)
             if ctype_expect:

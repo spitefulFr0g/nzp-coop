@@ -4,10 +4,12 @@
 Inputs: the cache written by build/fetch_artifacts.py and the patched
 qwprogs.dat from build/build_game_code.py. Output (under --root):
 
-  opt/nzp/releases/<release id>/client/   browser files served by Nginx (after sign-in)
+  opt/nzp/releases/<release id>/client/   browser files served by Nginx (after sign-in),
+      nzp/map-<name>.pk3                  the community maps (build/fetch_artifacts.py repacks them)
+      client.json                         the files the launcher loads into the engine, with sizes
   opt/nzp/runtime/                        the game's -basedir (read-only to the game):
       server/nzportable64                 pinned dedicated server binary
-      default.fmf, nzp/game.pk3, nzp/progs.pk3 -> the release's client copies (symlinks)
+      default.fmf, nzp/game.pk3, nzp/progs.pk3, nzp/map-<name>.pk3 -> the release's client copies
       nzp/qwprogs.dat                     our patched server game code (never sent to browsers)
       nzp/ftesrv.cfg -> /run/nzp/game/ftesrv.cfg   rendered from options at start
       home, logs -> /data/game/...        the only places the game may write
@@ -44,21 +46,42 @@ def copy_checked(src: pathlib.Path, dst: pathlib.Path, expected: str) -> dict:
     return {"bytes": dst.stat().st_size, "sha256": actual}
 
 
-def release_id(pins: dict, game_code_sha: str) -> str:
+def release_id(pins: dict, game_code_sha: str, maps: list[dict] = ()) -> str:
+    """<client id>.qc-<game code>.r<engine release>. The launcher caches downloads under the
+    client id, so the map pk3s' own hashes are part of it: a changed map is downloaded again."""
     client = f"webgl-{pins['client']['commit'][:8]}-fte-{pins['engine']['source_reference'][:7]}"
+    if maps:
+        tag = hashlib.sha256(json.dumps([[m["name"], m["sha256"]] for m in maps]).encode()).hexdigest()[:8]
+        client += f"-maps-{tag}"
     return f"{client}.qc-{game_code_sha[:8]}.r{pins['engine']['release_id']}"
 
 
-def main() -> int:
+def built_maps(pins: dict, cache: pathlib.Path) -> list[dict]:
+    """The map pk3s fetch_artifacts.py made, which must be exactly the pinned maps, in pin order."""
+    pinned = [(m["name"], m["sha256"]) for m in pins.get("maps", [])]
+    if not pinned:
+        return []
+    made = json.loads((cache / "maps" / "maps.json").read_text())
+    if [(m["name"], m["source_sha256"]) for m in made] != pinned:
+        raise ValueError(f"built maps {[m['name'] for m in made]} are not the pinned maps {[n for n, _ in pinned]}")
+    return made
+
+
+# What the launcher loads into the browser engine, in order (the engine files load separately).
+LAUNCHER_FILES = ("default.fmf", "nzp/game.pk3", "nzp/progs.pk3")
+
+
+def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--pins", type=pathlib.Path, required=True)
     ap.add_argument("--cache", type=pathlib.Path, required=True)
     ap.add_argument("--game-code", type=pathlib.Path, required=True)
     ap.add_argument("--root", type=pathlib.Path, required=True)
-    args = ap.parse_args()
+    args = ap.parse_args(argv)
     pins = json.loads(args.pins.read_text())
     game_sha = pins["game_code"]["patched_qwprogs_sha256"]
-    rid = release_id(pins, game_sha)
+    maps = built_maps(pins, args.cache)
+    rid = release_id(pins, game_sha, maps)
     opt = args.root / "opt/nzp"
     client_dir = opt / "releases" / rid / "client"
     runtime = opt / "runtime"
@@ -68,6 +91,14 @@ def main() -> int:
     for item in pins["client"]["files"]:
         rel = pathlib.PurePosixPath(item["path"])
         files[f"releases/{rid}/client/{rel}"] = copy_checked(source.joinpath(*rel.parts), client_dir.joinpath(*rel.parts), item["sha256"])
+    for item in maps:
+        rel = pathlib.PurePosixPath(item["file"])
+        files[f"releases/{rid}/client/{rel}"] = copy_checked(args.cache / "maps" / rel, client_dir.joinpath(*rel.parts), item["sha256"])
+    loaded = [*LAUNCHER_FILES, *(m["file"] for m in maps)]
+    listing = {"files": [{"path": p, **files[f"releases/{rid}/client/{p}"]} for p in loaded]}
+    (client_dir / "client.json").write_text(json.dumps(listing, indent=2) + "\n")
+    files[f"releases/{rid}/client/client.json"] = {"bytes": (client_dir / "client.json").stat().st_size,
+                                                    "sha256": digest(client_dir / "client.json")}
 
     server = pins["engine"]["server"]
     files["runtime/server/nzportable64"] = copy_checked(args.cache / "server" / server["member"],
@@ -77,6 +108,7 @@ def main() -> int:
         "default.fmf": f"/opt/nzp/releases/{rid}/client/default.fmf",
         "nzp/game.pk3": f"/opt/nzp/releases/{rid}/client/nzp/game.pk3",
         "nzp/progs.pk3": f"/opt/nzp/releases/{rid}/client/nzp/progs.pk3",
+        **{m["file"]: f"/opt/nzp/releases/{rid}/client/{m['file']}" for m in maps},
         "nzp/ftesrv.cfg": "/run/nzp/game/ftesrv.cfg",
         "home": "/data/game/home",
         "logs": "/data/game/logs",
@@ -97,6 +129,8 @@ def main() -> int:
         "game_code_sha256": game_sha,
         "patches": pins["game_code"]["patches"],
         "game_pk3": f"/opt/nzp/releases/{rid}/client/nzp/game.pk3",
+        "map_pk3s": [f"/opt/nzp/releases/{rid}/client/{m['file']}" for m in maps],
+        "maps": [{"name": m["name"], "file": m["file"], "sha256": m["sha256"], "source_sha256": m["source_sha256"]} for m in maps],
         "architecture": pins["architecture"],
     }
     (opt / "release.json").write_text(json.dumps(release, indent=2) + "\n")

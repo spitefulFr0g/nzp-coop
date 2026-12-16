@@ -147,6 +147,11 @@ class LobbySocketTests(ControlTests):
         self.assertEqual(reply, {"ok": True, "outcome": "preparing"})
         self.assertEqual(self.game.calls, [("prepare", "4all", SELECTION, ATTEMPT, 3)])   # under the Owner fence it carries
 
+    async def test_a_mixed_case_map_name_may_be_prepared(self):
+        reply = await self.call(self.prepare(map="TR2_Manor"))
+        self.assertEqual(reply, {"ok": True, "outcome": "preparing"})
+        self.assertEqual(self.game.calls, [("prepare", "TR2_Manor", SELECTION, ATTEMPT, 3)])
+
     async def test_the_player_app_may_use_only_prepare(self):
         for cmd in ("ping", "status", "start", "stop", "restart", "logs", "rotate-password", "restart-app"):
             self.assertEqual((await self.call({"cmd": cmd, "name": "auth"}))["error"], "forbidden", cmd)

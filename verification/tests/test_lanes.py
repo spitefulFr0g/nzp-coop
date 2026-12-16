@@ -105,6 +105,11 @@ class SelectionTests(unittest.TestCase):
             sel = lanes.select([path])
             self.assertTrue(sel["image"], path)
             self.assertEqual(sel["integration"], ALL_INTEGRATION, path)
+        for path in ("build/fetch_artifacts.py", "build/assemble_image.py", "pins/artifacts.json"):
+            self.assertEqual(lanes.select([path])["unit"], ["build"], path)   # the build scripts' own tests
+        sel = lanes.select(["build/tests/test_maps.py"])
+        self.assertEqual((sel["unit"], sel["image"], sel["integration"]), (["build"], False, []))
+        self.assertEqual(lanes.UNIT_COMMANDS["build"][-4:], ["-s", "build/tests", "-t", "."])
         sel = lanes.select(["compose.yaml", ".env.example"])
         self.assertTrue(sel["compose"])
         self.assertFalse(sel["image"])
@@ -120,7 +125,7 @@ class SelectionTests(unittest.TestCase):
     def test_an_unknown_path_selects_everything(self):
         sel = lanes.select(["somewhere/new.txt"])
         self.assertEqual(sel["unknown"], ["somewhere/new.txt"])
-        self.assertEqual(sel["unit"], ["supervisor", "verification", "web"])
+        self.assertEqual(sel["unit"], ["build", "supervisor", "verification", "web"])
         self.assertTrue(sel["image"] and sel["compose"])
         self.assertEqual(sel["integration"], ALL_INTEGRATION)
         self.assertEqual(sel["static"], ["node-check", "py-compile"])

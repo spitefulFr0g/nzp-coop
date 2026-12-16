@@ -203,16 +203,21 @@ replaces a mismatched one.
 
 | Path | |
 |---|---|
-| `/opt/nzp/releases/<release id>/client/` | browser files (engine JS/WASM, `game.pk3`, `progs.pk3`, `default.fmf`), root-owned, served only after sign-in |
-| `/opt/nzp/runtime/` | the game's `-basedir`, root:nzp-game, read-only to the game; `game.pk3` and `progs.pk3` are symlinks to the release copies (one copy in the image) |
+| `/opt/nzp/releases/<release id>/client/` | browser files (engine JS/WASM, `game.pk3`, `progs.pk3`, the community maps' `nzp/map-<name>.pk3`, `default.fmf`, and `client.json` listing what the launcher loads), root-owned, served only after sign-in |
+| `/opt/nzp/runtime/` | the game's `-basedir`, root:nzp-game, read-only to the game; `game.pk3`, `progs.pk3` and the map pk3s are symlinks to the release copies (one copy in the image) |
 | `/opt/nzp/runtime/nzp/qwprogs.dat` | the modified server game code |
 | `/opt/nzp/{release,manifest}.json` | release id, pins, and size + SHA-256 of every file above |
 | `/opt/nzp/app/` | `web/`, `nzp_supervisor/`, `launcher/` without tests |
 | `/usr/share/doc/nzp-coop/` | `LICENSE`, `NOTICE.md`, `game-over.patch` |
 
 The release id names every pinned input, for example
-`webgl-7f04e065-fte-f68a2b5.qc-08751d54.r249529537` (client commit, engine source,
-game code hash, engine release).
+`webgl-7f04e065-fte-f68a2b5-maps-1a2b3c4d.qc-08751d54.r249529537` (client commit,
+engine source, the community map pk3s' hashes, game code hash, engine release).
+
+The co-op map catalogue is every `maps/<name>.bsp` in `game.pk3`, then in each map
+pk3. A name that an earlier pk3 already offers, in any letter case, keeps the earlier
+map. The web apps (`web/maps.py`) and the supervisor (`nzp_supervisor/game.py`) apply
+the same rule. Map names are 1–32 letters, digits, `_` or `-`, and are case-sensitive.
 
 ## Build
 

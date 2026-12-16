@@ -1,6 +1,6 @@
 {
-  "schema_version": 2,
-  "about": "Pinned upstream inputs for the image build. Every download is checked against its size, Git blob SHA-1 (client files) and SHA-256 before use. See docs/updating-nzp.md to move to a new NZP version.",
+  "schema_version": 3,
+  "about": "Pinned upstream inputs for the image build. Every download is checked against its size, Git blob SHA-1 (client files) and SHA-256 before use. Community maps are checked against size and SHA-256 and repacked into one pk3 each. See docs/updating-nzp.md to move to a new NZP version or change a map.",
   "architecture": "x86_64",
   "client": {
     "repository": "https://github.com/nzp-team/nzp-team.github.io",
@@ -89,5 +89,47 @@
     ],
     "patched_qwprogs_sha256": "08751d549d0914d406ca9d3db52922bdc6cfc82f75b3b0962947298ea68adad3",
     "python_requirements": "build/requirements-gamecode.txt"
-  }
+  },
+  "maps": [
+    {
+      "name": "nzp_kinodertoten",
+      "title": "Kino der Toten",
+      "source": "https://github.com/nzp-team/nzportable/discussions/708",
+      "url": "https://archive.org/download/kino_20251029/kino.zip",
+      "bytes": 4339684,
+      "sha256": "d606ef211f4920546180b270552a1410c237d472f3170cfa8a4ebc29dbc8a62e"
+    },
+    {
+      "name": "town",
+      "title": "Town",
+      "source": "https://github.com/nzp-team/nzportable/discussions/470",
+      "url": "https://archive.org/download/town-update/town%20update.zip",
+      "bytes": 6655293,
+      "sha256": "2ef79d5624d151e7c5a72a5714866f2c676f0a1de1c246a5f9eb20f285d49ec0"
+    },
+    {
+      "name": "derriese",
+      "title": "Der Riese",
+      "source": "https://github.com/nzp-team/nzportable/discussions/885",
+      "url": "https://archive.org/download/derriese_20240825_1215/derriese.zip",
+      "bytes": 8027657,
+      "sha256": "125d41c998b5bd52651e882f04bcf982a5b58b9429de21fbc7baee930bb86d91"
+    },
+    {
+      "name": "tink_HarvestFestival",
+      "title": "Harvest Festival 1.1",
+      "source": "https://github.com/nzp-team/nzportable/discussions/1288",
+      "url": "https://archive.org/download/harvest-festival/Harvest_Festival_1.1.zip",
+      "bytes": 7501663,
+      "sha256": "9afed8bced1a1ea29497b3e26f84bd9ea9e2c8d04d53881a782dd7909a3255eb"
+    },
+    {
+      "name": "TR2_Manor",
+      "title": "Croft Manor 1.1.0",
+      "source": "https://github.com/nzp-team/nzportable/discussions/963",
+      "url": "https://archive.org/download/croft-manor/Croft_Manor.zip",
+      "bytes": 15738491,
+      "sha256": "ca1800f33dc3d2346442b5978b22e4bcd2dfe11091204e5fba04298cbd8b47b8"
+    }
+  ]
 }

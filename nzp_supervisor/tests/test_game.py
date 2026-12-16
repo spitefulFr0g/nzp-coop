@@ -27,6 +27,14 @@ def make_pk3(path: Path) -> None:
         archive.writestr("maps/xmas.txt", "Christmas\n")
 
 
+def make_map_pk3(path: Path) -> None:
+    """A community map pk3: a mixed-case map and a name that clashes with stock ndu by case."""
+    with zipfile.ZipFile(path, "w") as archive:
+        archive.writestr("maps/TR2_Manor.bsp", b"bsp")
+        archive.writestr("maps/TR2_Manor.txt", "Croft Manor\n")
+        archive.writestr("maps/NDU.bsp", b"bsp")
+
+
 class ControllerTestCase(unittest.IsolatedAsyncioTestCase):
     mode = "serve"
     timing = Timing(ready_timeout=3.0, starting_interval=0.05, ready_interval=0.1, restart_delay=0.05,
@@ -281,6 +289,35 @@ class LobbyPreparationTests(ControllerTestCase):
         await asyncio.sleep(0.2)
         self.assertEqual(self.controller.status()["run_id"], run_id)
         self.assertNotIn("selection", self.readiness())
+
+    async def test_community_maps_from_map_pk3s_start_and_prepare_by_their_exact_name(self):
+        await self.controller.shutdown()
+        base = Path(self.temp.name)
+        make_map_pk3(base / "map-extra.pk3")
+        (base / "map-broken.pk3").write_bytes(b"not a zip")
+        self.paths = GamePaths(state_dir=base / "run", pk3=base / "game.pk3", choice=base / "map",
+                               map_pk3s=(base / "map-broken.pk3", base / "map-extra.pk3"))
+        self.controller = self.make()
+        await self.controller.publish_initial()
+        self.paths.choice.write_text("TR2_Manor\n")
+        result = await self.controller.start(wait=True, timeout=5)
+        self.assertTrue(result["ok"], result)
+        self.assertEqual(json.loads((self.paths.state_dir / "map.json").read_text()), {"map": "TR2_Manor", "title": "Croft Manor"})
+        await self.until(lambda: "fake game argv" in self.controller.logs())
+        self.assertIn("'+map', 'TR2_Manor'", self.controller.logs())
+        await self.until(lambda: self.readiness()["state"] == "ready")
+        self.assertIn("TR2_Manor", self.probes)
+        for name in ("NDU", "tr2_manor"):     # shadowed by the stock ndu, or not the exact name
+            reply = await self.prepare(name, SEL_A, TRY_1)
+            self.assertEqual((reply["ok"], reply["error"]), (False, "unknown_map"), name)
+        reply = await self.prepare("ndu", SEL_A, TRY_1)
+        self.assertEqual((reply["ok"], reply["outcome"]), (True, "preparing"))
+        evidence = await self.prepared("ndu", SEL_A, TRY_1)
+        self.assertEqual(evidence["map_title"], "Nacht der Untoten")
+        reply = await self.prepare("TR2_Manor", SEL_B, TRY_1)
+        self.assertEqual((reply["ok"], reply["outcome"]), (True, "preparing"))
+        evidence = await self.prepared("TR2_Manor", SEL_B, TRY_1)
+        self.assertEqual(evidence["map_title"], "Croft Manor")
 
     async def test_a_stopped_game_is_not_started_by_the_lobby(self):
         reply = await self.prepare("4all", SEL_A, TRY_1)

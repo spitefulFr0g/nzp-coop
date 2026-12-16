@@ -100,11 +100,37 @@ class NginxTests(unittest.TestCase):
 
     def test_launcher_and_release_files_require_a_session(self):
         player = blocks(self.render())["8080"]
-        for location in ("location = / ", "location = /launcher/launcher.js", "location = /launcher/dispatch-yard.png", "location ~ ^/releases/"):
-            start = player.index(location)
+        for location in ("location = / ", "location = /launcher/launcher.js", "location = /launcher/dispatch-yard.png", "location ~ \"^/releases/"):
+            start = player.index(" {", player.index(location))   # the block's brace, not a regex's {m,n}
             self.assertIn("auth_request /_auth_check;", player[start:player.index("}", start)])
         self.assertIn("/opt/nzp/releases/$1/client/$2", player)
         self.assertTrue(player.rstrip().endswith("location / { return 404; }"))
+
+    def route(self, prefix):
+        """The regex of the player block's location that starts with prefix (nginx PCRE, read by re)."""
+        player = blocks(self.render())["8080"]
+        found = re.search(r'location ~ "?(\^' + re.escape(prefix) + r'[^" ]*)"? \{', player)
+        self.assertIsNotNone(found, prefix)
+        return re.compile(found.group(1).replace("{{", "{").replace("}}", "}"))
+
+    def test_release_route_serves_the_client_files_and_community_map_pk3s_only(self):
+        route = self.route("/releases/")
+        rid = "webgl-abc-fte-1234567-maps-0123abcd.qc-def.r1"
+        for path in ("ftewebgl.js", "ftewebgl.wasm", "default.fmf", "nzp/game.pk3", "nzp/progs.pk3", "nzportable.ico",
+                     "client.json", "nzp/map-town.pk3", "nzp/map-tr2_manor.pk3", "nzp/map-nzp_kinodertoten.pk3"):
+            match = route.fullmatch(f"/releases/{rid}/{path}")
+            self.assertIsNotNone(match, path)
+            self.assertEqual(match.group(2), path)
+        for path in ("manifest.json", "nzp/qwprogs.dat", "nzp/map-.pk3", "nzp/map-Town.pk3", "nzp/map-../x.pk3",
+                     "nzp/map-a/b.pk3", "nzp/other.pk3", "../release.json", "nzp/map-" + "a" * 33 + ".pk3"):
+            self.assertIsNone(route.fullmatch(f"/releases/{rid}/{path}"), path)
+
+    def test_lobby_map_pictures_take_mixed_case_map_names(self):
+        route = self.route("/api/lobby/map/")
+        for name in ("ndu", "TR2_Manor", "tink_HarvestFestival"):
+            self.assertIsNotNone(route.fullmatch(f"/api/lobby/map/{name}.png"), name)
+        for name in ("../x", "a b", "a" * 33):
+            self.assertIsNone(route.fullmatch(f"/api/lobby/map/{name}.png"), name)
 
     def test_owner_block_has_no_game_or_release_routes(self):
         owner = blocks(self.render())["8081"]

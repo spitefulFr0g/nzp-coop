@@ -58,7 +58,8 @@ def parse_status_reply(payload: bytes, expected_map: str) -> list[str]:
         raise ValueError("status reply is not a Quake connectionless response")
     lines = raw.split("\n")
     # The map key is read from the serverinfo line only: a player could be named "\map\ndu".
-    if not re.search(r"(?:\\(?:map|mapname)\\|\bmap\s*[=:]\s*)" + re.escape(expected_map) + r"(?=\\|\s|\x00|$)",
+    # Letter case is ignored on both sides: catalogue names never differ only by case.
+    if not re.search(r"(?:\\(?:map|mapname)\\|\bmap\s*[=:]\s*)" + re.escape(expected_map.lower()) + r"(?=\\|\s|\x00|$)",
                      lines[0].lower()):
         raise ValueError(f"status reply does not name map {expected_map}")
     players = []

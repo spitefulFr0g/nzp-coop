@@ -2,7 +2,7 @@
 """Pick and run the checks a change needs, and record what each one cost.
 
 Lanes, cheapest first:
-  fast         unit suites (web, supervisor, verification) and syntax checks; seconds
+  fast         unit suites (web, supervisor, verification, build) and syntax checks; seconds
   image        docker build under a new tag; the build's test stage reruns both suites
   compose      docker compose config
   integration  checks against a running container: check_gateway.py, check_owner.py,
@@ -51,6 +51,7 @@ UNIT_COMMANDS = {
     "web": ["python3", "-B", "-m", "unittest", "discover", "-s", "web/tests", "-t", "."],
     "supervisor": ["python3", "-B", "-m", "unittest", "discover", "-s", "nzp_supervisor/tests", "-t", "."],
     "verification": ["python3", "-B", "-m", "unittest", "discover", "-s", "verification/tests", "-t", "."],
+    "build": ["python3", "-B", "-m", "unittest", "discover", "-s", "build/tests", "-t", "."],
 }
 START_BURST, START_WINDOW = 6, 300.0
 # Supervisor starts each integration step makes (start, restart, map switch, rotation).
@@ -96,8 +97,9 @@ RULES: list[tuple[str, list[str], list[str], bool, bool, list[str]]] = [
     (".env.example", [], [], False, True, []),
     ("Dockerfile", [], [], True, False, INTEGRATION),
     (".dockerignore", [], [], True, False, INTEGRATION),
-    ("build/*", [], [], True, False, INTEGRATION),
-    ("pins/*", [], [], True, False, INTEGRATION),
+    ("build/tests/*", ["build"], [], False, False, []),
+    ("build/*", ["build"], [], True, False, INTEGRATION),
+    ("pins/*", ["build"], [], True, False, INTEGRATION),
     ("game/*", [], [], True, False, INTEGRATION),
     ("container/*", [], [], True, False, INTEGRATION),
 ]

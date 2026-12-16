@@ -12,7 +12,7 @@ import urllib.parse
 from dataclasses import dataclass
 from typing import Callable, Mapping
 
-MAP_NAME = re.compile(r"^[a-z0-9_-]{1,32}$")
+MAP_NAME = re.compile(r"^[A-Za-z0-9_-]{1,32}$")
 GAME_PORT = 27500
 # The browser engine truncates server addresses at 63 characters, and the
 # launcher connects to <ws|wss>://<host>/socket?r=<12 hex digits>.
@@ -194,7 +194,7 @@ def load_config(env: Mapping[str, str], read_file: Callable[[str], str] = _read_
 
     default_map = env.get("NZP_DEFAULT_MAP", "") or "ndu"
     if not MAP_NAME.match(default_map):
-        errors.append("NZP_DEFAULT_MAP: use 1-32 lowercase letters, digits, _ or -")
+        errors.append("NZP_DEFAULT_MAP: use 1-32 letters, digits, _ or -")
         default_map = "ndu"
 
     autostart = boolean("NZP_AUTOSTART", False)

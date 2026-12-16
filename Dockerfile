@@ -21,8 +21,10 @@ COPY build/fetch_artifacts.py build/fetch_artifacts.py
 # 1 skips only the GitHub API release identity check (rate limits); the size
 # and SHA-256 checks on every file always run.
 ARG NZP_SKIP_RELEASE_API=0
-RUN set -e; skip=""; [ "$NZP_SKIP_RELEASE_API" = 1 ] && skip="--skip-release-api"; \
-    python3 -I build/fetch_artifacts.py --manifest pins/artifacts.json --cache /cache $skip
+# Downloads are kept by SHA-256 in a build cache mount, so a rebuild fetches only files
+# whose pins changed (`docker builder prune` clears it).
+RUN --mount=type=cache,id=nzp-downloads,target=/downloads,sharing=locked set -e; skip=""; [ "$NZP_SKIP_RELEASE_API" = 1 ] && skip="--skip-release-api"; \
+    python3 -I build/fetch_artifacts.py --manifest pins/artifacts.json --cache /cache --downloads /downloads $skip
 
 # ---- 2. Build our patched server game code (qwprogs.dat) --------------------
 FROM ${DEBIAN_IMAGE} AS gamecode

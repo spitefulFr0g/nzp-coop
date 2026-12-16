@@ -26,6 +26,30 @@ class AppEnvironmentTests(unittest.TestCase):
         self.assertFalse(any("PASSWORD" in key and key != "NZP_PLAYER_PASSWORD_FILE" for key in env))
 
 
+class ReleaseMapTests(unittest.TestCase):
+    def supervisor(self, release):
+        supervisor = main.Supervisor.__new__(main.Supervisor)
+        supervisor.config = load_config({"NZP_DEFAULT_MAP": "town"})
+        supervisor.release = release
+        return supervisor
+
+    def test_the_apps_and_the_game_read_the_stock_pk3_then_the_release_map_pk3s(self):
+        root = "/opt/nzp/releases/rid/client/nzp/"
+        supervisor = self.supervisor({"release_id": "rid", "game_pk3": root + "game.pk3",
+                                      "map_pk3s": [root + "map-town.pk3", root + "map-tr2_manor.pk3"]})
+        self.assertEqual(supervisor.app_env({})["NZP_MAPS_PK3"],
+                         f"{root}game.pk3:{root}map-town.pk3:{root}map-tr2_manor.pk3")
+        paths = supervisor.game_paths()
+        self.assertEqual(paths.pk3, Path(root + "game.pk3"))
+        self.assertEqual(paths.map_pk3s, (Path(root + "map-town.pk3"), Path(root + "map-tr2_manor.pk3")))
+        self.assertEqual(paths.default_map, "town")
+
+    def test_a_release_without_map_pk3s_offers_the_stock_pk3_alone(self):
+        supervisor = self.supervisor({"release_id": "rid", "game_pk3": "/opt/game.pk3"})
+        self.assertEqual(supervisor.app_env({})["NZP_MAPS_PK3"], "/opt/game.pk3")
+        self.assertEqual(supervisor.game_paths().map_pk3s, ())
+
+
 class SocketHandoverTests(unittest.TestCase):
     def test_an_app_socket_is_given_to_the_gateway_group_once_it_appears(self):
         # A setgid directory is not enough: without CAP_FSETID (cap_drop: ALL)

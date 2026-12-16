@@ -26,7 +26,7 @@ APPS = frozenset({"auth", "admin"})
 OWNER_COMMANDS = frozenset({"ping", "status", "start", "stop", "restart", "logs", "rotate-password"})
 ROOT_COMMANDS = frozenset({"restart-app"})
 LOBBY_COMMANDS = frozenset({"prepare"})
-MAP_NAME = re.compile(r"[a-z0-9_-]{1,32}")
+MAP_NAME = re.compile(r"[A-Za-z0-9_-]{1,32}")
 LOBBY_ID = re.compile(r"[0-9a-f]{16}")
 
 

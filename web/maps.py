@@ -1,9 +1,13 @@
-"""Co-op map catalogue read from the release's game.pk3, and the owner's choice.
+"""Co-op map catalogue read from the release's pk3s, and the owner's choice.
 
-Nothing here is hard-coded: a map is offered when the pk3 has maps/<name>.bsp.
+Nothing here is hard-coded: a map is offered when a pk3 has maps/<name>.bsp.
+The catalogue reads the stock game.pk3 first, then the release's community map
+pk3s, given as one os.pathsep-separated list (NZP_MAPS_PK3). A name that an
+earlier pk3 already offers, in any letter case, keeps the earlier pk3's map.
 Its title, description and author come from NZP's own maps/<name>.txt menu
-file, and its picture from the menu thumbnail gfx/menu/custom/<name>.png.
-scripts/nzp-start applies the same name rule before starting the server.
+file, and its picture from the menu thumbnail gfx/menu/custom/<name>.png (any
+letter case), both from the pk3 that offers the map. Names keep their case.
+The supervisor applies the same name rule before starting the server.
 """
 
 from __future__ import annotations
@@ -15,7 +19,7 @@ import zipfile
 from dataclasses import dataclass
 from functools import lru_cache
 
-MAP_NAME = re.compile(r"^[a-z0-9_-]{1,32}$")
+MAP_NAME = re.compile(r"^[A-Za-z0-9_-]{1,32}$")
 DEFAULT_MAP = "ndu"
 _TEXT_MAX = 2048
 _IMAGE_MAX = 1024 * 1024
@@ -28,7 +32,8 @@ class MapInfo:
     title: str
     description: str
     author: str
-    image: str | None  # member path inside the pk3
+    image: str | None  # member path inside pk3
+    pk3: str = ""      # the pk3 that offers the map
 
 
 def _clean(text: str, limit: int) -> str:
@@ -59,8 +64,7 @@ def _parse_text(name: str, raw: bytes) -> tuple[str, str, str]:
     return title or name, description, author
 
 
-@lru_cache(maxsize=4)
-def _catalogue(pk3: str, _mtime_ns: int, _size: int) -> tuple[MapInfo, ...]:
+def _pk3_maps(pk3: str) -> list[MapInfo]:
     with zipfile.ZipFile(pk3) as archive:
         members = archive.namelist()
         images = {m[len("gfx/menu/custom/"):-len(".png")].lower(): m
@@ -79,28 +83,47 @@ def _catalogue(pk3: str, _mtime_ns: int, _size: int) -> tuple[MapInfo, ...]:
             except KeyError:
                 text = b""
             title, description, author = _parse_text(name, text)
-            maps.append(MapInfo(name, title, description, author, images.get(name)))
+            maps.append(MapInfo(name, title, description, author, images.get(name.lower()), pk3))
+    return maps
+
+
+@lru_cache(maxsize=4)
+def _catalogue(sources: tuple[tuple[str, int, int], ...]) -> tuple[MapInfo, ...]:
+    maps: list[MapInfo] = []
+    taken: set[str] = set()
+    for pk3, _mtime_ns, _size in sources:
+        try:
+            found = _pk3_maps(pk3)
+        except (OSError, zipfile.BadZipFile):
+            continue
+        for info in found:
+            if info.name.lower() not in taken:
+                taken.add(info.name.lower())
+                maps.append(info)
     # The default map first, then alphabetically by title.
     maps.sort(key=lambda m: (m.name != DEFAULT_MAP, m.title.lower()))
     return tuple(maps)
 
 
-def available_maps(pk3: str) -> tuple[MapInfo, ...]:
-    """Maps in the pk3, or an empty tuple when it can't be read."""
-    try:
-        stat = os.stat(pk3)
-        return _catalogue(pk3, stat.st_mtime_ns, stat.st_size)
-    except (OSError, zipfile.BadZipFile):
-        return ()
+def available_maps(pk3s: str) -> tuple[MapInfo, ...]:
+    """Maps in the pk3s (os.pathsep-separated, stock first); unreadable ones are skipped."""
+    sources = []
+    for pk3 in (p for p in pk3s.split(os.pathsep) if p):
+        try:
+            stat = os.stat(pk3)
+        except OSError:
+            continue
+        sources.append((pk3, stat.st_mtime_ns, stat.st_size))
+    return _catalogue(tuple(sources)) if sources else ()
 
 
-def map_image(pk3: str, name: str) -> bytes | None:
+def map_image(pk3s: str, name: str) -> bytes | None:
     """The map's menu thumbnail as PNG bytes, only for a listed map."""
-    info = next((m for m in available_maps(pk3) if m.name == name), None)
+    info = next((m for m in available_maps(pk3s) if m.name == name), None)
     if info is None or info.image is None:
         return None
     try:
-        with zipfile.ZipFile(pk3) as archive:
+        with zipfile.ZipFile(info.pk3) as archive:
             member = archive.getinfo(info.image)
             if member.file_size > _IMAGE_MAX:
                 return None

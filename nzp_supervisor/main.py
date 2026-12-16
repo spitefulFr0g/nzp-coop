@@ -249,6 +249,12 @@ class Supervisor:
         say(f"player port {self.config.player_port}, owner port {self.config.owner_port}; release {self.release['release_id']}")
 
     # ----- children ------------------------------------------------------------
+    def game_paths(self) -> GamePaths:
+        """The game's files: the stock game.pk3, then the release's community map pk3s."""
+        return GamePaths(state_dir=RUN / "game", pk3=Path(self.release["game_pk3"]), choice=DATA / "map" / "choice",
+                         default_map=self.config.default_map,
+                         map_pk3s=tuple(Path(p) for p in self.release.get("map_pk3s", [])))
+
     def app_env(self, extra: dict[str, str]) -> dict[str, str]:
         config = self.config
         env = {
@@ -260,7 +266,7 @@ class Supervisor:
             "NZP_STATE_FILE": str(RUN / "game" / "state.json"),
             "NZP_READINESS_FILE": str(RUN / "game" / "readiness.json"),
             "NZP_STARTED_MAP_FILE": str(RUN / "game" / "map.json"),
-            "NZP_MAPS_PK3": self.release["game_pk3"],
+            "NZP_MAPS_PK3": os.pathsep.join([self.release["game_pk3"], *self.release.get("map_pk3s", [])]),
             "NZP_MAX_PLAYERS": str(config.max_players),
         }
         if config.verification_fixtures:
@@ -341,8 +347,7 @@ class Supervisor:
         self.game = GameController(
             argv_for=lambda name: [str(RUNTIME / "server" / "nzportable64"), "-dedicated", "-basedir", str(RUNTIME), "+map", name],
             env={"PATH": "/usr/bin:/bin", "LANG": "C.UTF-8", "HOME": str(RUNTIME / "home"), "LD_PRELOAD": SHIM},
-            paths=GamePaths(state_dir=RUN / "game", pk3=Path(self.release["game_pk3"]), choice=DATA / "map" / "choice",
-                            default_map=self.config.default_map),
+            paths=self.game_paths(),
             probe=readiness.probe, limiter=ProbeLimiter(max_probes=10, window=30.0),
             timing=Timing(restart_delay=10.0, stop_timeout=15.0),
             spawn_options={"user": user.uid, "group": user.gid, "extra_groups": [], "umask": 0o027, "cwd": str(RUNTIME)},

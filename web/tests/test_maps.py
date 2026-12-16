@@ -31,6 +31,19 @@ def make_pk3(path: Path) -> None:
         archive.writestr("maps/notes.txt", "no bsp, so not a map")
 
 
+def make_map_pk3(path: Path) -> None:
+    """A community map pk3: a mixed-case map, plus names that clash with the stock pk3."""
+    with zipfile.ZipFile(path, "w") as archive:
+        archive.writestr("maps/TR2_Manor.bsp", b"bsp")
+        archive.writestr("maps/TR2_Manor.txt", "Croft Manor\nA mansion\nwith zombies.\n \n \n \n \n \n \nMap by Fomx\n1\n1\n")
+        archive.writestr("gfx/menu/custom/tr2_manor.png", PNG)  # case differs from the map name
+        archive.writestr("maps/4all.bsp", b"other bsp")
+        archive.writestr("maps/4all.txt", "Impostor\n")
+        archive.writestr("maps/NDU.bsp", b"other bsp")  # differs from the stock ndu only by case
+        archive.writestr("maps/Town.bsp", b"bsp")
+        archive.writestr("maps/Town.txt", "Town\n")
+
+
 class MapCatalogueTests(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
@@ -53,6 +66,28 @@ class MapCatalogueTests(unittest.TestCase):
         self.assertIsNone(map_image(str(self.pk3), "fake"))
         self.assertIsNone(map_image(str(self.pk3), "../ndu"))
 
+    def test_map_pk3s_join_the_catalogue_and_the_stock_pk3_wins_clashes(self):
+        extra = Path(self.temp.name) / "map-extra.pk3"
+        make_map_pk3(extra)
+        pk3s = os.pathsep.join([str(self.pk3), str(extra)])
+        maps = available_maps(pk3s)
+        self.assertEqual([m.name for m in maps], ["ndu", "TR2_Manor", "4all", "fake", "Town"])
+        manor = maps[1]
+        self.assertEqual((manor.title, manor.author, manor.description), ("Croft Manor", "Map by Fomx", "A mansion with zombies."))
+        self.assertEqual(maps[2].title, "F4ll")  # the stock 4all, not the map pk3's
+        self.assertEqual(map_image(pk3s, "TR2_Manor"), PNG)
+        self.assertEqual(map_image(pk3s, "ndu"), PNG)
+        self.assertIsNone(map_image(pk3s, "tr2_manor"))  # names are exact
+        self.assertIsNone(map_image(pk3s, "NDU"))
+
+    def test_an_unreadable_map_pk3_does_not_hide_the_others(self):
+        broken = Path(self.temp.name) / "map-broken.pk3"
+        broken.write_bytes(b"not a zip")
+        extra = Path(self.temp.name) / "map-extra.pk3"
+        make_map_pk3(extra)
+        pk3s = os.pathsep.join([str(self.pk3), str(broken), str(Path(self.temp.name) / "gone.pk3"), str(extra)])
+        self.assertEqual([m.name for m in available_maps(pk3s)], ["ndu", "TR2_Manor", "4all", "fake", "Town"])
+
     def test_unreadable_pk3_gives_no_maps(self):
         self.assertEqual(available_maps(str(Path(self.temp.name) / "missing.pk3")), ())
         broken = Path(self.temp.name) / "broken.pk3"
@@ -67,6 +102,11 @@ class MapCatalogueTests(unittest.TestCase):
         self.assertEqual(choice.stat().st_mode & 0o777, 0o640)
         with self.assertRaises(ValueError):
             write_choice(str(choice), "+exec evil")
+        write_choice(str(choice), "TR2_Manor")
+        self.assertEqual(read_choice(str(choice)), "TR2_Manor")
+        for bad in ("Bad Name", "a" * 33, "town/../x", ""):
+            with self.assertRaises(ValueError):
+                write_choice(str(choice), bad)
         choice.write_text("../../etc\n")
         self.assertEqual(read_choice(str(choice)), "ndu")
         self.assertEqual([p.name for p in Path(self.temp.name).iterdir() if p.name.startswith(".map-")], [])
@@ -82,6 +122,8 @@ class StatusMapTests(unittest.TestCase):
             evidence.write_text(json.dumps(record))
             status = read_game_status("r1", str(evidence), show)
             self.assertEqual((status["map"], status["map_title"]), ("lexi_temple", "Temple"))
+            evidence.write_text(json.dumps({**record, "map": "TR2_Manor", "map_title": "Croft Manor"}))
+            self.assertEqual(read_game_status("r1", str(evidence), show)["map"], "TR2_Manor")
             evidence.write_text(json.dumps({**record, "map": "<b>"}))
             self.assertNotIn("map", read_game_status("r1", str(evidence), show))
 
@@ -93,6 +135,7 @@ class AdminMapPickerTests(unittest.TestCase):
         self.temp = tempfile.TemporaryDirectory()
         base = Path(self.temp.name)
         make_pk3(base / "game.pk3")
+        make_map_pk3(base / "map-extra.pk3")
         self.choice = base / "map"
         self.active = "active"
         self.control = FakeControl()
@@ -103,7 +146,7 @@ class AdminMapPickerTests(unittest.TestCase):
             "GAME_STATE": lambda: {"ActiveState": self.active, "InvocationID": "inv", "Result": "success"},
             "CONTROL": self.control,
             "READINESS_FILE": str(base / "missing.json"),
-            "MAPS_PK3": str(base / "game.pk3"),
+            "MAPS_PK3": os.pathsep.join([str(base / "game.pk3"), str(base / "map-extra.pk3")]),
             "MAP_CHOICE_FILE": str(self.choice),
         })
         self.client = self.app.test_client()
@@ -145,6 +188,18 @@ class AdminMapPickerTests(unittest.TestCase):
         self.assertIn("Switched to F4ll", response.get_data(as_text=True))
         self.assertEqual(read_choice(str(self.choice)), "4all")
         self.assertEqual(self.actions, ["restart"])
+
+    def test_a_mixed_case_community_map_can_be_chosen_and_pictured(self):
+        page = self.client.get("/", headers=self.headers()).get_data(as_text=True)
+        self.assertIn('value="TR2_Manor" data-title="Croft Manor"', page)
+        self.assertIn('<img src="/maps/TR2_Manor.png"', page)
+        response = self.post_map("TR2_Manor")
+        self.assertEqual(response.status_code, 200)
+        self.assertIn("Switched to Croft Manor", response.get_data(as_text=True))
+        self.assertEqual(read_choice(str(self.choice)), "TR2_Manor")
+        image = self.client.get("/maps/TR2_Manor.png", headers=self.headers())
+        self.assertEqual((image.status_code, image.data), (200, PNG))
+        self.assertEqual(self.post_map("tr2_manor").status_code, 400)
 
     def test_switching_while_stopped_only_saves(self):
         self.active = "inactive"
