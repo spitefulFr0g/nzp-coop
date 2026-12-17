@@ -16,6 +16,10 @@ if mode == "stubborn":
 if mode == "spam":
     for i in range(500):
         print(f"line {i:04d} " + "x" * 200, flush=True)
+if mode == "delayed_init":
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
+    time.sleep(0.08)
+    print("======== Nazi Zombies Portable Initialized ========", flush=True)
 if mode == "serve" or mode == "spam":
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
 while True:

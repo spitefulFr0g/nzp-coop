@@ -20,6 +20,14 @@ http {{
     include /etc/nginx/mime.types;
     default_type application/octet-stream;
     sendfile on;
+    sendfile_max_chunk 512k;
+    # Compression is enabled per safe player location (never on sign-in pages
+    # or the owner port). Pre-compressed .gz sidecars serve ftewebgl.wasm/.js.
+    gzip off;
+    gzip_vary on;
+    gzip_proxied any;
+    gzip_min_length 1024;
+    gzip_types application/wasm application/javascript text/css application/json;
     server_tokens off;
     absolute_redirect off;
     client_max_body_size 16k;
@@ -69,20 +77,22 @@ http {{
         location = /_auth_check {{ internal; proxy_pass http://nzp_auth/auth/check; proxy_pass_request_body off; proxy_set_header Content-Length ""; proxy_set_header Cookie $nzp_player_cookie; }}
         # WebSocket check: a session plus the release the client loaded (?r=<tag>).
         location = /_socket_check {{ internal; proxy_pass http://nzp_auth/auth/socket-check; proxy_pass_request_body off; proxy_set_header Content-Length ""; proxy_set_header Cookie $nzp_player_cookie; proxy_set_header X-Original-URI $request_uri; }}
-        location = /api/status {{ auth_request /_auth_check; proxy_pass http://nzp_auth/api/status; proxy_set_header Cookie $nzp_player_cookie; }}
-        location = /api/lobby {{ auth_request /_auth_check; proxy_pass http://nzp_auth/api/lobby; proxy_set_header Cookie $nzp_player_cookie; proxy_set_header Host $host; }}
-        location ~ "^/api/lobby/map/[A-Za-z0-9_-]{{1,32}}\\.png$" {{ auth_request /_auth_check; proxy_pass http://nzp_auth; proxy_set_header Cookie $nzp_player_cookie; proxy_set_header Host $host; }}
+        location = /api/status {{ auth_request /_auth_check; gzip on; proxy_pass http://nzp_auth/api/status; proxy_set_header Cookie $nzp_player_cookie; }}
+        location = /api/lobby {{ auth_request /_auth_check; gzip on; proxy_pass http://nzp_auth/api/lobby; proxy_set_header Cookie $nzp_player_cookie; proxy_set_header Host $host; }}
+        location ~ "^/api/lobby/map/[A-Za-z0-9_-]{{1,32}}\\.png$" {{ auth_request /_auth_check; proxy_pass http://nzp_auth; proxy_set_header Cookie $nzp_player_cookie; proxy_set_header Host $host; proxy_buffers 16 64k; proxy_busy_buffers_size 128k; }}
 
         # Every launcher and client file and the WebSocket need a session. A
         # failed check answers 401 (JSON) or redirects to sign-in, never HTML.
-        location = / {{ auth_request /_auth_check; error_page 401 = @nzp_login; root {launcher_root}; try_files /index.html =404; }}
-        location = /launcher/style.css {{ auth_request /_auth_check; alias {launcher_root}/style.css; }}
+        location = / {{ auth_request /_auth_check; error_page 401 = @nzp_login; gzip on; root {launcher_root}; try_files /index.html =404; }}
+        location = /launcher/style.css {{ auth_request /_auth_check; gzip on; alias {launcher_root}/style.css; }}
         location = /launcher/dispatch-yard.png {{ auth_request /_auth_check; alias {launcher_root}/dispatch-yard.png; }}
-        location = /launcher/launcher.js {{ auth_request /_auth_check; alias {launcher_root}/launcher.js; }}
+        location = /launcher/launcher.js {{ auth_request /_auth_check; gzip on; alias {launcher_root}/launcher.js; }}
         # client.json lists the files the launcher loads; nzp/map-<name>.pk3 are the community maps.
         location ~ "^/releases/([A-Za-z0-9][A-Za-z0-9._-]*)/(ftewebgl\\.js|ftewebgl\\.wasm|default\\.fmf|nzp/game\\.pk3|nzp/progs\\.pk3|nzportable\\.ico|client\\.json|nzp/map-[a-z0-9_-]{{1,32}}\\.pk3)$" {{
             auth_request /_auth_check;
             alias {release_root}/$1/client/$2;
+            gzip on;
+            gzip_static on;
             add_header Cache-Control "private, max-age=86400";
         }}
 
@@ -143,6 +153,12 @@ net_enable_rtcbroker "0"
 com_protocolname "NZP-REBOOT-WEB"
 hostname "{server_name}"
 sv_playerslots "{max_players}"
+// Clients already load release-verified assets over HTTP (?r=<tag>); disable
+// throttled WebSocket re-downloads and tune network pacing and lag compensation.
+allow_download "0"
+sv_maxrate "100000"
+sv_mintic "0.015"
+sv_antilag "1"
 """
 
 

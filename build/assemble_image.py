@@ -22,6 +22,7 @@ Ownership and modes are applied by the Dockerfile (this runs unprivileged).
 from __future__ import annotations
 
 import argparse
+import gzip
 import hashlib
 import json
 import pathlib
@@ -69,6 +70,8 @@ def built_maps(pins: dict, cache: pathlib.Path) -> list[dict]:
 
 # What the launcher loads into the browser engine, in order (the engine files load separately).
 LAUNCHER_FILES = ("default.fmf", "nzp/game.pk3", "nzp/progs.pk3")
+# Large uncompressed client files pre-compressed for Nginx gzip_static (deterministic mtime=0).
+PRECOMPRESSED_FILES = ("ftewebgl.js", "ftewebgl.wasm")
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -90,7 +93,10 @@ def main(argv: list[str] | None = None) -> int:
     source = args.cache / "client" / pins["client"]["commit"]
     for item in pins["client"]["files"]:
         rel = pathlib.PurePosixPath(item["path"])
-        files[f"releases/{rid}/client/{rel}"] = copy_checked(source.joinpath(*rel.parts), client_dir.joinpath(*rel.parts), item["sha256"])
+        dst = client_dir.joinpath(*rel.parts)
+        files[f"releases/{rid}/client/{rel}"] = copy_checked(source.joinpath(*rel.parts), dst, item["sha256"])
+        if item["path"] in PRECOMPRESSED_FILES:
+            dst.with_name(dst.name + ".gz").write_bytes(gzip.compress(dst.read_bytes(), compresslevel=9, mtime=0))
     for item in maps:
         rel = pathlib.PurePosixPath(item["file"])
         files[f"releases/{rid}/client/{rel}"] = copy_checked(args.cache / "maps" / rel, client_dir.joinpath(*rel.parts), item["sha256"])

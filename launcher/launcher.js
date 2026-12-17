@@ -562,9 +562,11 @@
         if (!me.game.disconnected && me.game.state !== 'playing') markPlaying();
       }, 3000);
     }
-    // Spawn signals: own join line, the empty-server restart, or the second
-    // banner after "Connected" (the reconnect after that restart).
-    let spawned = text.includes(`${me.name} has joined the game`) || /\[INFO\]: Issuing server restart/.test(text);
+    // Spawn signals: our QuakeC PutClientInServer marker, own join line, the
+    // empty-server restart, or the second banner after "Connected".
+    let spawned = line === `[INFO]: ${me.name} spawned.`
+      || text.includes(`${me.name} has joined the game`)
+      || /\[INFO\]: Issuing server restart/.test(text);
     if (me.game.connected && /-{10,}/.test(text)) {
       me.game.dashes += 1;
       if (me.game.dashes >= 2) spawned = true;
@@ -573,6 +575,8 @@
   }
 
   function markPlaying() {
+    clearTimeout(me.game.loadedTimer);
+    me.game.loadedTimer = null;
     els.gameStatus.textContent = 'In the game. Click it to play.';
     els.gameStatus.dataset.kind = '';
     setGameState('playing');
@@ -630,7 +634,16 @@
         files,
         // Setting arguments prevents the upstream engine from reading URL
         // search/hash values for commands or a manifest.
-        arguments: ['+name', me.name, '+connect', wsUrl],
+        // Disable redundant WS downloads (release files are already in Module.files),
+        // use requestAnimationFrame pacing (vid_vsync 1), and tune client net cvars.
+        arguments: [
+          '+set', 'cl_downloads', '0',
+          '+set', 'vid_vsync', '1',
+          '+set', 'rate', '60000',
+          '+set', 'cl_netfps', '60',
+          '+name', me.name,
+          '+connect', wsUrl
+        ],
         locateFile(path) { return root + path; },
         print(text) { if (typeof text === 'string') console.log(text); },
         printErr(text) { if (typeof text === 'string') console.warn(text); },

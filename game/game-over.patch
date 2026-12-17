@@ -111,6 +111,23 @@ index facdc66..b0d26dc 100644
  	self.dive_delay = 0;
  
      // End the game if no one else is alive.
+diff --git a/source/server/player/player_core.qc b/source/server/player/player_core.qc
+index 4094f68..eb1c380 100644
+--- a/source/server/player/player_core.qc
++++ b/source/server/player/player_core.qc
+@@ -1185,6 +1185,12 @@ void() PutClientInServer =
+ #endif // FTE
+ 
+ 	Perk_ResetPerkaColas();
++
++#ifdef FTE
++	// Co-op server: explicit single-line spawn signal so Player 1 does not wait
++	// on the launcher's 3 s ach.dat fallback timer before releasing the Join Line.
++	bprint(PRINT_HIGH, sprintf("[INFO]: %s spawned.\n", self.netname));
++#endif // FTE
+ };
+ 
+ void() RestartDedicatedServer =
 diff --git a/source/server/rounds.qc b/source/server/rounds.qc
 index a60c948..0c61316 100644
 --- a/source/server/rounds.qc
@@ -129,3 +146,28 @@ index a60c948..0c61316 100644
  	entity who = find(world,classname,"spectator");
  	while(who != world)
  	{
+diff --git a/source/server/weapons/weapon_core.qc b/source/server/weapons/weapon_core.qc
+index 3033046..48d5fff 100644
+--- a/source/server/weapons/weapon_core.qc
++++ b/source/server/weapons/weapon_core.qc
+@@ -958,15 +958,15 @@ void (float shotcount, float sprd, float Damage, float side) FireTrace =
+ #ifdef FTE
+ 
+ 			AI_SetAllEnemiesBBOX();
++			// Co-op server: apply hitscan lag compensation (with sv_antilag "1")
++			// only on weapon bullet traces, leaving melee/use/door traces untouched.
++			traceline (trace_start_org, trace_start_org + dir, MOVE_HITMODEL | MOVE_LAGGED, trace_ent);
++			AI_RevertEnemySolidState();
+ 
+-#endif // FTE
++#else
+ 
+ 			traceline (trace_start_org, trace_start_org + dir, MOVE_HITMODEL, trace_ent);
+ 
+-#ifdef FTE
+-
+-			AI_RevertEnemySolidState();
+-
+ #endif // FTE
+ 
+ 			if (trace_fraction != 1.0)

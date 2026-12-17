@@ -47,14 +47,16 @@ try {
   const first = (k, re) => { const l = c[k].lines.find((x) => re.test(x)); return l ? Number(l.split(' ')[0]) : null; };
   for (const k of ['A', 'B', 'C', 'D']) {
     timeline.push([k, 'engine start', first(k, /Starting Nazi Zombies/), 'connected', first(k, /Connected to wss?:/),
-      'ach.dat', first(k, /COM_WriteFile: ach\.dat/), 'restart', first(k, /Issuing server restart/), 'own join', first(k, new RegExp(`${names[k]} has joined the game`))]);
+      'ach.dat', first(k, /COM_WriteFile: ach\.dat/), 'restart', first(k, /Issuing server restart/),
+      'own join', first(k, new RegExp(`${names[k]} has joined the game`)),
+      'spawned', first(k, new RegExp(`\\[INFO\\]: ${names[k]} spawned\\.`))]);
   }
   log('timeline', JSON.stringify(timeline));
   const starts = timeline.map((x) => x[2]);
   const connects = timeline.map((x) => x[4]);
   const ordered = starts.every((v, i) => i === 0 || v > starts[i - 1]);
   const gaps = connects.slice(1).map((v, i) => +(v - connects[i]).toFixed(1));
-  const aliceIn = Math.min(...[timeline[0][8], timeline[0][6] + 3].filter((v) => v !== null && !Number.isNaN(v)));
+  const aliceIn = Math.min(...[timeline[0][12], timeline[0][8], timeline[0][6] + 3].filter((v) => v !== null && !Number.isNaN(v)));
   const bobWait = +(starts[1] - aliceIn).toFixed(1);
   check('release order Alice, Bob, Cara, Dana; Bob only after Alice spawned; handshakes >= 1 s apart',
     ordered && bobWait >= -0.5 && bobWait < 5 && gaps.every((g) => g >= 1), { bobWait, gaps, timeline });

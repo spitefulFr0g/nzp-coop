@@ -307,6 +307,92 @@ class PlayerCredentialFileTests(unittest.TestCase):
         self.assertEqual(self.login(self.client, "first-password").status_code, 303)
 
 
+class LobbyStatusStatCacheTests(unittest.TestCase):
+    """Lobby status re-reads state.json/readiness.json on stat change, with no 1 s blind TTL."""
+
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        base = Path(self.temp.name)
+        self.state_path = base / "state.json"
+        self.readiness_path = base / "readiness.json"
+        self.wall = [1000.0]
+        self.mono = [100.0]
+        self.app = create_auth_app({
+            "TESTING": True,
+            "SECRET_KEY": "k",
+            "PLAYER_PASSWORD_HASH": fixture_hash("pw"),
+            "PUBLIC_ORIGINS": (PLAYER_ORIGIN,),
+            "STATE_FILE": str(self.state_path),
+            "READINESS_FILE": str(self.readiness_path),
+            "READINESS_MAX_AGE": 60.0,
+            "LOBBY_CLOCK": lambda: self.mono[0],
+            "STATUS_WALL_CLOCK": lambda: self.wall[0],
+            "MAPS_PK3": str(base / "game.pk3"),
+        })
+        self.client = self.app.test_client()
+        with self.client.session_transaction() as sess:
+            sess["authenticated"] = True
+            sess.permanent = True
+
+    def tearDown(self):
+        self.temp.cleanup()
+
+    def write_atomic(self, path: Path, payload: dict):
+        tmp = path.with_suffix(".tmp")
+        tmp.write_text(json.dumps(payload), encoding="utf-8")
+        tmp.replace(path)
+
+    def peek(self):
+        reply = self.client.post("/api/lobby", json={"op": "peek"}, headers={"Origin": PLAYER_ORIGIN})
+        self.assertEqual(reply.status_code, 200)
+        return reply.get_json()
+
+    def test_status_updates_immediately_when_state_or_readiness_file_changes(self):
+        self.write_atomic(self.state_path, {"ActiveState": "activating", "InvocationID": "run-1", "Result": "success"})
+        self.write_atomic(self.readiness_path, {"state": "starting", "invocation_id": "run-1", "updated": 1000})
+        self.assertEqual(self.peek()["status"]["state"], "starting")
+        # Same monotonic timestamp (0 ms later): atomic file replacement is visible immediately.
+        self.write_atomic(self.state_path, {"ActiveState": "active", "InvocationID": "run-1", "Result": "success"})
+        self.write_atomic(self.readiness_path, {
+            "state": "ready", "invocation_id": "run-1", "updated": 1000,
+            "map_loaded": True, "fteqw_upgrade": True, "map": "ndu", "map_title": "Nacht der Untoten",
+            "players": [], "player_count": 0,
+        })
+        status = self.peek()["status"]
+        self.assertEqual((status["state"], status["ready"], status["map"]), ("ready", True, "ndu"))
+
+    def test_unchanged_files_reuse_cached_status_without_reparsing(self):
+        import web.auth as auth
+        self.write_atomic(self.state_path, {"ActiveState": "active", "InvocationID": "run-1", "Result": "success"})
+        self.write_atomic(self.readiness_path, {
+            "state": "ready", "invocation_id": "run-1", "updated": 1000,
+            "map_loaded": True, "fteqw_upgrade": True, "map": "ndu",
+        })
+        with mock.patch.object(auth, "read_game_status", wraps=auth.read_game_status) as spy:
+            for _ in range(4):
+                self.assertEqual(self.peek()["status"]["state"], "ready")
+            self.assertEqual(spy.call_count, 1)
+            self.write_atomic(self.readiness_path, {
+                "state": "ready", "invocation_id": "run-1", "updated": 1005,
+                "map_loaded": True, "fteqw_upgrade": True, "map": "4all",
+            })
+            self.assertEqual(self.peek()["status"]["map"], "4all")
+            self.assertEqual(spy.call_count, 2)
+
+    def test_cached_ready_status_still_expires_when_readiness_becomes_stale(self):
+        self.write_atomic(self.state_path, {"ActiveState": "active", "InvocationID": "run-1", "Result": "success"})
+        self.write_atomic(self.readiness_path, {
+            "state": "ready", "invocation_id": "run-1", "updated": 1000,
+            "map_loaded": True, "fteqw_upgrade": True, "map": "ndu",
+        })
+        self.wall[0] = 1010.0
+        self.assertEqual(self.peek()["status"]["state"], "ready")
+        # Supervisor stopped refreshing the file; stat signature did not change, but max_age elapsed.
+        self.wall[0] = 1065.0
+        status = self.peek()["status"]
+        self.assertEqual((status["state"], status["ready"], status["reason"]), ("starting", False, "readiness_probe_stale"))
+
+
 class LauncherPageTests(unittest.TestCase):
     """The launcher is only ever served to signed-in players."""
 
