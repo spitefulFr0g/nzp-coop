@@ -56,6 +56,13 @@ Go's Rewrite proxy path strips incoming forwarding headers before rewriting. Thi
 
 For TCP forwarding, Serve/Funnel also offer `--proxy-protocol=1` or `2` to preserve source address/port. That is a separate wire protocol requiring a compatible backend, not an HTTP header option for the command examples above. [Funnel PROXY protocol](https://tailscale.com/docs/reference/tailscale-cli/funnel#use-the-proxy-protocol)
 
+## Latency and relay considerations
+
+FTE WebGL carries real-time co-op traffic over a single TCP WebSocket (`/socket`), with no UDP or WebRTC data channel. That makes gameplay latency sensitive to double-TCP relay hops:
+
+- **Prefer direct tailnet peers (`tailscale serve` over direct UDP) or LAN (`192.168.1.20`) over relayed paths.** When two tailnet peers establish a direct WireGuard path, packets traverse one encrypted UDP tunnel without a relay server. When traffic falls back to a Tailscale DERP TCP relay or traverses public Tailscale Funnel (`TLS-TCP` → Funnel relay → node Go `ReverseProxy` → local Nginx → FTE), nested TCP streams compound head-of-line blocking and add significant RTT and jitter. Use `tailscale ping` between host and player devices to verify direct connectivity when troubleshooting lag.
+- **External reverse proxy tuning for `/socket` and assets.** When terminating TLS in an external reverse proxy (such as Nginx in front of `http://localhost:8080`), set `tcp_nodelay on;`, `proxy_buffering off;`, and match-length WebSocket timeouts (`proxy_read_timeout 1h;`, `proxy_send_timeout 1h;`) on `/socket`, and enable HTTP/2 (`http2 on;`) over TLS so parallel asset downloads multiplex cleanly and browsers run in a secure context with `window.caches` available.
+
 ## Required integration validation
 
 Before publication, validate on the intended client version and topology:

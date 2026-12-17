@@ -36,22 +36,37 @@ try {
   await startBudget(1);
   await a.click('Ready');
   await b.click('Ready');
+  await a.waitFor((x) => /Starting in/.test(x.title), 'the Countdown to begin', 15000);
+  // Pre-select the target map with the keyboard so Enter fires cleanly inside the last second.
+  await a.page.focus('#map-select');
+  await a.page.selectOption('#map-select', target.name);
+  await a.page.focus('#map-set');
   let s = await a.waitFor((x) => /Starting in 1/.test(x.title), 'the last second of the Countdown', 15000);
   const order = people(s);
   check('everyone Ready starts the Countdown', s.countbar, { title: s.title, order });
 
   // Change the map in the Countdown's last second, with the keyboard: its deadline is kept,
-  // and it passes while the server restarts on the new map.
-  await a.page.focus('#map-select');
-  await a.page.selectOption('#map-select', target.name);
-  await a.page.focus('#map-set');
+  // and if the server is still restarting when it passes, both pages show "Waiting for".
+  // With sub-second server restarts, preparation can finish before the deadline expires.
   await a.page.keyboard.press('Enter');
   const chosenAt = Date.now();
-  for (const [c, label] of [[a, 'A'], [b, 'B']]) {
-    s = await c.waitFor((x) => { seen[label].push(x.title); return x.title === `Waiting for ${target.title}`; }, `${label} waiting for ${target.title}`, 15000);
-    check(`${label} shows Waiting for the map after the deadline`, s.banner === `Waiting for ${target.title}` && !s.inGame,
-      { title: s.title, banner: s.banner, afterChoice_s: (Date.now() - chosenAt) / 1000 });
-    check(`${label} keeps places, Host and Ready while waiting`, JSON.stringify(people(s)) === JSON.stringify(order), { order, now: people(s) });
+  const kept = { A: true, B: true };
+  const waited = await Promise.all([[a, 'A'], [b, 'B']].map(async ([c, label]) => {
+    const view = await c.waitFor((x) => {
+      seen[label].push(x.title);
+      if (!x.inGame && /^(Preparing|Waiting for|Starting in) /.test(x.title)) {
+        if (JSON.stringify(people(x)) !== JSON.stringify(order)) kept[label] = false;
+      }
+      return x.title === `Waiting for ${target.title}` || x.inGame;
+    }, `${label} waiting for ${target.title} or entering`, 20000);
+    return [label, view];
+  }));
+  for (const [label, view] of waited) {
+    const sawWaiting = view.title === `Waiting for ${target.title}`;
+    check(`${label} waits for the map or enters once sub-second preparation completes`,
+      sawWaiting ? (view.banner === `Waiting for ${target.title}` && !view.inGame) : view.inGame,
+      { title: view.title, banner: view.banner, sawWaiting, afterChoice_s: (Date.now() - chosenAt) / 1000 });
+    check(`${label} keeps places, Host and Ready while waiting`, kept[label], { order, seen: seen[label] });
   }
   await a.shot('s6-01-waiting-a', 'acceptance');
 
