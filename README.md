@@ -142,22 +142,34 @@ Nginx example (certificates omitted):
 ```nginx
 server {
     listen 443 ssl;
+    http2 on;
     server_name nzp.example.com;
-    location / {
+
+    location = /socket {
         proxy_pass http://127.0.0.1:8080;
         proxy_http_version 1.1;
         proxy_set_header Host $host;
         proxy_set_header Upgrade $http_upgrade;
         proxy_set_header Connection $http_connection;
         proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        tcp_nodelay on;
+        proxy_buffering off;
         proxy_read_timeout 1h;
+        proxy_send_timeout 1h;
+    }
+
+    location / {
+        proxy_pass http://127.0.0.1:8080;
+        proxy_http_version 1.1;
+        proxy_set_header Host $host;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
         client_max_body_size 16k;
     }
 }
 ```
 
-Caddy example: `nzp.example.com { reverse_proxy 127.0.0.1:8080 }` (Caddy passes
-WebSockets and `Host` by default).
+Caddy example: `nzp.example.com { reverse_proxy 127.0.0.1:8080 }` (Caddy enables
+HTTP/2 + TLS and passes WebSockets and `Host` by default).
 
 Tailscale example, tailnet-only HTTPS on this machine's Tailscale name (run on the
 host, not in the container; do not use Funnel for the owner port):
@@ -169,6 +181,25 @@ tailscale serve --bg --https=8443 http://127.0.0.1:8081   # owner
 # NZP_OWNER_ORIGIN=https://<machine>.<tailnet>.ts.net:8443
 # NZP_TRUSTED_PROXIES=127.0.0.1
 ```
+
+### Low-latency deployment tips
+
+- **Prefer direct peer paths over TCP relays.** FTE WebGL transports game state over
+  TCP WebSockets (no UDP or WebRTC data channels). Any extra TCP relay hop — such as a
+  Tailscale DERP TCP relay or Tailscale Funnel (`TLS-TCP` → relay → Go `ReverseProxy` →
+  Nginx → FTE) — compounds TCP head-of-line blocking and adds noticeable RTT and
+  jitter compared to a direct LAN address (`http://192.168.1.20:8080`), a direct
+  WireGuard/Tailscale peer, or a single-hop TLS reverse proxy. On Tailscale, check
+  `tailscale ping` to confirm peers connect directly rather than via DERP.
+- **Keep `/socket` unbuffered with low-delay writes.** On an external Nginx proxy,
+  enable `tcp_nodelay on;` (so small game packets flush without Nagle delay),
+  `proxy_buffering off;`, and long WebSocket timeouts (`proxy_read_timeout 1h;`,
+  `proxy_send_timeout 1h;`).
+- **Use HTTP/2 + TLS for asset delivery.** Serving the player origin over HTTPS with
+  HTTP/2 multiplexes parallel downloads (`game.pk3`, `progs.pk3`, `ftewebgl.wasm`, and
+  on-demand map PK3s) and gives browsers a secure context so the launcher can store
+  verified assets in `window.caches` automatically (plain-HTTP origins fall back to
+  IndexedDB).
 
 These Nginx, Caddy and Tailscale examples are untested documentation. One separate,
 isolated TLS proxy test passed on an earlier image (see

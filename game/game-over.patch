@@ -112,10 +112,10 @@ index facdc66..b0d26dc 100644
  
      // End the game if no one else is alive.
 diff --git a/source/server/player/player_core.qc b/source/server/player/player_core.qc
-index 4094f68..eb1c380 100644
+index 4094f68..74d990c 100644
 --- a/source/server/player/player_core.qc
 +++ b/source/server/player/player_core.qc
-@@ -1185,6 +1185,12 @@ void() PutClientInServer =
+@@ -1185,11 +1185,17 @@ void() PutClientInServer =
  #endif // FTE
  
  	Perk_ResetPerkaColas();
@@ -128,6 +128,31 @@ index 4094f68..eb1c380 100644
  };
  
  void() RestartDedicatedServer =
+ {
+-	bprint(PRINT_HIGH, "[INFO]: Issuing server restart as player is connecting to an empty server.\n");
++	bprint(PRINT_HIGH, "[INFO]: Restarting empty server.\n");
+ 	localcmd("restart\n");
+ }
+ 
+@@ -1241,11 +1247,18 @@ void() ClientDisconnect =
+ 	// to prevent issues with a player joining mid-match stuck in spectator
+ 	// mode, or spawning in at a high round not able to progress.
+ 	if (player_count == 0) {
++#ifdef FTE
++		// Co-op server: reset immediately when the last player leaves instead of
++		// deferring to a think entity (which stays frozen while the server is empty
++		// and forces a double map load when the next match's first player connects).
++		RestartDedicatedServer();
++#else
+ 		// We need to use a temp entity for this to add a delay, else this
+ 		// will interfere with SP games.
+ 		entity tempe = spawn();
+ 		tempe.think = RestartDedicatedServer;
+ 		tempe.nextthink = time + 0.25;
++#endif // FTE
+ 	}
+ };
+ 
 diff --git a/source/server/rounds.qc b/source/server/rounds.qc
 index a60c948..0c61316 100644
 --- a/source/server/rounds.qc

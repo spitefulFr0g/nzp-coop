@@ -35,10 +35,11 @@ function binary(bytes) {
            body: null, arrayBuffer: async () => new ArrayBuffer(bytes) };
 }
 
-function startEnginePage(name = 'Alice', { lobbyAnswer = null } = {}) {
+function startEnginePage(name = 'Alice', { lobbyAnswer = null, wasmResponse = null } = {}) {
   const reports = [];
   const timers = new Map();
   const logs = [];
+  const wasmRequests = [];
   let reloads = 0;
   let nextTimer = 1;
   const session = new Map([['nzp-lobby', JSON.stringify({ token: 'synthetic-token', name })]]);
@@ -88,13 +89,17 @@ function startEnginePage(name = 'Alice', { lobbyAnswer = null } = {}) {
       }
       const file = FILES.find((f) => `${ROOT}${f.path}` === url);
       if (file) return binary(file.bytes);
-      if (url.endsWith('ftewebgl.js') || url.endsWith('ftewebgl.wasm')) return binary(1);
+      if (url.endsWith('ftewebgl.wasm')) {
+        wasmRequests.push(url);
+        return wasmResponse ? wasmResponse(wasmRequests.length) : binary(1);
+      }
+      if (url.endsWith('ftewebgl.js')) return binary(1);
       return { status: 404, ok: false, headers: new Map(), arrayBuffer: async () => new ArrayBuffer(0) };
     },
   };
   vm.runInNewContext(script, context);
   return {
-    win, consoleObj, reports, timers, elements, logs, session,
+    win, consoleObj, reports, timers, elements, logs, session, wasmRequests,
     get reloads() { return reloads; },
     async settle() { for (let i = 0; i < 60; i += 1) await new Promise((resolve) => setImmediate(resolve)); },
     fireTimers(ms) { for (const [id, t] of [...timers]) if (t.ms === ms) { timers.delete(id); t.fn(); } },
@@ -230,4 +235,117 @@ test('spent page reloads early during confirmed countdown before Join line relea
   assert.equal(p.reloads, 1, 'spent Ready page must reload early during confirmed countdown');
   assert.equal(p.session.get('nzp-resume'), 'synthetic-token');
   assert.ok(p.logs.some((l) => /fresh page for the next match/.test(l)));
+});
+
+const EMPTY_WASM = new Uint8Array([0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00]);
+function wasmOk() {
+  return {
+    status: 200,
+    ok: true,
+    headers: new Map([['content-length', String(EMPTY_WASM.byteLength)], ['content-type', 'application/wasm']]),
+    body: null,
+    arrayBuffer: async () => EMPTY_WASM.slice().buffer,
+  };
+}
+
+test('WASM pre-compiles without spending the engine during Join Line cancellation, then passes Module.instantiateWasm on go', async () => {
+  let phase = 'gathering';
+  let go = false;
+  const p = startEnginePage('Bob', {
+    wasmResponse: () => wasmOk(),
+    lobbyAnswer: () => ({
+      status: { state: 'ready', release_id: RELEASE, release_tag: '0123456789ab', map: 'ndu', map_title: 'Nacht der Untoten', players: [] },
+      map: { name: 'ndu', title: 'Nacht der Untoten', author: 'NZ:P Team', image: false },
+      lobby: {
+        members: [], outside: [], match_running: phase !== 'gathering', playing: 0, full: false, max_players: 4,
+        countdown: null, countdown_total: 3, waiting_for_server: false, selection: null, ballot: null,
+        notice: null, poll: 0.4, last_match: null,
+        you: { name: 'Bob', phase, ready: true, autojoin: false, host: false,
+               go, run: 'run-1', via: 'release', ended: false, release: '1111111111111111', match: '2222222222222222', vote: null },
+      },
+      error: null,
+    }),
+  });
+  await p.settle();
+  assert.equal(p.reports.at(-1).files, 'done');
+  assert.equal(p.wasmRequests.length, 1);
+
+  // Enter Join Line: engine must NOT start yet (no Module, no spent engine).
+  phase = 'line';
+  p.fireTimers(400);
+  await p.settle();
+  assert.equal(p.win.Module, undefined, 'must not boot engine while waiting in Join Line');
+  assert.equal(p.reloads, 0);
+
+  // Cancel out of Join Line (Don't join / server restart -> gathering): still clean, no reload, no re-fetch.
+  phase = 'gathering';
+  p.fireTimers(400);
+  await p.settle();
+  assert.equal(p.win.Module, undefined);
+  assert.equal(p.reloads, 0);
+  assert.equal(p.wasmRequests.length, 1);
+
+  // Re-enter Join Line, then release (you.go = true): instantiateWasm uses the pre-compiled module directly.
+  phase = 'line';
+  p.fireTimers(400);
+  await p.settle();
+  phase = 'connecting';
+  go = true;
+  p.fireTimers(400);
+  await p.settle();
+  assert.equal(p.wasmRequests.length, 1, 'must reuse pre-compiled WASM without re-fetching');
+  assert.equal(typeof p.win.Module?.instantiateWasm, 'function', 'Module.instantiateWasm must be provided');
+
+  let received = null;
+  const syncRet = p.win.Module.instantiateWasm({}, (instance, mod) => { received = { instance, mod }; });
+  assert.equal(typeof syncRet, 'object');
+  assert.deepEqual(Object.keys(syncRet), []);
+  await p.settle();
+  assert.ok(received && received.instance && received.instance.exports, 'receiveInstance must get a live WebAssembly.Instance');
+  assert.ok(received.mod, 'receiveInstance must also receive the compiled module');
+});
+
+test('Join Line retries WASM pre-compilation if initial download warmup failed transiently', async () => {
+  let phase = 'gathering';
+  let go = false;
+  const p = startEnginePage('Bob', {
+    wasmResponse: (attempt) => (attempt === 1
+      ? { status: 503, ok: false, headers: new Map(), arrayBuffer: async () => new ArrayBuffer(0) }
+      : wasmOk()),
+    lobbyAnswer: () => ({
+      status: { state: 'ready', release_id: RELEASE, release_tag: '0123456789ab', map: 'ndu', map_title: 'Nacht der Untoten', players: [] },
+      map: { name: 'ndu', title: 'Nacht der Untoten', author: 'NZ:P Team', image: false },
+      lobby: {
+        members: [], outside: [], match_running: phase !== 'gathering', playing: 0, full: false, max_players: 4,
+        countdown: null, countdown_total: 3, waiting_for_server: false, selection: null, ballot: null,
+        notice: null, poll: 0.4, last_match: null,
+        you: { name: 'Bob', phase, ready: true, autojoin: false, host: false,
+               go, run: 'run-1', via: 'release', ended: false, release: '1111111111111111', match: '2222222222222222', vote: null },
+      },
+      error: null,
+    }),
+  });
+  await p.settle();
+  assert.equal(p.reports.at(-1).files, 'done', 'transient wasm warmup failure must not fail asset download');
+  assert.equal(p.wasmRequests.length, 1);
+
+  // Entering Join Line retries pre-compilation cleanly before you.go.
+  phase = 'line';
+  p.fireTimers(400);
+  await p.settle();
+  assert.equal(p.wasmRequests.length, 2, 'entering Join Line should retry WASM pre-compilation');
+  assert.equal(p.win.Module, undefined);
+
+  phase = 'connecting';
+  go = true;
+  p.fireTimers(400);
+  await p.settle();
+  assert.equal(typeof p.win.Module?.instantiateWasm, 'function');
+});
+
+test('startGame falls back to ftewebgl default loader when WASM pre-compilation fails', async () => {
+  const p = startEnginePage('Alice'); // default wasmResponse returns invalid 1-byte buffer
+  await p.settle();
+  assert.ok(p.win.Module, 'engine must still start');
+  assert.equal(p.win.Module.instantiateWasm, undefined, 'failed pre-compile must omit instantiateWasm so ftewebgl falls back');
 });

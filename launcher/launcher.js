@@ -39,7 +39,7 @@
 
   const me = {
     token: null, name: '', fresh: true, joining: false,
-    files: { state: 'idle', pct: 0, error: '', data: null, releaseId: '', manifest: null, cache: null, mapData: new Map(), mapPending: new Map() },
+    files: { state: 'idle', pct: 0, error: '', data: null, releaseId: '', manifest: null, cache: null, mapData: new Map(), mapPending: new Map(), wasmModule: null, wasmPromise: null },
     game: { started: false, state: 'gathering', connected: false, run: '', dashes: 0, disconnected: false, stats: [], over: null }
   };
   const GAME_OVER_SHOWN = 4000;   // keep "GAME OVER" on screen this long, then back to the lobby
@@ -520,11 +520,56 @@
     }
   }
 
+  // Pre-compile ftewebgl.wasm off the main thread into an immutable WebAssembly.Module.
+  // Full engine pre-boot (running ftewebgl.js / _main() during LINE) is intentionally
+  // avoided: _main() immediately opens WebGL (0x0 while hidden) and AudioContext,
+  // attaches capture-phase input/beforeunload handlers that swallow Lobby clicks/keys,
+  // and marks the page permanently spent (breaking Don't join / server-restart cancellation).
+  // Pre-compiling the WASM binary has zero WebGL/audio/input side effects and stays
+  // safely reusable across Join Line cancellations until startGame() consumes it.
+  function prewarmWasm(releaseId) {
+    if (!releaseId || me.files.releaseId !== releaseId) return Promise.resolve(null);
+    if (me.files.wasmModule) return Promise.resolve(me.files.wasmModule);
+    if (me.files.wasmPromise) return me.files.wasmPromise;
+    const url = `${releaseRoot(releaseId)}ftewebgl.wasm`;
+    const promise = (async () => {
+      try {
+        const response = await fetch(url, { credentials: 'same-origin', cache: 'default' });
+        if (!response || !response.ok) return null;
+        if (typeof WebAssembly !== 'object' || typeof WebAssembly.compile !== 'function') {
+          await response.arrayBuffer().catch(() => null);
+          return null;
+        }
+        const contentType = response.headers && typeof response.headers.get === 'function'
+          ? (response.headers.get('content-type') || '') : '';
+        const canStream = typeof WebAssembly.compileStreaming === 'function'
+          && typeof Response === 'function' && response instanceof Response
+          && /application\/wasm/i.test(contentType);
+        let mod = null;
+        if (canStream) {
+          mod = await WebAssembly.compileStreaming(response);
+        } else {
+          const buf = await response.arrayBuffer();
+          if (buf && buf.byteLength) mod = await WebAssembly.compile(buf);
+        }
+        if (mod && me.files.releaseId === releaseId) me.files.wasmModule = mod;
+        return mod;
+      } catch {
+        return null;
+      } finally {
+        if (me.files.releaseId === releaseId && !me.files.wasmModule) me.files.wasmPromise = null;
+      }
+    })();
+    me.files.wasmPromise = promise;
+    return promise;
+  }
+
   async function download(releaseId) {
     if (me.files.state === 'downloading' || (me.files.state === 'done' && me.files.releaseId === releaseId)) return;
     me.files = {
       state: 'downloading', pct: 0, error: '', data: null, releaseId,
-      manifest: null, cache: null, mapData: new Map(), mapPending: new Map()
+      manifest: null, cache: null, mapData: new Map(), mapPending: new Map(),
+      wasmModule: null, wasmPromise: null
     };
     render();
     const root = releaseRoot(releaseId);
@@ -543,7 +588,7 @@
         me.files.pct = Math.min(99, sum);
         renderFiles();
       };
-      // Download base files and warm the HTTP cache for the engine in parallel.
+      // Download base files, warm ftewebgl.js in HTTP cache, and pre-compile ftewebgl.wasm in parallel.
       const baseDownloads = manifest.base.map(({ path: name, bytes }, idx) => {
         const encoded = name.split('/').map(encodeURIComponent).join('/');
         return readFile(
@@ -552,10 +597,11 @@
           cache, releaseRoot(clientId(releaseId)) + encoded, bytes
         ).then((buf) => { files[name] = buf; });
       });
-      const engineWarmup = ['ftewebgl.js', 'ftewebgl.wasm'].map((f) =>
-        fetch(root + f, { credentials: 'same-origin' }).then((r) => r.arrayBuffer()).catch(() => null)
-      );
-      await Promise.all([...baseDownloads, ...engineWarmup]);
+      const jsWarmup = fetch(root + 'ftewebgl.js', { credentials: 'same-origin' }).then((r) => r.arrayBuffer()).catch(() => null);
+      // Pre-compile ftewebgl.wasm in the background (off-thread in browsers) without
+      // delaying files === 'done'; startGame() awaits wasmPromise if still in flight.
+      prewarmWasm(releaseId);
+      await Promise.all([...baseDownloads, jsWarmup]);
       if (me.files.releaseId !== releaseId) return;
       me.files.state = 'done';
       me.files.pct = 100;
@@ -566,6 +612,7 @@
       me.files = {
         state: 'failed', pct: 0, error: error.message || 'The download failed.', data: null, releaseId,
         manifest: null, cache: null, mapData: new Map(), mapPending: new Map(),
+        wasmModule: null, wasmPromise: null,
         loginRequired: Boolean(error.loginRequired)
       };
     }
@@ -823,8 +870,11 @@
       }
       const files = { ...me.files.data };
       if (mapAsset) files[mapAsset.path] = mapAsset.buffer;
+      const wasmModule = me.files.wasmModule || (me.files.wasmPromise ? await me.files.wasmPromise : null);
       me.files.data = null;   // the engine owns them now
       me.files.mapData.clear();
+      me.files.wasmModule = null;
+      me.files.wasmPromise = null;
       const Module = {
         canvas: els.canvas,
         files,
@@ -855,6 +905,15 @@
           if (left > 0) els.gameStatus.textContent = `Preparing game engine (${left} downloads remaining)…`;
         }
       };
+      if (wasmModule) {
+        Module.instantiateWasm = (imports, receiveInstance) => {
+          WebAssembly.instantiate(wasmModule, imports).then(
+            (result) => receiveInstance(result && result.instance ? result.instance : result, wasmModule),
+            (reason) => gameError(`The game engine stopped: ${firstText(reason?.message || reason) || 'WASM instantiation failed'}`)
+          );
+          return {};
+        };
+      }
       window.Module = Module;
       watchEngineOutput();
       trackEngine();
@@ -900,6 +959,9 @@
     if (me.game.state === 'resuming' && !(you && you.go)) me.game.state = 'gathering';
     // Reloaded for a match but the game files failed: leave it (the lobby ignores "resuming", so say so).
     if (me.game.state === 'resuming' && me.files.state === 'failed') { me.game.state = 'gathering'; me.game.disconnected = true; send('checkin'); }
+    if (you && you.phase === 'line' && !me.game.started && !me.game.spent && me.files.state === 'done' && me.files.releaseId) {
+      prewarmWasm(me.files.releaseId);
+    }
     if (you && you.go && !me.game.started && me.files.state === 'done') startGame(you.run, you.release, you.match);
     // Game Over ended the match while this browser hadn't seen it (still loading).
     // An engine that is up is stopped in place; one still starting can't be, so that page reloads (a fresh arrival).
