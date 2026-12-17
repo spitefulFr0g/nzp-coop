@@ -56,9 +56,11 @@ and Kino der Toten ships its sources without one. Without a license, the authors
 all rights. Town and Der Riese are fan remakes of Call of Duty maps, and Croft Manor is
 a fan map of a Tomb Raider level; those games' names and designs belong to their owners.
 
-**An image built with these maps is for your own private self-hosting. Do not give it
-to anyone else.** To build an image you may give to others, remove the `maps` entries
-from `pins/artifacts.json` first (see `docs/updating-nzp.md`).
+**Keep the 24-map image and offline bundle private unless you have permission
+to repackage and redistribute all included content.** This repository records no
+such grants for the five maps. Check the third-party assets and the undeclared
+terms for `default.fmf` and `nzportable.ico` as well. A free download or a public
+source repository does not establish redistribution rights.
 
 ## Images you build and give to others
 

@@ -1,0 +1,62 @@
+name: Release all 24 maps
+
+on:
+  workflow_dispatch:
+    inputs:
+      redistribution_confirmed:
+        description: I have verified permission to distribute all included files (see NOTICE.md)
+        required: true
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+  packages: write
+
+concurrency: release-${{ github.ref }}
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Require an existing version tag and redistribution rights
+        env:
+          CONFIRMED: ${{ inputs.redistribution_confirmed }}
+        run: |
+          if [[ $CONFIRMED != true || ! $GITHUB_REF =~ ^refs/tags/v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo 'Run on a vX.Y.Z tag after confirming redistribution rights.' >&2
+            exit 1
+          fi
+          echo "IMAGE=ghcr.io/${GITHUB_REPOSITORY,,}:$GITHUB_REF_NAME" >> "$GITHUB_ENV"
+
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+
+      - name: Build and verify both downloads
+        run: |
+          python3 -m unittest discover -s build/tests -t .
+          docker build --platform linux/amd64 --tag "$IMAGE" \
+            --label "org.opencontainers.image.source=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" \
+            --label "org.opencontainers.image.revision=$GITHUB_SHA" .
+          bash build/package.sh "$IMAGE" dist
+
+      - name: Publish the tested image and release downloads
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          # A failed lookup must stop the job before a version tag can be overwritten.
+          versions=$(gh api --paginate 'repos/{owner}/{repo}/releases?per_page=100' --jq '.[].tag_name')
+          if grep -Fxq -- "$GITHUB_REF_NAME" <<< "$versions"; then
+            echo 'This version already has a release.' >&2
+            exit 1
+          fi
+          echo "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          docker push "$IMAGE"
+          digest=$(docker image inspect "$IMAGE" --format '{{json .RepoDigests}}' |
+            jq -er --arg prefix "${IMAGE%:*}@sha256:" 'first(.[] | select(startswith($prefix)))')
+          python3 build/release.py compose "$digest" > dist/compose.yaml
+          docker compose -f dist/compose.yaml config --quiet
+          (cd dist && sha256sum -- compose.yaml env.example *.tar.gz > SHA256SUMS)
+          gh release create "$GITHUB_REF_NAME" dist/* --verify-tag \
+            --title "NZP Co-op $GITHUB_REF_NAME" --notes-file docs/release-notes.md

@@ -20,17 +20,33 @@ and have not been tried.
 
 ## Quick start (Docker Compose)
 
+**From a published release**, download its `compose.yaml` into a new directory.
+The file pins one prebuilt image with all 24 maps. Docker downloads about 194 MB
+on a fresh host. Installs and restarts need no build tools or Archive.org access.
+
 ```sh
-cp .env.example .env        # optional: edit ports, addresses and passwords
-docker compose up -d --build
-docker compose exec nzp nzp-ctl owner-password    # if you did not set NZP_OWNER_PASSWORD
+docker compose up -d
+docker compose exec nzp nzp-ctl owner-password
 ```
 
-Then open `http://localhost:8081`, sign in as the owner, press **Start**, and press
-**Show password** to get the player password. Players open `http://localhost:8080`.
+**Offline**, use the same release's `nzp-coop-linux-amd64.tar.gz` and `SHA256SUMS`.
+Follow the [offline installation instructions](docs/release-notes.md) to verify,
+unpack and load the image. The included Compose file never pulls from a registry.
 
-The first build downloads roughly 100 MB of pinned NZ:P files (plus Debian packages) and checks every one
-against `pins/artifacts.json`. The finished image is about 410 MB.
+**From this checkout**, build locally if there is no published release or you are
+developing the server. The first build downloads about 147 MB of pinned archives
+and client files, including five ZIPs from Archive.org, plus build dependencies.
+The build checks the downloads against [the pins](pins/artifacts.json).
+
+```sh
+docker compose up -d --build
+docker compose exec nzp nzp-ctl owner-password
+```
+
+For any method, open `http://localhost:8081`, sign in as the owner, press **Start**,
+and press **Show password** to get the player password. Players open `http://localhost:8080`.
+To customize settings, copy the release's `env.example` (offline or checkout
+`.env.example`) to `.env` beside `compose.yaml` and edit it before startup.
 
 By default both ports are published on `127.0.0.1` only. To let other machines in,
 set `NZP_BIND_ADDRESS` to this machine's LAN or VPN address and list the addresses
@@ -83,7 +99,8 @@ All options are environment variables. Each `*_PASSWORD` also has a `*_FILE` for
 | `NZP_PLAYER_PORT`, `NZP_OWNER_PORT` | `8080`, `8081` | Ports inside the container (change the published ports instead, unless you need to). |
 
 Compose-only settings in `.env`: `NZP_BIND_ADDRESS`, `NZP_PLAYER_HOST_PORT`,
-`NZP_OWNER_HOST_PORT`, `NZP_IMAGE`.
+`NZP_OWNER_HOST_PORT`.
+`NZP_IMAGE` applies only to builds from a checkout.
 
 Wrong settings stop the container at start with one message per problem
 (`docker logs`). Passwords are never logged and never passed to the web apps or the
@@ -217,7 +234,13 @@ docker run --rm -v nzp-coop_nzp-data:/data:ro -v "$PWD:/backup" debian:trixie-sl
 docker compose start
 ```
 
-**Upgrading:** pull or edit this repository, then build under a new tag and start it
+**Upgrading a release.** Back up the volume and keep your `.env`. Replace the release
+Compose file and run `docker compose up -d`. For an offline upgrade, load the new
+archive's image first and use its included Compose file. Keep the same Compose
+project name to reuse the volume. Roll back with the previous release's file
+and image.
+
+**Upgrading from source.** Pull or edit this repository, then build under a new tag and start it
 (`NZP_IMAGE=nzp-coop:<new> docker compose up -d --build`). **Rollback:** start the
 previous tag again with the same volume. The volume layout is versioned
 (`/data/.layout-version`); an image that expects a different layout refuses to start
@@ -238,6 +261,7 @@ with a message rather than converting it silently. Updating the pinned NZ:P file
 
 ## More
 
+- [Publishing a release](docs/distribution-research.md#publishing-a-release) and the required redistribution checks.
 - [docs/architecture.md](docs/architecture.md): how the image works, the data layout and the security model.
 - [docs/adr/](docs/adr/): the decisions behind it.
 - [docs/verification.md](docs/verification.md): what was tested, with commands and results, and what was not.
