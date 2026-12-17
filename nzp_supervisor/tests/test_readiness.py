@@ -8,7 +8,7 @@ import struct
 import threading
 import unittest
 
-from nzp_supervisor.readiness import ProbeLimiter, parse_status_reply, probe
+from nzp_supervisor.readiness import ProbeLimiter, parse_status_reply, probe, tcp_listening
 
 PLAYER_LINE = '3 120 5 48 "{name}" "" 0 0'
 
@@ -59,6 +59,36 @@ class LimiterTests(unittest.TestCase):
     def test_default_budget_is_well_under_the_engine_limit(self):
         self.assertLessEqual(ProbeLimiter().max_probes, 10)
         self.assertEqual(ProbeLimiter().window, 30.0)
+
+    def test_release_returns_an_unused_slot_without_exceeding_budget(self):
+        now = [0.0]
+        limiter = ProbeLimiter(max_probes=2, window=30.0, clock=lambda: now[0])
+        limiter.release()  # safe when empty
+        self.assertTrue(limiter.try_acquire())
+        limiter.release()  # local ConnectionRefusedError: never reached FTE
+        self.assertTrue(limiter.try_acquire())
+        self.assertTrue(limiter.try_acquire())
+        self.assertFalse(limiter.try_acquire())
+
+
+class TcpListeningTests(unittest.TestCase):
+    def test_detects_loopback_listen_socket_and_ignores_other_states_or_ports(self):
+        import tempfile
+        from pathlib import Path
+        header = "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n"
+        # 127.0.0.1 in host byte order (x86_64 little-endian: 0100007F); 27500 = 0x6B6C
+        import struct
+        addr = f"{struct.unpack('=I', socket.inet_aton('127.0.0.1'))[0]:08X}"
+        with tempfile.TemporaryDirectory() as tmp:
+            table = Path(tmp) / "tcp"
+            # Non-listening state (01 = ESTABLISHED) and wrong port (0x1F90 = 8080)
+            table.write_text(header + f"   0: {addr}:6B6C 00000000:0000 01 0:0 0:0 0 0 0 1\n"
+                                      f"   1: {addr}:1F90 00000000:0000 0A 0:0 0:0 0 0 0 2\n")
+            self.assertFalse(tcp_listening(27500, table=str(table)))
+            # Listening on 127.0.0.1:27500 (state 0A = TCP_LISTEN)
+            table.write_text(header + f"   0: {addr}:6B6C 00000000:0000 0A 0:0 0:0 0 0 0 1\n")
+            self.assertTrue(tcp_listening(27500, table=str(table)))
+            self.assertFalse(tcp_listening(27500, table=str(Path(tmp) / "missing")))
 
 
 class FakeFte(threading.Thread):

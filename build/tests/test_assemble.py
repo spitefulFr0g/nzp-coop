@@ -1,6 +1,7 @@
 """The release layout: community map pk3s reach the browser files, the game and the release id."""
 from __future__ import annotations
 
+import gzip
 import hashlib
 import json
 import tempfile
@@ -71,6 +72,23 @@ class AssembleTests(unittest.TestCase):
         self.assertEqual(release["map_pk3s"], [])
         listing = json.loads((opt / "releases" / rid / "client" / "client.json").read_text())
         self.assertEqual([f["path"] for f in listing["files"]], ["default.fmf", "nzp/game.pk3", "nzp/progs.pk3"])
+
+    def test_engine_assets_have_deterministic_gzip_sidecars_outside_manifest(self):
+        rid, opt = self.assemble()
+        client = opt / "releases" / rid / "client"
+        manifest = json.loads((opt / "manifest.json").read_text())
+        for name in ("ftewebgl.js", "ftewebgl.wasm"):
+            gz = client / f"{name}.gz"
+            self.assertTrue(gz.is_file(), name)
+            self.assertEqual(gzip.decompress(gz.read_bytes()), (client / name).read_bytes())
+            # Sidecars are served transparently by gzip_static and must not be listed as separate routes.
+            self.assertNotIn(f"releases/{rid}/client/{name}.gz", manifest["files"])
+        # Re-assembling produces byte-identical .gz files (mtime=0).
+        first_bytes = (client / "ftewebgl.wasm.gz").read_bytes()
+        self.root = self.root.with_name("root2")
+        rid2, opt2 = self.assemble()
+        self.assertEqual(rid, rid2)
+        self.assertEqual((opt2 / "releases" / rid2 / "client" / "ftewebgl.wasm.gz").read_bytes(), first_bytes)
 
     def test_map_pk3s_are_served_loaded_by_the_game_and_named_in_the_release_id(self):
         self.add_maps(("town", b"town pk3"), ("TR2_Manor", b"manor pk3"))

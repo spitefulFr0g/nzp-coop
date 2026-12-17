@@ -50,6 +50,28 @@ class ProbeLimiter:
             self._times.append(now)
             return True
 
+    def release(self) -> None:
+        """Return the most recent slot when a local refusal never reached FTE."""
+        with self._lock:
+            if self._times:
+                self._times.pop()
+
+
+def tcp_listening(port: int = GAME_PORT, host: str = "127.0.0.1", table: str = "/proc/net/tcp") -> bool:
+    """True when a loopback TCP socket is listening on host:port (no connect, no packets)."""
+    expected = f"{struct.unpack('=I', socket.inet_aton(host))[0]:08X}:{port:04X}"
+    try:
+        with open(table, encoding="utf-8", errors="replace") as handle:
+            next(handle, None)
+            for line in handle:
+                fields = line.split()
+                # sl local_address rem_address st ... ; st 0A = TCP_LISTEN
+                if len(fields) >= 4 and fields[1].upper() == expected and fields[3].upper() == "0A":
+                    return True
+    except OSError:
+        return False
+    return False
+
 
 def parse_status_reply(payload: bytes, expected_map: str) -> list[str]:
     """Players from a status reply that names expected_map; ValueError otherwise."""

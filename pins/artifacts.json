@@ -87,7 +87,7 @@
     "patches": [
       "game/game-over.patch"
     ],
-    "patched_qwprogs_sha256": "08751d549d0914d406ca9d3db52922bdc6cfc82f75b3b0962947298ea68adad3",
+    "patched_qwprogs_sha256": "02de1e4f9b2d433979299e21729d49f028b9926d9f159e72c8ac48de006e0ae2",
     "python_requirements": "build/requirements-gamecode.txt"
   },
   "maps": [

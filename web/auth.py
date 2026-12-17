@@ -300,10 +300,12 @@ def create_app(config: dict[str, Any] | None = None) -> Flask:
         LOGIN_WINDOW_SECONDS=900,
         LOGIN_MAX_ATTEMPTS=10,
         LOGIN_CLOCK=time.monotonic,
-        GAME_STATE=lambda: read_state(state_file),
+        STATE_FILE=state_file,
+        GAME_STATE=None,
         MAPS_PK3=os.environ.get("NZP_MAPS_PK3", "/opt/nzp/runtime/nzp/game.pk3"),
         STARTED_MAP_FILE=os.environ.get("NZP_STARTED_MAP_FILE", "/run/nzp/game/map.json"),
         LOBBY_CLOCK=time.monotonic,
+        STATUS_WALL_CLOCK=time.time,
         STATUS_CACHE_SECONDS=1.0,
         LOBBY_SOCKET=os.environ.get("NZP_LOBBY_SOCKET", DEFAULT_LOBBY_SOCKET),
         PREPARE_MAP=None,   # tests replace the supervisor's lobby socket with a fake
@@ -354,7 +356,21 @@ def create_app(config: dict[str, Any] | None = None) -> Flask:
                   catalogue=ballot_maps, rng=app.config["LOBBY_RANDOM"])
     app.extensions["nzp_lobby"] = lobby
     scripted = fixtures.ScriptedPreparation(found.preparation_script()) if found and found.preparation else None
-    status_cache: dict[str, Any] = {"at": float("-inf"), "value": None}
+    status_cache: dict[str, Any] = {"at": float("-inf"), "sig": None, "value": None}
+
+    def _stat_signature(path: str) -> tuple[int, int, int] | None:
+        try:
+            st = os.stat(path)
+        except OSError:
+            return None
+        return (st.st_ino, st.st_mtime_ns, st.st_size)
+
+    def game_state_reader() -> Callable[[], dict[str, str]]:
+        custom = app.config["GAME_STATE"]
+        if custom is not None:
+            return custom
+        path = app.config["STATE_FILE"]
+        return lambda: read_state(path)
 
     attempts: dict[str, deque[float]] = defaultdict(deque)
     attempt_lock = threading.Lock()
@@ -488,21 +504,40 @@ def create_app(config: dict[str, Any] | None = None) -> Flask:
     def status():
         if session.get("authenticated") is not True or not session.permanent:
             abort(401)
-        return jsonify(read_game_status(app.config["RELEASE_ID"], app.config["READINESS_FILE"], app.config["GAME_STATE"], app.config["READINESS_MAX_AGE"]))
+        return jsonify(read_game_status(
+            app.config["RELEASE_ID"], app.config["READINESS_FILE"], game_state_reader(),
+            app.config["READINESS_MAX_AGE"], now=app.config["STATUS_WALL_CLOCK"],
+        ))
 
     def lobby_status(now: float) -> dict[str, Any]:
-        # Many browsers check in every second; the state files are read at most once a second.
-        if status_cache["value"] is None or now - status_cache["at"] >= app.config["STATUS_CACHE_SECONDS"]:
-            status_cache["value"] = read_game_status(
-                app.config["RELEASE_ID"], app.config["READINESS_FILE"], app.config["GAME_STATE"],
-                app.config["READINESS_MAX_AGE"], include_run=True,
+        # Re-read state.json and readiness.json only when their stat signature changes
+        # (matching CredentialFile), or when a cached ready record has exceeded max_age.
+        wall_now = app.config["STATUS_WALL_CLOCK"]
+        readiness_path = app.config["READINESS_FILE"]
+        if app.config["GAME_STATE"] is None:
+            sig = (_stat_signature(app.config["STATE_FILE"]), _stat_signature(readiness_path))
+            cached = status_cache["value"]
+            stale = (
+                cached is not None and cached.get("ready") is True
+                and (not isinstance(cached.get("probed"), (int, float))
+                     or wall_now() - cached["probed"] > app.config["READINESS_MAX_AGE"])
             )
-            preparation = read_preparation(app.config["READINESS_FILE"])
+            refresh = cached is None or sig != status_cache["sig"] or stale
+        else:
+            sig = None
+            refresh = status_cache["value"] is None or now - status_cache["at"] >= app.config["STATUS_CACHE_SECONDS"]
+        if refresh:
+            status_cache["value"] = read_game_status(
+                app.config["RELEASE_ID"], readiness_path, game_state_reader(),
+                app.config["READINESS_MAX_AGE"], now=wall_now, include_run=True,
+            )
+            preparation = read_preparation(readiness_path)
             if preparation is not None:
                 status_cache["value"]["preparation"] = preparation
-            owner = read_owner(app.config["READINESS_FILE"])
+            owner = read_owner(readiness_path)
             if owner is not None:
                 status_cache["value"]["owner"] = owner
+            status_cache["sig"] = sig
             status_cache["at"] = now
         if scripted is not None:
             return scripted.overlay(status_cache["value"], now)

@@ -725,5 +725,72 @@ class OwnerPrecedenceTests(ControllerTestCase):
         self.assertNotIn("preparation", self.readiness())
 
 
+class StartupReadinessTests(ControllerTestCase):
+    """Startup waits for the game to initialize instead of burning Probe #1 and sleeping 3 s."""
+
+    timing = Timing(ready_timeout=5.0, starting_interval=3.0, ready_interval=15.0, restart_delay=0.05,
+                    stop_timeout=1.0, start_burst=6, start_window=300.0)
+
+    async def test_startup_waits_for_initialized_marker_without_sleeping_starting_interval(self):
+        self.mode = "delayed_init"
+        self.controller = self.make(tcp_listening=lambda: False)
+        began = time.monotonic()
+        result = await self.controller.start(wait=True, timeout=2.0)
+        elapsed = time.monotonic() - began
+        self.assertTrue(result["ok"], result)
+        self.assertLess(elapsed, 1.0)
+        self.assertEqual(len(self.probes), 1)
+        self.assertIn("Nazi Zombies Portable Initialized", self.controller.logs())
+
+    async def test_startup_wakes_when_tcp_listener_appears_without_marker(self):
+        self.mode = "serve"
+        listening_at = time.monotonic() + 0.08
+        self.controller = self.make(tcp_listening=lambda: time.monotonic() >= listening_at)
+        began = time.monotonic()
+        result = await self.controller.start(wait=True, timeout=2.0)
+        elapsed = time.monotonic() - began
+        self.assertTrue(result["ok"], result)
+        self.assertLess(elapsed, 1.0)
+        self.assertEqual(len(self.probes), 1)
+
+    async def test_connection_refused_during_startup_neither_burns_limiter_nor_sleeps_starting_interval(self):
+        self.mode = "delayed_init"
+        refusals_left = [2]
+
+        def flaky_probe(expected):
+            self.probes.append(expected)
+            if refusals_left[0] > 0:
+                refusals_left[0] -= 1
+                raise ConnectionRefusedError(111, "Connection refused")
+            return list(self.players)
+
+        now = [0.0]
+        limiter = ProbeLimiter(max_probes=2, window=30.0, clock=lambda: now[0])
+        self.controller = self.make(probe=flaky_probe, limiter=limiter, tcp_listening=lambda: False)
+        began = time.monotonic()
+        result = await self.controller.start(wait=True, timeout=2.0)
+        elapsed = time.monotonic() - began
+        self.assertTrue(result["ok"], result)
+        self.assertLess(elapsed, 1.0)
+        self.assertEqual(len(self.probes), 3)
+        # Only the successful probe consumed a budget slot: 1 slot remains of max_probes=2.
+        self.assertTrue(limiter.try_acquire())
+        self.assertFalse(limiter.try_acquire())
+
+    async def test_non_refused_probe_failure_still_consumes_limiter_slot(self):
+        self.mode = "delayed_init"
+        now = [0.0]
+        limiter = ProbeLimiter(max_probes=1, window=30.0, clock=lambda: now[0])
+
+        def failing_probe(expected):
+            self.probes.append(expected)
+            raise ConnectionError("game closed the WebSocket upgrade")
+
+        self.controller = self.make(probe=failing_probe, limiter=limiter, tcp_listening=lambda: False)
+        await self.controller.start(wait=False)
+        await self.until(lambda: len(self.probes) == 1)
+        self.assertFalse(limiter.try_acquire())
+
+
 if __name__ == "__main__":
     unittest.main()

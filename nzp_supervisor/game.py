@@ -42,12 +42,13 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable
 
-from .config import MAP_NAME
-from .readiness import ProbeLimiter
+from .config import GAME_PORT, MAP_NAME
+from .readiness import ProbeLimiter, tcp_listening
 
 LOG_LINES = 80
 LOG_BYTES = 30 * 1024
 LINE_MAX = 1024
+READY_MARKER = "Nazi Zombies Portable Initialized"
 
 
 @dataclass(frozen=True)
@@ -160,6 +161,7 @@ class _Run:
     attempt: str | None = None
     prepared: bool = False            # started by a Lobby preparation (its failure is not restarted)
     was_ready: bool = False           # a probe has found it ready, so players may be on it
+    initialized: asyncio.Event = field(default_factory=asyncio.Event)
 
 
 @dataclass(frozen=True)
@@ -179,7 +181,8 @@ class GameController:
     def __init__(self, *, argv_for: Callable[[str], list[str]], env: dict[str, str], paths: GamePaths,
                  probe: Callable[[str], list[str]], limiter: ProbeLimiter, timing: Timing = Timing(),
                  spawn_options: dict[str, Any] | None = None, clock: Callable[[], float] = time.monotonic,
-                 log_sink: Callable[[str], None] | None = None):
+                 log_sink: Callable[[str], None] | None = None,
+                 tcp_listening: Callable[[], bool] | None = None):
         self._argv_for = argv_for
         self._env = dict(env)
         self.paths = paths
@@ -189,6 +192,7 @@ class GameController:
         self._spawn_options = dict(spawn_options or {})
         self._clock = clock
         self._sink = log_sink
+        self._tcp_listening = tcp_listening if tcp_listening is not None else (lambda: globals()["tcp_listening"](GAME_PORT))
         self._lock = asyncio.Lock()
         self._starts: collections.deque[float] = collections.deque()
         self._logs: collections.deque[str] = collections.deque()
@@ -496,15 +500,35 @@ class GameController:
                 continue
             if not line:
                 break
-            self.log(line.decode("utf-8", "replace"))
+            text = line.decode("utf-8", "replace")
+            if READY_MARKER in text:
+                run.initialized.set()
+            self.log(text)
         code = await process.wait()
         await self._on_exit(run, code)
+
+    async def _await_startup(self, run: _Run) -> None:
+        """Wait for the game's Initialized banner or local TCP listener before Probe #1,
+        capped at starting_interval so a hung or silent binary still enters the probe loop."""
+        deadline = self._clock() + self.timing.starting_interval
+        poll = min(0.025, self.timing.starting_interval)
+        while (run is self._run and run.process and run.process.returncode is None
+               and not self._stopping and not run.initialized.is_set() and not self._tcp_listening()):
+            remaining = deadline - self._clock()
+            if remaining <= 0:
+                return
+            try:
+                await asyncio.wait_for(run.initialized.wait(), min(poll, remaining))
+            except asyncio.TimeoutError:
+                pass
 
     async def _probe_loop(self, run: _Run) -> None:
         started = self._clock()
         try:
+            await self._await_startup(run)
             while run is self._run and run.process and run.process.returncode is None:
                 starting = self._active == "activating"
+                refused_at_startup = False
                 if self._limiter.try_acquire():
                     # The selection this probe can confirm is the one bound when it started.
                     binding = (run.selection, run.attempt)
@@ -512,6 +536,15 @@ class GameController:
                     seq = self._probe_seq
                     try:
                         players = await asyncio.to_thread(self._probe, run.map)
+                    except ConnectionRefusedError as exc:
+                        # Loopback refused SYN before FTE saw anything: refund the limiter slot.
+                        self._limiter.release()
+                        if starting:
+                            refused_at_startup = True
+                        if run is self._run and run.process and run.process.returncode is None and not self._stopping:
+                            self._evidence("starting", f"waiting for the live status probe: {str(exc)[:160]}")
+                        self._last_probe = (run, seq, None)
+                        self._notify()
                     except Exception as exc:  # any failure only means "not ready yet"
                         if run is self._run and run.process and run.process.returncode is None and not self._stopping:
                             self._evidence("starting", f"waiting for the live status probe: {str(exc)[:160]}")
@@ -542,8 +575,13 @@ class GameController:
                 # A preparation waiting for an empty server or for its confirmation
                 # is probed as often as a start; the limiter bounds both.
                 awaiting = self._prep is not None and self._prep["state"] in {"waiting", "preparing"}
-                await self._nap(self.timing.starting_interval if self._active == "activating" or awaiting
-                                else self.timing.ready_interval)
+                if refused_at_startup:
+                    delay = min(0.05, self.timing.starting_interval)
+                elif self._active == "activating" or awaiting:
+                    delay = self.timing.starting_interval
+                else:
+                    delay = self.timing.ready_interval
+                await self._nap(delay)
         except asyncio.CancelledError:
             pass
 

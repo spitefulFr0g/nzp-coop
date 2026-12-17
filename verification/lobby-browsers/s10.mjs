@@ -143,7 +143,7 @@ async function nextMatch(how, cycle, since) {
   const mark = { A: a.lines.length, B: b.lines.length };
   const entered = pages.map(([c, label]) => c.waitFor((x) => {
     if (titles[label].at(-1) !== x.title) titles[label].push(x.title);
-    if (!x.inGame) views.push({ label, t: Number(t()), title: x.title, form: x.form, roster: people(x.roster) });
+    if (!x.inGame) views.push({ label, t: Number(t()), title: x.title, map: x.map, form: x.form, roster: people(x.roster) });
     return playing(x);
   }, `${label} in the next Match`, 240000));
   const firstIn = entered[0].then(() => control(a));
@@ -161,8 +161,14 @@ async function nextMatch(how, cycle, since) {
 
   const preparing = views.filter((v) => /^(Preparing|Waiting for) /.test(v.title));
   const named = (title) => title === `Preparing ${target.title}` || title === `Waiting for ${target.title}`;
+  // Sub-second preparation can finish before the non-Host's next poll, jumping straight
+  // from the ballot to Countdown; any Preparing/Waiting view must still name target.title,
+  // and both pages must show target.title before entry.
+  const sawSelected = (label) => views.some(
+    (v) => v.label === label && (named(v.title) || (/^Starting in /.test(v.title) && (v.map || '').includes(target.title))),
+  );
   check(`${cycle}: both pages show ${target.title} while it is prepared`,
-    ['A', 'B'].every((label) => preparing.some((v) => v.label === label)) && preparing.every((v) => named(v.title)),
+    ['A', 'B'].every(sawSelected) && preparing.every((v) => named(v.title)),
     { titles, preparing: preparing.length });
   judge(`${cycle}: both pages keep places, Host and Ready while it is prepared and counted down`,
     keptFacts(views.filter((v) => /^(Preparing|Waiting for|Starting in) /.test(v.title)), facts));

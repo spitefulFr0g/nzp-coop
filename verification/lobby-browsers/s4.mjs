@@ -26,7 +26,10 @@ try {
   await g.page.unroute('**/nzp/game.pk3');
   const cdp = await g.ctx.newCDPSession(g.page);
   await cdp.send('Network.enable');
-  await cdp.send('Network.emulateNetworkConditions', { offline: false, latency: 0, downloadThroughput: 3 * 1024 * 1024, uploadThroughput: -1 });
+  // Throttle Gus so he is still downloading through the countdown (~30 s for the
+  // ~136 MB release with community maps, matching the original 94 MB at 3 MiB/s)
+  // while still finishing in time to auto-join before idle round 1 ends.
+  await cdp.send('Network.emulateNetworkConditions', { offline: false, latency: 0, downloadThroughput: 4.5 * 1024 * 1024, uploadThroughput: -1 });
   await g.click('Retry download');
   s = await g.waitFor((x) => x.actions.includes('Ready') && /game files/.test(x.files) && x.roster.some((r) => /Gus.*\(you\)Not ready/.test(r)), 'retrying', 20000);
   check('Retry restarts the download; Ready must be pressed again', true, s.roster);

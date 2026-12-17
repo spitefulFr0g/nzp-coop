@@ -138,6 +138,31 @@ class NginxTests(unittest.TestCase):
         self.assertNotRegex(owner, r"location [^{]*/releases/")  # the favicon's file path is not a route
         self.assertIn("proxy_pass http://nzp_admin", owner)
 
+    def test_sendfile_chunking_gzip_and_map_thumbnail_buffers(self):
+        conf = self.render()
+        self.assertIn("sendfile_max_chunk 512k;", conf)
+        self.assertIn("gzip off;", conf)
+        self.assertIn("gzip_vary on;", conf)
+        for mime in ("application/wasm", "application/javascript", "text/css", "application/json"):
+            self.assertIn(mime, conf)
+        player = blocks(conf)["8080"]
+        owner = blocks(conf)["8081"]
+        # Release route serves pre-compressed .gz sidecars and dynamic gzip, without compressing login or owner port.
+        rel_start = player.index('location ~ "^/releases/')
+        rel_block = player[player.index(" {", rel_start):player.index("}", player.index(" {", rel_start))]
+        self.assertIn("gzip on;", rel_block)
+        self.assertIn("gzip_static on;", rel_block)
+        for loc in ("location = /launcher/launcher.js", "location = /launcher/style.css", "location = /api/lobby"):
+            start = player.index(" {", player.index(loc))
+            self.assertIn("gzip on;", player[start:player.index("}", start)], loc)
+        login_start = player.index(" {", player.index("location = /auth/login"))
+        self.assertNotIn("gzip on;", player[login_start:player.index("}", login_start)])
+        self.assertNotIn("gzip on;", owner)
+        # Map thumbnail proxy buffers fit the largest community map PNG (~610 KiB) in memory.
+        map_start = player.index('location ~ "^/api/lobby/map/')
+        map_block = player[player.index(" {", map_start):player.index("}", player.index(" {", map_start))]
+        self.assertIn("proxy_buffers 16 64k;", map_block)
+
 
 class FteConfigTests(unittest.TestCase):
     def test_websocket_only_loopback_listener_and_options(self):
@@ -152,6 +177,13 @@ class FteConfigTests(unittest.TestCase):
         self.assertIn('hostname "Friday Zombies"', cfg)
         self.assertIn('sv_playerslots "3"', cfg)
         self.assertNotIn("0.0.0.0", cfg)
+
+    def test_disables_ws_downloads_and_tunes_network_cvars(self):
+        cfg = render_ftesrv_cfg(load_config({}))
+        self.assertIn('allow_download "0"', cfg)
+        self.assertIn('sv_maxrate "100000"', cfg)
+        self.assertIn('sv_mintic "0.015"', cfg)
+        self.assertIn('sv_antilag "1"', cfg)
 
 
 if __name__ == "__main__":
