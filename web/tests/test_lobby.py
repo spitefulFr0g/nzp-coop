@@ -189,7 +189,7 @@ class LobbyRules(unittest.TestCase):
         alice, bob = self.join("Alice"), self.join("Bob")
         self.say(alice, "ready"); self.say(bob, "ready")
         first_end = self.lobby.countdown_end
-        self.wait(3, alice, bob)
+        self.wait(COUNTDOWN - 1.5, alice, bob)
         self.tick(0.5, status={**READY, "run": "run-b"})
         self.assertTrue(alice.ready and bob.ready)
         self.assertGreater(self.lobby.countdown_end, first_end)   # cancelled, then began again by itself
@@ -779,12 +779,12 @@ class LobbyRestartEndpoint(unittest.TestCase):
         started = self.say("Bob", "ready")
         self.assertEqual(started["countdown"], COUNTDOWN)
         before = self.roster(started)
-        self.everyone_checks_in(2)
+        self.everyone_checks_in(1)
 
         self.lobby_restarts_the_game()
         for state, invocation in (("stopping", "inv-1"), ("starting", "inv-2")):
             self.server(state, invocation)
-            seen = self.everyone_checks_in(1)
+            seen = self.everyone_checks_in(0.5)
             for view in seen.values():
                 self.assertEqual(self.roster(view), before)
                 self.assertIsNone(view["notice"])
@@ -793,8 +793,8 @@ class LobbyRestartEndpoint(unittest.TestCase):
         back = self.everyone_checks_in(0.5)["Alice"]
         self.assertEqual(self.roster(back), before)
         self.assertIsNone(back["notice"])
-        self.assertEqual(back["countdown"], 0.5)          # the original deadline, not a fresh Countdown
-        released = self.everyone_checks_in(0.5)
+        self.assertEqual(back["countdown"], COUNTDOWN - 2.5)   # the original deadline, not a fresh Countdown
+        released = self.everyone_checks_in(COUNTDOWN - 2.5)
         self.assertTrue(released["Alice"]["you"]["go"])
         self.assertEqual(released["Bob"]["you"]["phase"], "line")
 
@@ -1178,17 +1178,17 @@ class LobbyMapChoiceEndpoint(MapLobbyFixture, unittest.TestCase):
         started = self.everyone_checks_in(0)["Alice"]
         self.assertEqual(started["countdown"], COUNTDOWN)
         before = self.roster(started)
-        self.clock.now += 2
+        self.clock.now += 1
         chosen = self.choose("Alice", "4all")["lobby"]
-        self.assertEqual(chosen["countdown"], COUNTDOWN - 2)     # the original deadline
+        self.assertEqual(chosen["countdown"], COUNTDOWN - 1)     # the original deadline
         self.assertEqual(chosen["selection"]["state"], "preparing")
         self.server("stopping", "inv-1", "ndu")
-        self.clock.now += 1
+        self.clock.now += 0.5
         self.say("Cara", files="downloading")
         self.server("starting", "inv-2", "4all")
-        self.clock.now += 1
+        self.clock.now += 0.5
         held = self.say("Cara", files="downloading")["lobby"]
-        self.assertEqual(held["countdown"], COUNTDOWN - 4)
+        self.assertEqual(held["countdown"], COUNTDOWN - 2)
         self.clock.now += 2                                     # the deadline passes during preparation
         for name in self.tokens:
             waiting = self.say(name, files="downloading" if name == "Cara" else "done")["lobby"]
@@ -1712,7 +1712,8 @@ class LobbyBallotEndpoint(MapLobbyFixture, unittest.TestCase):
 
     def test_every_gathering_player_has_one_changeable_vote_ready_or_not(self):
         self.picks.pairs.append(("ndu", "4all"))
-        ballot = self.open_ballot("Alice", "Bob", "Cara", ready=["Bob"])     # the Host's Start now
+        # Four gathering members (Dan stays undecided) so 1-2 leaves a tie possible and keeps the ballot open.
+        ballot = self.open_ballot("Alice", "Bob", "Cara", "Dan", ready=["Bob"])     # the Host's Start now
         self.assertIsNone(self.vote("Cara", "4all", ballot)["error"])          # not Ready, still votes
         self.assertIsNone(self.vote("Alice", "ndu", ballot)["error"])
         self.assertIsNone(self.vote("Bob", "ndu", ballot)["error"])
@@ -1744,7 +1745,8 @@ class LobbyBallotEndpoint(MapLobbyFixture, unittest.TestCase):
 
     def test_the_ballot_closes_after_its_original_seven_seconds_and_the_most_votes_win(self):
         self.picks.pairs.append(("ndu", "4all"))
-        ballot = self.open_ballot("Alice", "Bob", "Cara")
+        # Eve abstains so not all gathering members vote and no candidate holds an unbeatable majority.
+        ballot = self.open_ballot("Alice", "Bob", "Cara", "Eve")
         before = self.roster(self.say("Alice")["lobby"])
         self.vote("Alice", "ndu", ballot)
         self.clock.now += 2
@@ -1753,7 +1755,7 @@ class LobbyBallotEndpoint(MapLobbyFixture, unittest.TestCase):
         self.vote("Cara", "4all", ballot)
         self.say("Bob", "unready"); self.say("Bob", "ready")        # Ready changes keep the deadline
         self.join("Dan"); self.say("Dan", "ready")                   # so does a newcomer
-        self.vote("Alice", "4all", ballot); self.vote("Alice", "ndu", ballot)
+        self.vote("Bob", "ndu", ballot); self.vote("Bob", "4all", ballot)
         self.clock.now += BALLOT - 4 - 0.1
         for view in self.everyone_checks_in().values():
             self.assertEqual(view["ballot"]["left"], 0.1)
@@ -1764,14 +1766,15 @@ class LobbyBallotEndpoint(MapLobbyFixture, unittest.TestCase):
             self.assertIsNone(view["ballot"], name)
             self.assertEqual(view["selection"], {"map": "4all", "title": "F4ll", "state": "preparing"}, name)
             self.assertIsNone(view["countdown"], name)
-            self.assertEqual(self.roster(view)[:3], [(n, h, True, "gathering") for n, h, _, _ in before], name)
+            self.assertEqual(self.roster(view)[:4], [(n, h, True, "gathering") for n, h, _, _ in before], name)
         self.assertEqual(self.picks.tied, [])                       # a clear win needs no random pick
         self.assertEqual([(r["cmd"], r["map"]) for r in self.requests], [("prepare", "4all")])
         self.prepared("inv-2")
         self.assertEqual(self.everyone_checks_in(1)["Alice"]["countdown"], COUNTDOWN)
         released = self.everyone_checks_in(COUNTDOWN)
         self.assertTrue(released["Alice"]["you"]["go"])
-        self.assertEqual([released[n]["you"]["phase"] for n in ("Bob", "Cara", "Dan")], ["line", "line", "line"])
+        self.assertEqual([released[n]["you"]["phase"] for n in ("Bob", "Cara", "Eve")], ["line", "line", "line"])
+        self.assertEqual(released["Dan"]["you"]["phase"], "gathering")  # max_players == 4
         for view in released.values():                              # the next Match chooses afresh
             self.assertIsNone(view["selection"])
             self.assertIsNone(view["ballot"])
@@ -1982,17 +1985,17 @@ class LobbyBallotEndpoint(MapLobbyFixture, unittest.TestCase):
         self.vote("Alice", "4all", ballot)                          # then Alice's tab is gone
         self.clock.now += BALLOT
         self.say("Bob"); self.say("Cara")
-        self.clock.now += 5
+        self.clock.now += 7
         self.prepared("inv-1")                                       # the running game, now on 4all for it
         self.assertEqual(self.say("Bob")["lobby"]["countdown"], COUNTDOWN)
-        self.clock.now += 3.5                                        # Alice silent for DROP_AFTER + 0.5
+        self.clock.now += 1.5                                        # Alice silent for DROP_AFTER + 0.5
         bob = self.say("Bob")["lobby"]
         self.assertEqual([(m["name"], m["host"], m["ready"]) for m in bob["members"]],
                          [("Bob", True, True), ("Cara", False, True)])
-        self.assertEqual(bob["countdown"], COUNTDOWN - 3.5)          # the Countdown goes on
+        self.assertEqual(bob["countdown"], COUNTDOWN - 1.5)          # the Countdown goes on
         self.assertEqual(bob["selection"]["map"], "4all")
         changed = self.choose("Bob", "ndu")["lobby"]
-        self.assertEqual(changed["countdown"], COUNTDOWN - 3.5)      # its original deadline stays
+        self.assertEqual(changed["countdown"], COUNTDOWN - 1.5)      # its original deadline stays
         self.assertEqual(changed["selection"]["map"], "ndu")
         self.assertEqual([r["map"] for r in self.requests], ["4all", "ndu"])
         self.clock.now += 2
@@ -2018,9 +2021,82 @@ class LobbyBallotEndpoint(MapLobbyFixture, unittest.TestCase):
         self.assertEqual(self.requests, [])
         self.server("ready", "inv-2")                                # the Owner starts it again
         again = self.everyone_checks_in(1)["Bob"]                    # everyone still Ready: a fresh ballot
-        self.assertNotEqual(again["ballot"]["id"], ballot)
+        self.assertEqual(again["ballot"]["id"] != ballot, True)
         self.assertEqual(sorted(self.votes(again).values()), [0, 0])
         self.assertIsNone(again["you"]["vote"])
+
+    def test_ballot_closes_early_once_all_gathering_members_have_voted(self):
+        self.picks.pairs.append(("ndu", "4all"))
+        ballot = self.open_ballot("Alice", "Bob")
+        self.vote("Alice", "ndu", ballot)
+        # Only 1 of 2 has voted: stays open.
+        self.assertIsNotNone(self.say("Alice")["lobby"]["ballot"])
+        self.assertEqual(self.requests, [])
+        # Second (final) gathering member votes: ballot closes at once before BALLOT deadline.
+        closed = self.vote("Bob", "4all", ballot)["lobby"]
+        self.assertIsNone(closed["ballot"])
+        self.assertIsNotNone(closed["selection"])
+        self.assertEqual(len(self.requests), 1)
+        self.assertEqual(self.picks.tied, [["ndu", "4all"]])
+
+    def test_ballot_closes_early_on_unbeatable_majority_and_stays_open_when_tie_still_possible(self):
+        self.picks.pairs.append(("ndu", "4all"))
+        ballot = self.open_ballot("Alice", "Bob", "Cara", "Dan")
+        self.vote("Alice", "4all", ballot)
+        self.vote("Bob", "4all", ballot)
+        # 2 of 4 is NOT an unbeatable majority (Cara and Dan could still tie 2-2): stays open.
+        still = self.say("Cara")["lobby"]
+        self.assertIsNotNone(still["ballot"])
+        self.assertEqual(self.requests, [])
+        # 3 of 4 IS an unbeatable majority: closes immediately even without Dan's vote.
+        closed = self.vote("Cara", "4all", ballot)["lobby"]
+        self.assertIsNone(closed["ballot"])
+        self.assertEqual(closed["selection"]["map"], "4all")
+        self.assertEqual([r["map"] for r in self.requests], ["4all"])
+        self.assertEqual(self.picks.tied, [])
+
+    def test_ballot_closes_early_when_non_voter_departs(self):
+        self.picks.pairs.append(("ndu", "4all"))
+        ballot = self.open_ballot("Alice", "Bob", "Cara")
+        self.vote("Alice", "4all", ballot)
+        self.clock.now += 2
+        self.say("Alice"); self.say("Bob")
+        # Cara hasn't voted and stops checking in; when Alice+Bob are still 1-0 it stays open
+        # until Bob votes (2-0) or Cara drops. Let Bob vote ndu (1-1), then Cara departs.
+        self.vote("Bob", "ndu", ballot)
+        self.assertIsNotNone(self.say("Alice")["lobby"]["ballot"])
+        # Advance past Cara's DROP_AFTER while Alice and Bob keep checking in (keep ballot deadline far enough).
+        self.app.extensions["nzp_lobby"].ballot.ends = self.clock.now + 60.0
+        for _ in range(int(DROP_AFTER)):
+            self.clock.now += 1
+            self.say("Alice"); self.say("Bob")
+        self.clock.now += 1
+        closed = self.say("Alice")["lobby"]
+        self.assertIsNone(closed["ballot"])
+        self.assertIsNotNone(closed["selection"])
+
+    def test_poll_interval_is_fast_while_active_and_idle_otherwise(self):
+        self.picks.pairs.append(("ndu", "4all"))
+        self.join("Alice"); self.join("Bob")
+        idle = self.say("Alice")["lobby"]
+        self.assertEqual(idle["poll"], 2)
+        self.say("Alice", "ready")
+        # Open ballot -> active fast poll (< 0.5 s).
+        ballot_view = self.say("Bob", "ready")["lobby"]
+        self.assertLess(ballot_view["poll"], 0.5)
+        self.assertGreaterEqual(ballot_view["poll"], 0.3)
+        # Preparing -> active fast poll.
+        prep = self.choose("Alice", "4all")["lobby"]
+        self.assertLess(prep["poll"], 0.5)
+        # Countdown -> active fast poll.
+        self.prepared("inv-2")
+        cd = self.everyone_checks_in(0)["Alice"]
+        self.assertEqual(cd["countdown"], COUNTDOWN)
+        self.assertEqual(COUNTDOWN, 3.0)
+        self.assertLess(cd["poll"], 0.5)
+        # Line / connecting -> active fast poll.
+        rel = self.everyone_checks_in(COUNTDOWN)
+        self.assertLess(rel["Bob"]["poll"], 0.5)
 
 
 class LobbyStagedMapEndpoint(MapLobbyFixture, unittest.TestCase):

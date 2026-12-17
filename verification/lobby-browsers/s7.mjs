@@ -96,12 +96,12 @@ try {
   // Preparation, then entry on the staged map.
   await a.waitFor((x) => x.actions.includes('Ready'), 'A gathering', 20000);
   await b.waitFor((x) => x.actions.includes('Ready'), 'B gathering', 20000);
+  const readyAt = Number(t());
   await a.click('Ready');
   await b.click('Ready');
   s = await a.waitFor((x) => x.roster.length === 2 && x.roster.every((r) => !/Not ready/.test(r)), 'both Ready', 10000);
   const order = people(s.roster);
   check('places and Host recorded before entry', order[0].startsWith(NA) && /HOST/.test(s.roster[0]), { order, roster: s.roster });
-  const readyAt = Number(t());
   const views = [];
   const enter = await Promise.all([[a, 'A'], [b, 'B']].map(([c, label]) => c.waitFor((x) => {
     if (titles[label].at(-1) !== x.title) titles[label].push(x.title);

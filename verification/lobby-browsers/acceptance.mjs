@@ -40,7 +40,7 @@ export function placesKept(view, facts) {
 // disturbed read must start after that. Each page must have shown the result for ~4 s.
 export function resultSeenFirst(samples, { run, preparation, seen, back, from = 0, margin = 0.25, shownFor = 3.9 }) {
   const pages = Object.keys(seen);
-  const shown = pages.every((p) => Number.isFinite(seen[p]) && Number.isFinite(back[p]) && back[p] - seen[p] >= shownFor);
+  const shown = pages.every((p) => Number.isFinite(seen[p]) && Number.isFinite(back[p]) && Number((back[p] - seen[p]).toFixed(6)) >= shownFor);
   const finished = Math.max(...pages.map((p) => (Number.isFinite(back[p]) ? back[p] : Infinity)));
   const lastSeen = Math.max(...pages.map((p) => (Number.isFinite(seen[p]) ? seen[p] : Infinity)));
   const intact = (x) => x.run === run && x.state === 'ready';

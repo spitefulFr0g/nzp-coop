@@ -72,6 +72,7 @@ class AssembleTests(unittest.TestCase):
         self.assertEqual(release["map_pk3s"], [])
         listing = json.loads((opt / "releases" / rid / "client" / "client.json").read_text())
         self.assertEqual([f["path"] for f in listing["files"]], ["default.fmf", "nzp/game.pk3", "nzp/progs.pk3"])
+        self.assertEqual(listing["maps"], {})
 
     def test_engine_assets_have_deterministic_gzip_sidecars_outside_manifest(self):
         rid, opt = self.assemble()
@@ -106,6 +107,7 @@ class AssembleTests(unittest.TestCase):
         listing = json.loads((client / "client.json").read_text())
         self.assertEqual([f["path"] for f in listing["files"]],
                          ["default.fmf", "nzp/game.pk3", "nzp/progs.pk3", "nzp/map-town.pk3", "nzp/map-tr2_manor.pk3"])
+        self.assertEqual(listing["maps"], {"town": "nzp/map-town.pk3", "TR2_Manor": "nzp/map-tr2_manor.pk3"})
         town = listing["files"][3]
         self.assertEqual((town["bytes"], town["sha256"]), (len(b"town pk3"), sha(b"town pk3")))
         manifest = json.loads((opt / "manifest.json").read_text())

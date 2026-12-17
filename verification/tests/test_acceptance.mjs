@@ -68,6 +68,11 @@ test('the old server must stay untouched until both pages have finished showing 
   // Too few reads during the display to say anything.
   const sparse = samples.filter((x) => x.start < 10 || x.start >= 20);
   assert.equal(resultSeenFirst(sparse, { ...OLD, seen, back, from: 5 }).ok, false);
+  // Exact 3.9 s difference on 0.1 s timestamps (172.7 - 168.8 = 3.8999999999999773 in IEEE-754).
+  const floatSamples = [];
+  for (let s = 165; s < 172.6; s += 0.3) floatSamples.push(read(+s.toFixed(1)));
+  floatSamples.push(read(176, { run: 'run-new', state: 'starting', preparation: { ...OLD.preparation, map: 'loop' } }));
+  assert.equal(resultSeenFirst(floatSamples, { ...OLD, seen: { A: 168.8, B: 168.8 }, back: { A: 172.8, B: 172.7 }, from: 165 }).ok, true);
 });
 
 test('supervisor evidence for the selected map on a new selection and run must precede entry', () => {

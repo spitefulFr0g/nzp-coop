@@ -101,7 +101,10 @@ def main(argv: list[str] | None = None) -> int:
         rel = pathlib.PurePosixPath(item["file"])
         files[f"releases/{rid}/client/{rel}"] = copy_checked(args.cache / "maps" / rel, client_dir.joinpath(*rel.parts), item["sha256"])
     loaded = [*LAUNCHER_FILES, *(m["file"] for m in maps)]
-    listing = {"files": [{"path": p, **files[f"releases/{rid}/client/{p}"]} for p in loaded]}
+    listing = {
+        "files": [{"path": p, **files[f"releases/{rid}/client/{p}"]} for p in loaded],
+        "maps": {m["name"]: m["file"] for m in maps},
+    }
     (client_dir / "client.json").write_text(json.dumps(listing, indent=2) + "\n")
     files[f"releases/{rid}/client/client.json"] = {"bytes": (client_dir / "client.json").stat().st_size,
                                                     "sha256": digest(client_dir / "client.json")}
