@@ -26,7 +26,10 @@
   // its community map pk3s (nzp/map-<name>.pk3). Nothing else is accepted from it.
   const BASE_FILES = ['default.fmf', 'nzp/game.pk3', 'nzp/progs.pk3'];
   const MAP_FILE = /^nzp\/map-[a-z0-9_-]{1,32}\.pk3$/;
+  const MAP_NAME = /^[A-Za-z0-9_-]{1,32}$/;
   const ASSET_CACHE_PREFIX = 'nzp-assets-';
+  const IDB_NAME = 'nzp-assets';
+  const IDB_STORE = 'files';
   const SESSION_KEY = 'nzp-lobby';
   const NAME_KEY = 'nzp-name';
   const serverWords = {
@@ -36,7 +39,7 @@
 
   const me = {
     token: null, name: '', fresh: true, joining: false,
-    files: { state: 'idle', pct: 0, error: '', data: null, releaseId: '' },
+    files: { state: 'idle', pct: 0, error: '', data: null, releaseId: '', manifest: null, cache: null, mapData: new Map(), mapPending: new Map() },
     game: { started: false, state: 'gathering', connected: false, run: '', dashes: 0, disconnected: false, stats: [], over: null }
   };
   const GAME_OVER_SHOWN = 4000;   // keep "GAME OVER" on screen this long, then back to the lobby
@@ -236,7 +239,7 @@
   function schedule(seconds) {
     clearTimeout(pollTimer);
     if (leavingOnPurpose) return;   // the page is reloading: no more check-ins from it
-    const delay = Math.max(0.5, Number(seconds) || 2) * 1000;
+    const delay = Math.max(0.25, Number(seconds) || 2) * 1000;
     pollTimer = setTimeout(() => send('checkin'), delay);
   }
 
@@ -265,30 +268,118 @@
   }
 
   // ----- downloads -----------------------------------------------------------
-  async function openAssetCache(releaseId) {
-    // The HTTP cache drops entries this large (game.pk3 is ~94 MB), so keep
-    // verified downloads in Cache Storage keyed by the immutable
-    // release-qualified URL. Older releases' caches are removed.
+  function isArrayBuffer(value) {
+    return Boolean(value) && Object.prototype.toString.call(value) === '[object ArrayBuffer]';
+  }
+
+  function idbReq(request) {
+    return new Promise((resolve, reject) => {
+      request.onsuccess = () => resolve(request.result);
+      request.onerror = () => reject(request.error || new Error('IndexedDB request failed'));
+    });
+  }
+
+  async function openCacheStorage(cid) {
     try {
       if (!window.caches) return null;
-      const keep = ASSET_CACHE_PREFIX + releaseId;
+      const keep = ASSET_CACHE_PREFIX + cid;
       for (const name of await window.caches.keys()) {
         if (name.startsWith(ASSET_CACHE_PREFIX) && name !== keep) await window.caches.delete(name);
       }
-      return await window.caches.open(keep);
+      const cache = await window.caches.open(keep);
+      return {
+        async get(key, expectedBytes) {
+          const hit = await cache.match(key);
+          if (!hit) return null;
+          const buffer = await hit.arrayBuffer();
+          const expected = expectedBytes || Number(hit.headers.get('content-length')) || 0;
+          if (!expected || expected === buffer.byteLength) return buffer;
+          await cache.delete(key);
+          return null;
+        },
+        async put(key, bytes, contentType) {
+          await cache.put(key, new Response(bytes, {
+            headers: { 'Content-Type': contentType || 'application/octet-stream', 'Content-Length': String(bytes.byteLength) }
+          }));
+        },
+        async delete(key) { await cache.delete(key); }
+      };
     } catch { return null; }
   }
 
-  async function readFile(url, filename, progress, cache, key = url) {
+  async function openIndexedDbCache(cid) {
+    // Plain-HTTP LAN origins lack window.caches (Secure Context only) and
+    // Chromium's HTTP disk cache evicts game.pk3 (~94 MB). Keep verified
+    // downloads in IndexedDB keyed by clientId-qualified URL and prune older releases.
+    try {
+      const idb = window.indexedDB;
+      if (!idb || typeof idb.open !== 'function') return null;
+      const db = await new Promise((resolve, reject) => {
+        const req = idb.open(IDB_NAME, 1);
+        req.onupgradeneeded = () => {
+          const conn = req.result;
+          if (!conn.objectStoreNames.contains(IDB_STORE)) conn.createObjectStore(IDB_STORE);
+        };
+        req.onsuccess = () => resolve(req.result);
+        req.onerror = () => reject(req.error || new Error('IndexedDB open failed'));
+        req.onblocked = () => reject(new Error('IndexedDB open blocked'));
+      });
+      db.onversionchange = () => { try { db.close(); } catch { /* ignore */ } };
+      const keepPrefix = releaseRoot(cid);
+      try {
+        const tx = db.transaction(IDB_STORE, 'readwrite');
+        const store = tx.objectStore(IDB_STORE);
+        const keys = await idbReq(store.getAllKeys());
+        for (const k of keys) {
+          if (typeof k === 'string' && !k.startsWith(keepPrefix)) store.delete(k);
+        }
+      } catch { /* best-effort prune */ }
+      return {
+        async get(key, expectedBytes) {
+          const tx = db.transaction(IDB_STORE, 'readonly');
+          const record = await idbReq(tx.objectStore(IDB_STORE).get(key));
+          if (!record) return null;
+          let buffer = null;
+          if (isArrayBuffer(record.buffer)) buffer = record.buffer;
+          else if (ArrayBuffer.isView(record.buffer)) buffer = record.buffer.buffer.slice(record.buffer.byteOffset, record.buffer.byteOffset + record.buffer.byteLength);
+          else if (isArrayBuffer(record)) buffer = record;
+          if (!buffer) { await this.delete(key); return null; }
+          const expected = expectedBytes || Number(record.size) || 0;
+          if (expected && buffer.byteLength !== expected) {
+            await this.delete(key);
+            return null;
+          }
+          return buffer;
+        },
+        async put(key, bytes, contentType) {
+          const buffer = bytes.byteOffset === 0 && bytes.byteLength === bytes.buffer.byteLength
+            ? bytes.buffer : bytes.slice().buffer;
+          const tx = db.transaction(IDB_STORE, 'readwrite');
+          await idbReq(tx.objectStore(IDB_STORE).put(
+            { buffer, size: bytes.byteLength, type: contentType || 'application/octet-stream' },
+            key
+          ));
+        },
+        async delete(key) {
+          const tx = db.transaction(IDB_STORE, 'readwrite');
+          await idbReq(tx.objectStore(IDB_STORE).delete(key));
+        }
+      };
+    } catch { return null; }
+  }
+
+  async function openAssetCache(cid) {
+    // The HTTP cache drops entries this large (game.pk3 is ~94 MB), so keep
+    // verified downloads in Cache Storage (HTTPS/localhost) or IndexedDB (plain HTTP),
+    // keyed by the immutable clientId-qualified URL. Older releases are removed.
+    return (await openCacheStorage(cid)) || (await openIndexedDbCache(cid));
+  }
+
+  async function readFile(url, filename, progress, cache, key = url, expectedBytes = 0) {
     if (cache) {
       try {
-        const hit = await cache.match(key);
-        if (hit) {
-          const buffer = await hit.arrayBuffer();
-          const expected = Number(hit.headers.get('content-length')) || 0;
-          if (!expected || expected === buffer.byteLength) { progress(100); return buffer; }
-          await cache.delete(key);
-        }
+        const buffer = await cache.get(key, expectedBytes);
+        if (buffer) { progress(100); return buffer; }
       } catch { /* fall through to the network */ }
     }
     const response = await fetch(url, { credentials: 'same-origin', cache: 'default' });
@@ -300,31 +391,38 @@
     if (!response.ok) throw new Error(`${filename} download failed (HTTP ${response.status}).`);
     const type = (response.headers.get('content-type') || '').toLowerCase();
     if (type.includes('text/html')) throw new Error(`${filename} returned a web page instead of a game file. Check your sign-in and retry.`);
-    if (!response.body || !response.body.getReader) return response.arrayBuffer();
-    const reader = response.body.getReader();
-    const chunks = [];
+    const expected = expectedBytes || Number(response.headers.get('content-length')) || 0;
+    let bytes;
     let total = 0;
-    const expected = Number(response.headers.get('content-length')) || 0;
-    try {
-      while (true) {
-        const { done, value } = await reader.read();
-        if (done) break;
-        chunks.push(value);
-        total += value.byteLength;
-        if (expected) progress(Math.min(99, total * 100 / expected));
+    if (response.body && response.body.getReader) {
+      const reader = response.body.getReader();
+      const chunks = [];
+      try {
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          chunks.push(value);
+          total += value.byteLength;
+          if (expected) progress(Math.min(99, total * 100 / expected));
+        }
+      } catch (error) {
+        try { await reader.cancel(); } catch { /* already closed */ }
+        throw new Error(`${filename} could not be downloaded completely: ${error.message || 'network error'}`);
       }
-    } catch (error) {
-      try { await reader.cancel(); } catch { /* already closed */ }
-      throw new Error(`${filename} could not be downloaded completely: ${error.message || 'network error'}`);
+      if (expected && total !== expected) throw new Error(`${filename} download was incomplete.`);
+      bytes = new Uint8Array(total);
+      let offset = 0;
+      for (const chunk of chunks) { bytes.set(chunk, offset); offset += chunk.byteLength; }
+    } else {
+      const buf = await response.arrayBuffer();
+      bytes = new Uint8Array(buf);
+      total = bytes.byteLength;
+      if (expected && total !== expected) throw new Error(`${filename} download was incomplete.`);
     }
-    if (expected && total !== expected) throw new Error(`${filename} download was incomplete.`);
-    const bytes = new Uint8Array(total);
-    let offset = 0;
-    for (const chunk of chunks) { bytes.set(chunk, offset); offset += chunk.byteLength; }
     progress(100);
     if (cache) {
       try {
-        await cache.put(key, new Response(bytes, { headers: { 'Content-Type': type || 'application/octet-stream', 'Content-Length': String(total) } }));
+        await cache.put(key, bytes, type);
       } catch { /* quota or private mode: play without caching */ }
     }
     return bytes.buffer;
@@ -334,7 +432,8 @@
   // Patched server releases share the download cache for their client ID.
   const clientId = (releaseId) => releaseId.split('.qc-')[0];
 
-  // The files to load, from the release's client.json, each weighted by its size.
+  // The files to load, from the release's client.json: base files (weighted by size)
+  // plus on-demand community map pk3s and their map-name -> file mapping.
   async function releaseFiles(root) {
     const response = await fetch(root + 'client.json', { credentials: 'same-origin', cache: 'no-store' });
     if (response.status === 401 || response.status === 403) {
@@ -347,40 +446,128 @@
     try { listing = await response.json(); } catch { /* handled below */ }
     const files = listing && Array.isArray(listing.files) ? listing.files : [];
     const paths = files.map((f) => f && f.path);
-    const valid = files.length >= BASE_FILES.length
+    const validFiles = files.length >= BASE_FILES.length
       && BASE_FILES.every((p, i) => paths[i] === p)
       && paths.slice(BASE_FILES.length).every((p) => typeof p === 'string' && MAP_FILE.test(p))
       && new Set(paths).size === paths.length
       && files.every((f) => Number.isSafeInteger(f.bytes) && f.bytes > 0);
-    if (!valid) throw new Error('The list of game files is not valid. Reload the page and retry.');
-    const total = files.reduce((sum, f) => sum + f.bytes, 0);
-    return files.map((f) => ({ path: f.path, weight: f.bytes * 100 / total }));
+    if (!validFiles) throw new Error('The list of game files is not valid. Reload the page and retry.');
+    const mapFiles = new Map(files.slice(BASE_FILES.length).map((f) => [f.path, f.bytes]));
+    const mapsByName = new Map();
+    const hasExplicitMaps = Object.prototype.hasOwnProperty.call(listing, 'maps');
+    if (hasExplicitMaps) {
+      const rawMaps = listing.maps;
+      if (!rawMaps || typeof rawMaps !== 'object' || Array.isArray(rawMaps)) {
+        throw new Error('The list of game files is not valid. Reload the page and retry.');
+      }
+      for (const [mapName, filePath] of Object.entries(rawMaps)) {
+        if (!MAP_NAME.test(mapName) || typeof filePath !== 'string' || !mapFiles.has(filePath)) {
+          throw new Error('The list of game files is not valid. Reload the page and retry.');
+        }
+        mapsByName.set(mapName, { path: filePath, bytes: mapFiles.get(filePath) });
+      }
+    }
+    const baseEntries = files.slice(0, BASE_FILES.length);
+    const baseTotal = baseEntries.reduce((sum, f) => sum + f.bytes, 0);
+    const base = baseEntries.map((f) => ({ path: f.path, bytes: f.bytes, weight: f.bytes * 100 / baseTotal }));
+    return { base, mapFiles, mapsByName, hasExplicitMaps };
+  }
+
+  function mapEntryFor(mapName) {
+    const manifest = me.files.manifest;
+    if (!manifest || typeof mapName !== 'string' || !MAP_NAME.test(mapName)) return null;
+    if (manifest.mapsByName.has(mapName)) return manifest.mapsByName.get(mapName);
+    if (!manifest.hasExplicitMaps) {
+      const candidate = `nzp/map-${mapName.toLowerCase()}.pk3`;
+      if (manifest.mapFiles.has(candidate)) return { path: candidate, bytes: manifest.mapFiles.get(candidate) };
+    }
+    return null;
+  }
+
+  function ensureMapFile(mapName) {
+    const entry = mapEntryFor(mapName);
+    if (!entry) return Promise.resolve(null);
+    const releaseId = me.files.releaseId;
+    if (me.files.mapData.has(entry.path)) return Promise.resolve({ path: entry.path, buffer: me.files.mapData.get(entry.path) });
+    if (me.files.mapPending.has(entry.path)) return me.files.mapPending.get(entry.path);
+    const encoded = entry.path.split('/').map(encodeURIComponent).join('/');
+    const promise = readFile(
+      releaseRoot(releaseId) + encoded,
+      entry.path,
+      () => {},
+      me.files.cache,
+      releaseRoot(clientId(releaseId)) + encoded,
+      entry.bytes
+    ).then((buffer) => {
+      if (me.files.releaseId === releaseId) me.files.mapData.set(entry.path, buffer);
+      return { path: entry.path, buffer };
+    }).finally(() => {
+      if (me.files.releaseId === releaseId) me.files.mapPending.delete(entry.path);
+    });
+    me.files.mapPending.set(entry.path, promise);
+    return promise;
+  }
+
+  function prefetchMapsForView() {
+    if (!view || !me.files.manifest || me.game.started) return;
+    const names = new Set();
+    if (view.status && view.status.map) names.add(view.status.map);
+    if (view.map && view.map.name) names.add(view.map.name);
+    if (view.lobby && view.lobby.selection && view.lobby.selection.map) names.add(view.lobby.selection.map);
+    if (view.lobby && view.lobby.you && view.lobby.you.vote) names.add(view.lobby.you.vote);
+    for (const name of names) {
+      if (mapEntryFor(name)) ensureMapFile(name).catch(() => {});
+    }
   }
 
   async function download(releaseId) {
     if (me.files.state === 'downloading' || (me.files.state === 'done' && me.files.releaseId === releaseId)) return;
-    me.files = { state: 'downloading', pct: 0, error: '', data: null, releaseId };
+    me.files = {
+      state: 'downloading', pct: 0, error: '', data: null, releaseId,
+      manifest: null, cache: null, mapData: new Map(), mapPending: new Map()
+    };
     render();
     const root = releaseRoot(releaseId);
     try {
-      const wanted = await releaseFiles(root);
+      const manifest = await releaseFiles(root);
       const cache = await openAssetCache(clientId(releaseId));
-      const files = {};
-      let before = 0;
-      for (const { path: name, weight } of wanted) {
-        const path = name.split('/').map(encodeURIComponent).join('/');
-        files[name] = await readFile(root + path, name, (pct) => {
-          me.files.pct = Math.min(99, before + weight * pct / 100);
-          renderFiles();
-        }, cache, releaseRoot(clientId(releaseId)) + path);
-        before += weight;
-      }
-      // Warm the HTTP cache for the engine itself, so starting it later is quick.
-      await Promise.all(['ftewebgl.js', 'ftewebgl.wasm'].map((f) => fetch(root + f, { credentials: 'same-origin' }).then((r) => r.arrayBuffer()).catch(() => null)));
       if (me.files.releaseId !== releaseId) return;
-      me.files = { state: 'done', pct: 100, error: '', data: files, releaseId };
+      me.files.manifest = manifest;
+      me.files.cache = cache;
+      prefetchMapsForView();
+      const files = {};
+      const pcts = new Array(manifest.base.length).fill(0);
+      const updatePct = () => {
+        let sum = 0;
+        for (let i = 0; i < manifest.base.length; i += 1) sum += manifest.base[i].weight * pcts[i] / 100;
+        me.files.pct = Math.min(99, sum);
+        renderFiles();
+      };
+      // Download base files and warm the HTTP cache for the engine in parallel.
+      const baseDownloads = manifest.base.map(({ path: name, bytes }, idx) => {
+        const encoded = name.split('/').map(encodeURIComponent).join('/');
+        return readFile(
+          root + encoded, name,
+          (pct) => { pcts[idx] = pct; updatePct(); },
+          cache, releaseRoot(clientId(releaseId)) + encoded, bytes
+        ).then((buf) => { files[name] = buf; });
+      });
+      const engineWarmup = ['ftewebgl.js', 'ftewebgl.wasm'].map((f) =>
+        fetch(root + f, { credentials: 'same-origin' }).then((r) => r.arrayBuffer()).catch(() => null)
+      );
+      await Promise.all([...baseDownloads, ...engineWarmup]);
+      if (me.files.releaseId !== releaseId) return;
+      me.files.state = 'done';
+      me.files.pct = 100;
+      me.files.error = '';
+      me.files.data = files;
+      prefetchMapsForView();
     } catch (error) {
-      me.files = { state: 'failed', pct: 0, error: error.message || 'The download failed.', data: null, releaseId, loginRequired: Boolean(error.loginRequired) };
+      me.files = {
+        state: 'failed', pct: 0, error: error.message || 'The download failed.', data: null, releaseId,
+        manifest: null, cache: null, mapData: new Map(), mapPending: new Map(),
+        loginRequired: Boolean(error.loginRequired)
+      };
     }
     render();
     send('checkin');
@@ -627,8 +814,17 @@
       // ws:// when the page itself is plain HTTP (no proxy); the gateway checks the Origin either way.
       const scheme = location.protocol === 'https:' ? 'wss' : 'ws';
       const wsUrl = `${scheme}://${location.host}/socket?r=${await releaseTag(releaseId, view.status)}`;
-      const files = me.files.data;
+      const activeMap = (view.status && view.status.map) || (view.map && view.map.name) || '';
+      let mapAsset = null;
+      const mapEntry = mapEntryFor(activeMap);
+      if (mapEntry) {
+        if (!me.files.mapData.has(mapEntry.path)) els.gameStatus.textContent = 'Downloading map files…';
+        mapAsset = await ensureMapFile(activeMap);
+      }
+      const files = { ...me.files.data };
+      if (mapAsset) files[mapAsset.path] = mapAsset.buffer;
       me.files.data = null;   // the engine owns them now
+      me.files.mapData.clear();
       const Module = {
         canvas: els.canvas,
         files,
@@ -677,14 +873,29 @@
     if (!view) return;
     const you = view.lobby.you;
     if (view.status.release_id && me.token && me.files.state === 'idle') download(view.status.release_id);
+    prefetchMapsForView();
     // A new release while this page's engine is spent: reload now, as a fresh arrival, to download it while gathering.
     if (me.game.spent && view.status.release_id && view.status.release_id !== me.files.releaseId) {
       leavingOnPurpose = true;
       location.reload();
       return;
     }
-    // Released into a match while this page's engine is spent (after a Game Over): reload and start it there.
-    if (you && you.go && me.game.spent && !pendingGameOver) { resumeInFreshPage(); return; }
+    // Reload a spent page (after Game Over) before it stalls the Join Line:
+    // - once a confirmed Countdown has been shown for >= 1 s and this player is Ready,
+    //   all spent Ready players reload in parallel during the remaining Countdown;
+    // - or immediately if already in the Join Line or released (you.go), e.g. Start now skip / Drop in.
+    const countdown = view.lobby.countdown;
+    const countdownTotal = Number(view.lobby.countdown_total) || 3;
+    const selectionReady = !view.lobby.selection || view.lobby.selection.state === 'ready';
+    const preReloadCountdown = Boolean(
+      you && you.ready && selectionReady
+      && countdown !== null && countdown !== undefined
+      && countdown <= Math.max(0, countdownTotal - 1.0)
+    );
+    if (you && me.game.spent && !pendingGameOver && (you.go || you.phase === 'line' || preReloadCountdown)) {
+      resumeInFreshPage();
+      return;
+    }
     // Reloaded for a match that has since gone (countdown cancelled, sent back): just gathering.
     if (me.game.state === 'resuming' && !(you && you.go)) me.game.state = 'gathering';
     // Reloaded for a match but the game files failed: leave it (the lobby ignores "resuming", so say so).
@@ -965,7 +1176,7 @@
 
   function tickCountdown() {
     const left = Math.max(0, (countdownEnd - performance.now()) / 1000);
-    const total = (view && view.lobby.countdown_total) || 5;
+    const total = (view && view.lobby.countdown_total) || 3;
     els.countbarFill.style.width = `${Math.min(100, left / total * 100)}%`;
     if (view && view.lobby.countdown !== null) els.title.textContent = `Starting in ${Math.max(1, Math.ceil(left))}`;
   }

@@ -79,12 +79,12 @@ class FixtureSwitchEndpoint(unittest.TestCase):
         later = self.post({"op": "checkin", "token": token, "report": report})["lobby"]
         return started, later
 
-    def test_without_the_switch_players_get_the_real_five_second_countdown(self):
+    def test_without_the_switch_players_get_the_real_countdown(self):
         self.assertIsNone(fixtures.from_environ({}))
         self.app_with({})
         started, later = self.alice_ready_then(2.5)
-        self.assertEqual((started["countdown"], started["countdown_total"]), (5.0, 5.0))
-        self.assertEqual(later["countdown"], 2.5)
+        self.assertEqual((started["countdown"], started["countdown_total"]), (3.0, 3.0))
+        self.assertEqual(later["countdown"], 0.5)
         self.assertEqual(later["you"]["phase"], "gathering")
 
     def test_a_named_fixture_file_sets_the_countdown_players_get(self):

@@ -49,34 +49,41 @@ try {
   const target = offered.find((c) => c.map !== before?.map) || offered[0];
   const other = offered.find((c) => c.map !== target.map);
 
-  // Votes from the keyboard: Alice with Enter; Bob votes the other map, then changes with Space.
-  await a.page.focus(`.ballot-option[data-map="${target.map}"]`);
-  await a.page.keyboard.press('Enter');
+  // Votes from the keyboard: Bob votes the other map with Enter, then changes to target with Space;
+  // both pages mark and count his vote before Alice casts the deciding vote (closing the ballot early).
   await b.page.focus(`.ballot-option[data-map="${other.map}"]`);
   await b.page.keyboard.press('Enter');
   await b.page.waitForSelector(`.ballot-option[data-map="${other.map}"][aria-pressed="true"]`, { timeout: 5000 });
   await b.page.focus(`.ballot-option[data-map="${target.map}"]`);
   await b.page.keyboard.press('Space');
-  for (const [c, label] of [[a, 'A'], [b, 'B']]) {
-    await c.page.waitForFunction((map) => /2 votes/.test(document.querySelector(`.ballot-option[data-map="${map}"] .ballot-votes`)?.textContent || ''),
-      target.map, { timeout: 5000 }).catch(() => {});
-    const now = await ballot(c);
-    const mine = now.find((x) => x.map === target.map);
-    check(`${label}'s vote is marked and counted`, mine?.pressed === 'true' && /Your vote · 2 votes/.test(mine.votes)
-      && now.find((x) => x.map === other.map)?.pressed === 'false', now);
-  }
+  await b.page.waitForSelector(`.ballot-option[data-map="${target.map}"][aria-pressed="true"]`, { timeout: 5000 });
+  await a.page.waitForFunction((map) => /1 vote\b/.test(document.querySelector(`.ballot-option[data-map="${map}"] .ballot-votes`)?.textContent || ''),
+    target.map, { timeout: 5000 }).catch(() => {});
+  const nowB = await ballot(b);
+  const mineB = nowB.find((x) => x.map === target.map);
+  check("B's vote is marked and counted", mineB?.pressed === 'true' && /Your vote · 1 vote/.test(mineB.votes)
+    && nowB.find((x) => x.map === other.map)?.pressed === 'false', nowB);
+  const nowA = await ballot(a);
+  const seenA = nowA.find((x) => x.map === target.map);
+  check("A sees B's changed vote counted", seenA?.pressed === 'false' && /1 vote\b/.test(seenA.votes), nowA);
   await a.shot('s8-01-ballot-a', 'acceptance');
 
-  // The server closes the ballot on its deadline; both pages show the winner.
+  // Alice votes target with Enter: all gathering members have voted, so the ballot closes early.
+  await a.page.focus(`.ballot-option[data-map="${target.map}"]`);
+  await a.page.keyboard.press('Enter');
+
+  // The server closes the ballot early once everyone has voted; both pages show the winner.
+  let maxClose = 0;
   for (const [c, label] of [[a, 'A'], [b, 'B']]) {
     s = await c.waitFor((x) => { seen[label].push(x.title); return x.title !== 'Voting for the next map'; }, `${label} after the ballot`, 15000);
     const closedAfter = (Date.now() - openedAt) / 1000;
+    maxClose = Math.max(maxClose, closedAfter);
     check(`${label} sees the winner once the ballot closes`,
       [`Preparing ${target.title}`, `Waiting for ${target.title}`].includes(s.title) || /Starting in/.test(s.title) || s.inGame,
       { title: s.title, banner: s.banner, closedAfter_s: closedAfter });
     check(`${label} keeps places, Host and Ready through the ballot`, JSON.stringify(people(s)) === JSON.stringify(order), { order, now: people(s) });
   }
-  check('the ballot closes after about seven seconds', (Date.now() - openedAt) / 1000 < 15, { seconds: (Date.now() - openedAt) / 1000 });
+  check('the ballot closes early once everyone has voted', maxClose < 6, { seconds: maxClose });
 
   // Entry on the winner: the supervisor's evidence first, then both players in the game.
   const evidence = await waitEvidence((r) => r.state === 'ready' && r.map === target.map && /^[0-9a-f]{16}$/.test(r.selection || '')

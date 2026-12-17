@@ -57,8 +57,10 @@ from dataclasses import dataclass
 from typing import Any, Callable, Sequence
 
 NAME = re.compile(r"^[A-Za-z0-9 _-]{2,20}$")
-COUNTDOWN = 5.0
-BALLOT = 7.0           # the map ballot's fixed length
+COUNTDOWN = 3.0
+BALLOT = 7.0           # the map ballot's maximum length (closes early once decided)
+POLL_ACTIVE = 0.4      # fast check-ins while ballot, preparation, countdown or join line is active
+POLL_IDLE = 2          # steady check-ins while idle
 NO_MAP = "No map is available in this release, so the match can't start."
 DROP_AFTER = 15.0      # no check-in for this long: the tab is gone
 DROP_CONNECTING = 30.0 # starting the engine can block a slow page's check-ins for a while
@@ -468,8 +470,8 @@ class Lobby:
         if self.ballot is not None:
             for token in [t for t in self.ballot.votes if t not in self.members]:
                 del self.ballot.votes[token]   # a departed player's vote no longer counts
-            if now >= self.ballot.ends:
-                self._close_ballot()       # after its original length, whatever else happened
+            if now >= self.ballot.ends or self._ballot_decided():
+                self._close_ballot()       # early once all voted / majority decided, or at deadline
 
         if not self.server_ready() or restarted or intervened or held:
             if expected or lobby_work:
@@ -564,6 +566,23 @@ class Lobby:
         if not isinstance(name, str) or name not in {c["map"] for c in current.candidates}:
             raise LobbyError("unknown_map")
         current.votes[member.token] = name
+
+    def _ballot_decided(self) -> bool:
+        """True once every gathering member has voted, or one candidate has an unbeatable majority."""
+        ballot = self.ballot
+        if ballot is None:
+            return False
+        gathering = {m.token for m in self.members.values() if m.phase == GATHERING}
+        total = len(gathering)
+        if total == 0:
+            return False
+        counts = {c["map"]: 0 for c in ballot.candidates}
+        voted = 0
+        for token, name in ballot.votes.items():
+            if token in gathering and name in counts:
+                counts[name] += 1
+                voted += 1
+        return voted >= total or max(counts.values()) * 2 > total
 
     def _close_ballot(self) -> None:
         """Most votes wins; a tie, no votes included, goes to a random tied candidate."""
@@ -873,7 +892,7 @@ class Lobby:
             "ballot": ballot,
             "notice": (NO_MAP if self.no_map and self.start_signal is not None and self.selection is None
                        and self.ballot is None else self.notice),
-            "poll": 1 if busy else 2,
+            "poll": POLL_ACTIVE if busy else POLL_IDLE,
             "last_match": self.last_match,
         }
         if you is not None:

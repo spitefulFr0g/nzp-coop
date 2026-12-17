@@ -51,6 +51,9 @@ try {
   s = await g.waitFor((x) => /You’ll join when your download finishes/.test(x.panel), 'auto-join panel', 15000);
   check('a Ready player still downloading sees "You’ll join when your download finishes"', s.title === 'Match started' && s.actions.includes('✓ Ready (cancel join)'), s);
   await g.shot('s4-03-autojoin-waiting');
+  // Lift the artificial download throttle once auto-join is confirmed so Gus finishes
+  // downloading and spawns before idle players are downed in round 1.
+  await cdp.send('Network.emulateNetworkConditions', { offline: false, latency: 0, downloadThroughput: -1, uploadThroughput: -1 });
   s = await g.waitFor((x) => /In the game/.test(x.game), 'Gus joins by himself', 180000);
   check('the download finishes and the player joins automatically', true, s.game);
   await c.waitFor((x) => /In the game/.test(x.game), 'Cara in', 60000);
