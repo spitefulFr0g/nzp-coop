@@ -52,6 +52,8 @@ class NginxTests(unittest.TestCase):
         self.assertIn("auth_request /_socket_check;", socket)
         self.assertIn("if ($nzp_player_origin_ok = 0) { return 403; }", socket)
         self.assertIn("proxy_pass http://nzp_game/socket;", socket)
+        self.assertIn("tcp_nodelay on;", socket)
+        self.assertIn("proxy_buffering off;", socket)
         self.assertIn('proxy_set_header Cookie "";', socket)
         self.assertIn('proxy_set_header Authorization "";', socket)
 

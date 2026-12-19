@@ -760,20 +760,27 @@
   function engineLine(text) {
     if (typeof text !== 'string' || me.game.disconnected || me.game.spent) return;
     const line = text.trim();
-    const stats = STATS_LINE.exec(line);
-    if (stats) {
-      const [rounds, kills, downs, revives, points] = stats.slice(1, 6).map(Number);
-      me.game.stats.push({ name: stats[6], rounds, kills, downs, revives, points });
-      return;
+    if (line.startsWith('[STATS')) {
+      const stats = STATS_LINE.exec(line);
+      if (stats) {
+        const [rounds, kills, downs, revives, points] = stats.slice(1, 6).map(Number);
+        me.game.stats.push({ name: stats[6], rounds, kills, downs, revives, points });
+        return;
+      }
+      const statsCount = STATS_COUNT_LINE.exec(line);
+      if (statsCount) { me.game.statsCount = Number(statsCount[1]); return; }
+      if (line.startsWith('[STATS] ')) return;   // a row we can't read (e.g. a long name) is left off; the others stay
     }
-    const statsCount = STATS_COUNT_LINE.exec(line);
-    if (statsCount) { me.game.statsCount = Number(statsCount[1]); return; }
-    if (line.startsWith('[STATS] ')) return;   // a row we can't read (e.g. a long name) is left off; the others stay
-    const over = GAME_OVER_LINE.exec(line);
-    if (over) { gameOver(over[1] === 'Escaped' ? 'escaped' : 'over', Number(over[2])); return; }
-    if (line && !me.game.over) { me.game.stats = []; me.game.statsCount = undefined; }
+    if (line.startsWith('[INFO]: ')) {
+      const over = GAME_OVER_LINE.exec(line);
+      if (over) { gameOver(over[1] === 'Escaped' ? 'escaped' : 'over', Number(over[2])); return; }
+    }
+    if (line && !me.game.over) {
+      if (me.game.stats.length) me.game.stats = [];
+      me.game.statsCount = undefined;
+    }
     if (me.game.over) return;
-    if (/Connected to wss?:/.test(text)) {   // wss:// behind HTTPS, ws:// on a plain-HTTP site
+    if (text.includes('Connected to ws') && /Connected to wss?:/.test(text)) {   // wss:// behind HTTPS, ws:// on a plain-HTTP site
       els.gameStatus.textContent = 'Connected. Loading the map…';
       els.gameStatus.dataset.kind = '';
       if (!me.game.connected) setGameState(me.game.state === 'playing' ? 'playing' : 'connecting', { connected: true });
@@ -838,6 +845,28 @@
     els.back.focus();
   }
 
+  // Ask dual-GPU browsers for the high-performance GPU when FTE creates its
+  // WebGL context (Browser.createContext passes {}), falling back seamlessly if
+  // the browser rejects the hint.
+  const highPerfCanvases = new WeakSet();
+  function preferHighPerformanceWebGL(canvas) {
+    if (!canvas || typeof canvas.getContext !== 'function' || highPerfCanvases.has(canvas)) return;
+    const nativeGetContext = canvas.getContext.bind(canvas);
+    canvas.getContext = function getContext(type, attrs) {
+      if (type === 'webgl2' || type === 'webgl' || type === 'experimental-webgl') {
+        const requested = attrs && typeof attrs === 'object' ? attrs : {};
+        if (!('powerPreference' in requested)) {
+          try {
+            const ctx = nativeGetContext(type, { ...requested, powerPreference: 'high-performance' });
+            if (ctx) return ctx;
+          } catch { /* fall back to engine defaults */ }
+        }
+      }
+      return nativeGetContext(type, attrs);
+    };
+    highPerfCanvases.add(canvas);
+  }
+
   async function startGame(run, release, match) {
     if (me.game.started) return;
     me.game.started = true;
@@ -846,6 +875,9 @@
     me.game.run = run || '';
     me.game.release = release;
     me.game.match = match;
+    clearInterval(countdownTimer);
+    countdownTimer = null;
+    preferHighPerformanceWebGL(els.canvas);
     const releaseId = me.files.releaseId;
     const root = releaseRoot(releaseId);
     document.body.classList.add('in-game');
@@ -974,14 +1006,16 @@
           els.gameStatus.dataset.kind = '';
           setTimeout(leaveToLobby, GAME_OVER_SHOWN);
         }
-        render();
+        if (els.game.hidden !== false) render();
         return;
       }
       leavingOnPurpose = true;
       location.reload();
       return;
     }
-    render();
+    // Skip rebuilding the hidden lobby DOM (.hero / .server-state are display:none)
+    // while the WebGL engine is active on the main thread; leaveToLobby() re-renders.
+    if (els.game.hidden !== false) render();
   }
 
   function statusText(m) {
