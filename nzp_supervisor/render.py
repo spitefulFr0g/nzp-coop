@@ -105,6 +105,8 @@ http {{
             if ($http_upgrade !~* "^websocket$") {{ return 400; }}
             proxy_pass http://nzp_game/socket;
             proxy_http_version 1.1;
+            tcp_nodelay on;
+            proxy_buffering off;
             proxy_set_header Upgrade $http_upgrade;
             proxy_set_header Connection $nzp_connection_upgrade;
             proxy_set_header Sec-WebSocket-Protocol $http_sec_websocket_protocol;

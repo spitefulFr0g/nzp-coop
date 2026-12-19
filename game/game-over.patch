@@ -1,3 +1,36 @@
+diff --git a/source/server/clientfuncs.qc b/source/server/clientfuncs.qc
+index b0e7bcb..d87224d 100644
+--- a/source/server/clientfuncs.qc
++++ b/source/server/clientfuncs.qc
+@@ -87,12 +87,27 @@ void SetUpdate(entity client, float type, float val1, float val2, float val3)
+ 		WriteByte(MSG_MULTICAST, val1);
+ 		WriteByte(MSG_MULTICAST, val2);
+ 		WriteByte(MSG_MULTICAST, val3); // misc flags/vars for later if needed
+-		multicast('0 0 0', MULTICAST_ALL);
++		multicast('0 0 0', MULTICAST_ALL_R);
+ 	}
+ 
+ #endif // FTE
+ }
+ 
++#ifdef FTE
++// Co-op server: sync current rounds_change state reliably to a single newly spawned player.
++void(entity client, float val) SetRoundsChangeOne =
++{
++	WriteByte(MSG_MULTICAST, SVC_CGAMEPACKET);
++	WriteByte(MSG_MULTICAST, EVENT_UPDATE);
++	WriteByte(MSG_MULTICAST, UT_ROUNDS_CHANGE);
++	WriteByte(MSG_MULTICAST, val);
++	WriteByte(MSG_MULTICAST, 0);
++	WriteByte(MSG_MULTICAST, 0);
++	msg_entity = client;
++	multicast('0 0 0', MULTICAST_ONE_R);
++};
++#endif // FTE
++
+ #ifdef FTE
+ void(float mode, entity to) ReportMapMode = {
+ 	WriteByte(MSG_MULTICAST, SVC_CGAMEPACKET);
 diff --git a/source/server/damage.qc b/source/server/damage.qc
 index 97deafb..f5e33c3 100644
 --- a/source/server/damage.qc
@@ -66,18 +99,22 @@ index 97deafb..f5e33c3 100644
  	gameover_watcher.think = EndGame;
  	gameover_watcher.nextthink = time + 4;
 diff --git a/source/server/defs/custom.qc b/source/server/defs/custom.qc
-index 917de95..73c4b47 100644
+index 917de95..57025b4 100644
 --- a/source/server/defs/custom.qc
 +++ b/source/server/defs/custom.qc
-@@ -608,6 +608,8 @@ float barricade_reward_maximum;
+@@ -608,7 +608,12 @@ float barricade_reward_maximum;
  .float barricade_reward;
  
  float rounds;
 +float gameover_escaped; // co-op server: the players reached the map's ending
 +.float rounds_played; // co-op server: rounds this player took part in without bleeding out
  float rounds_change;
++#ifdef FTE
++float last_rounds_change; // co-op server: only broadcast UT_ROUNDS_CHANGE when it changes
++#endif // FTE
  
  //Waypoints
+ void () Waypoint_Logic;
 diff --git a/source/server/entities/func.qc b/source/server/entities/func.qc
 index cc13219..07ff351 100644
 --- a/source/server/entities/func.qc
@@ -90,6 +127,141 @@ index cc13219..07ff351 100644
  		entity players = find(world, classname, "player");
  		while(players != world) {
  			tempe = self;
+diff --git a/source/server/main.qc b/source/server/main.qc
+index c4b4af5..2bfde78 100644
+--- a/source/server/main.qc
++++ b/source/server/main.qc
+@@ -373,6 +373,8 @@ void() worldspawn =
+ 
+ #ifdef FTE
+ 
++	last_rounds_change = -1;
++
+ 	clientstat(STAT_CURRENTMAG, EV_FLOAT, weapons[0].weapon_magazine);
+ 	clientstat(STAT_CURRENTMAG2, EV_FLOAT, weapons[0].weapon_magazine_left);
+ 	clientstat(STAT_POINTS, EV_FLOAT, points);
+@@ -502,6 +504,9 @@ void() SpectatorConnect =
+ {
+ 	bprint(PRINT_HIGH, self.netname);
+ 	bprint(PRINT_HIGH, " has joined the spectators.\n");
++#ifdef FTE
++	SetRoundsChangeOne(self, rounds_change);
++#endif // FTE
+ }
+ 
+ void() RelinkZombies =
+@@ -526,40 +531,41 @@ void() RelinkZombies =
+ 		// do other platforms for render speedups, if a zombie has all of its limbs dont
+ 		// bother drawing them all separately. draw one full mesh instead, then when it
+ 		// has been gibbed, then begin drawing separately -- cypress
++		// Co-op server: only call setmodel() when the target model actually changed
++		// (avoids 4 redundant precache lookups + BSP relinks per zombie on every tick,
++		// and fixes the gibbed branch tautology that always re-applied setmodel()).
+ 		if (ent.larm.deadflag && ent.rarm.deadflag && ent.head.deadflag) {
+-			setmodel(ent.larm, "");
+-			setmodel(ent.rarm, "");
+-			setmodel(ent.head, "");
+-
+-			if (ent.crawling == 1)
+-				setmodel(ent, "models/ai/zcfull.mdl");
+-			else
+-				setmodel(ent, "models/ai/zfull.mdl");
+-		} else if (!(ent.crawling == 1 && ent.model == "models/ai/zbc%.mdl") || !(ent.model == "models/ai/zb%.mdl")) {
+-			if (ent.crawling == 1)
+-				setmodel(ent, "models/ai/zbc%.mdl");
+-			else
+-				setmodel(ent, "models/ai/zb%.mdl");
++			if (ent.larm.modelindex)
++				setmodel(ent.larm, "");
++			if (ent.rarm.modelindex)
++				setmodel(ent.rarm, "");
++			if (ent.head.modelindex)
++				setmodel(ent.head, "");
++
++			string want_full = (ent.crawling == 1) ? "models/ai/zcfull.mdl" : "models/ai/zfull.mdl";
++			if (ent.model != want_full)
++				setmodel(ent, want_full);
++		} else {
++			string want_body = (ent.crawling == 1) ? "models/ai/zbc%.mdl" : "models/ai/zb%.mdl";
++			if (ent.model != want_body)
++				setmodel(ent, want_body);
+ 
+ 			if (ent.larm.deadflag) {
+-				if (ent.crawling == 1)
+-					setmodel(ent.larm, "models/ai/zalc(.mdl");
+-				else
+-					setmodel(ent.larm, "models/ai/zal(.mdl");
++				string want_larm = (ent.crawling == 1) ? "models/ai/zalc(.mdl" : "models/ai/zal(.mdl";
++				if (ent.larm.model != want_larm)
++					setmodel(ent.larm, want_larm);
+ 			}
+ 
+ 			if (ent.rarm.deadflag) {
+-				if (ent.crawling == 1)
+-					setmodel(ent.rarm, "models/ai/zarc(.mdl");
+-				else
+-					setmodel(ent.rarm, "models/ai/zar(.mdl");
++				string want_rarm = (ent.crawling == 1) ? "models/ai/zarc(.mdl" : "models/ai/zar(.mdl";
++				if (ent.rarm.model != want_rarm)
++					setmodel(ent.rarm, want_rarm);
+ 			}
+ 
+ 			if (ent.head.deadflag) {
+-				if (ent.crawling == 1)
+-					setmodel(ent.head, "models/ai/zhc^.mdl");
+-				else
+-					setmodel(ent.head, "models/ai/zh^.mdl");
++				string want_head = (ent.crawling == 1) ? "models/ai/zhc^.mdl" : "models/ai/zh^.mdl";
++				if (ent.head.model != want_head)
++					setmodel(ent.head, want_head);
+ 			}
+ 		}
+ #endif // FTE
+@@ -570,26 +576,25 @@ void() RelinkZombies =
+ 		{
+ 			if(i == 0)
+ 				ent2 = ent.head;
+-			if(i == 1)
++			else if(i == 1)
+ 				ent2 = ent.larm;
+-			if(i == 2)
++			else
+ 				ent2 = ent.rarm;
+ 
+ 
+ 			if (ent2)
+ 			{
+-				//setorigin (ent.head, ent.origin + v_right * ent.head.view_ofs_x + v_forward * ent.head.view_ofs_y + v_up * ent.head.view_ofs_z);
+-				setorigin (ent2, ent.origin);
+-				//fixme, move angles set and frame set to below the continue, we only want to update origin (maybe angles too?)
++				// Co-op server: avoid double BSP area-tree relinks per limb per tick
++				// (setorigin + setsize both relink); update origin and call setsize
++				// once only when origin or hitbox bounds actually changed.
++				float moved = (ent2.origin != ent.origin);
++				if (moved)
++					ent2.origin = ent.origin;
+ 				ent2.angles = ent.angles;
+ 
+ 				if(ent2.deadflag)
+ 					ent2.frame = ent.frame;
+ 
+-				//if(OnlyOrigin)
+-				//	continue;
+-				
+-				
+ 				min = ent2.bbmins + (v_right * ent2.view_ofs_x) + (v_forward * ent2.view_ofs_y) + (v_up * ent2.view_ofs_z);
+ 				max = ent2.bbmaxs + (v_right * ent2.view_ofs_x) + (v_forward * ent2.view_ofs_y) + (v_up * ent2.view_ofs_z);
+ 
+@@ -597,7 +602,8 @@ void() RelinkZombies =
+ 				if(min_y > max_y) { min_y += max_y; max_y = min_y - max_y; min_y -= max_y; }
+ 				if(min_z > max_z) { min_z += max_z; max_z = min_z - max_z; min_z -= max_z; }
+ 
+-				setsize(ent2,min,max);
++				if (moved || ent2.mins != min || ent2.maxs != max)
++					setsize(ent2,min,max);
+ 				
+ 			}
+ 
 diff --git a/source/server/player/last_stand.qc b/source/server/player/last_stand.qc
 index facdc66..b0d26dc 100644
 --- a/source/server/player/last_stand.qc
@@ -112,15 +284,18 @@ index facdc66..b0d26dc 100644
  
      // End the game if no one else is alive.
 diff --git a/source/server/player/player_core.qc b/source/server/player/player_core.qc
-index 4094f68..74d990c 100644
+index 4094f68..e971afd 100644
 --- a/source/server/player/player_core.qc
 +++ b/source/server/player/player_core.qc
-@@ -1185,11 +1185,17 @@ void() PutClientInServer =
+@@ -1185,11 +1185,20 @@ void() PutClientInServer =
  #endif // FTE
  
  	Perk_ResetPerkaColas();
 +
 +#ifdef FTE
++	// Co-op server: sync current round-transition state to newly spawned players
++	// (including late drop-ins) now that Round_Core only broadcasts on state change.
++	SetRoundsChangeOne(self, rounds_change);
 +	// Co-op server: explicit single-line spawn signal so Player 1 does not wait
 +	// on the launcher's 3 s ach.dat fallback timer before releasing the Join Line.
 +	bprint(PRINT_HIGH, sprintf("[INFO]: %s spawned.\n", self.netname));
@@ -134,7 +309,7 @@ index 4094f68..74d990c 100644
  	localcmd("restart\n");
  }
  
-@@ -1241,11 +1247,18 @@ void() ClientDisconnect =
+@@ -1241,11 +1250,18 @@ void() ClientDisconnect =
  	// to prevent issues with a player joining mid-match stuck in spectator
  	// mode, or spawning in at a high round not able to progress.
  	if (player_count == 0) {
@@ -154,7 +329,7 @@ index 4094f68..74d990c 100644
  };
  
 diff --git a/source/server/rounds.qc b/source/server/rounds.qc
-index a60c948..0c61316 100644
+index a60c948..fd5a525 100644
 --- a/source/server/rounds.qc
 +++ b/source/server/rounds.qc
 @@ -144,6 +144,13 @@ void() EndRound =
@@ -171,18 +346,97 @@ index a60c948..0c61316 100644
  	entity who = find(world,classname,"spectator");
  	while(who != world)
  	{
+@@ -157,6 +164,9 @@ void() EndRound =
+ 
+ 	rounds_change = 4;
+ 	SetUpdate(self, UT_ROUNDS_CHANGE, rounds_change, 0, 0);
++#ifdef FTE
++	last_rounds_change = rounds_change;
++#endif // FTE
+ 
+ 	if (map_has_hellhounds && rounds == dogRound) {
+ 		end_round_tune = "sounds/rounds/droundend.wav";
+@@ -243,6 +253,9 @@ void() NewRound =
+ 
+ 		rounds_change = 6;
+ 		SetUpdate(self, UT_ROUNDS_CHANGE, rounds_change, 0, 0);
++#ifdef FTE
++		last_rounds_change = rounds_change;
++#endif // FTE
+ 		blink_return = time + 2;
+ 	}
+ 
+@@ -381,7 +394,16 @@ void() Round_Core =
+ 		EndRound();
+ 	}
+ 
++#ifdef FTE
++	// Co-op server: broadcast UT_ROUNDS_CHANGE reliably only when it changes
++	// instead of spamming every client 67 times per second.
++	if (rounds_change != last_rounds_change) {
++		last_rounds_change = rounds_change;
++		SetUpdate(self, UT_ROUNDS_CHANGE, rounds_change, 0, 0);
++	}
++#else
+ 	SetUpdate(self, UT_ROUNDS_CHANGE, rounds_change, 0, 0);
++#endif // FTE
+ }
+ 
+ void() InitRounds =
+@@ -411,4 +433,7 @@ void() InitRounds =
+ 
+ 	roundinit = 1;
+ 	SetUpdate(self, UT_ROUNDS_CHANGE, rounds_change, 0, 0);
++#ifdef FTE
++	last_rounds_change = rounds_change;
++#endif // FTE
+ }
 diff --git a/source/server/weapons/weapon_core.qc b/source/server/weapons/weapon_core.qc
-index 3033046..48d5fff 100644
+index 3033046..488bed0 100644
 --- a/source/server/weapons/weapon_core.qc
 +++ b/source/server/weapons/weapon_core.qc
-@@ -958,15 +958,15 @@ void (float shotcount, float sprd, float Damage, float side) FireTrace =
+@@ -930,14 +930,22 @@ void (float shotcount, float sprd, float Damage, float side) FireTrace =
+ 	count = 0;
+ 	
+ 	makevectors(self.v_angle);
++	vector base_dir = aim (self, 0) * 2048;
+ 	
+ 	src = self.origin + self.view_ofs;
+ 	
+ 	CL_SendWeaponFire(self, self.weapon);
+ 
++#ifdef FTE
++	// Co-op server: hoist enemy solid-state toggle outside the pellet and
++	// penetration loops so multi-pellet weapons scan edicts once instead of
++	// 2 * shotcount * penetration times per shot.
++	if (shotcount > 0)
++		AI_SetAllEnemiesBBOX();
++#endif // FTE
++
+ 	while (count < shotcount)
+ 	{
+-		dir = aim (self,0);
+ 		r = random() * sprd*10;
+ 		if (random() < 0.5)
+ 			r = r*-1;
+@@ -945,8 +953,7 @@ void (float shotcount, float sprd, float Damage, float side) FireTrace =
+ 		if (random() < 0.5)
+ 			ru = ru*-1;
+ 
+-		dir = dir*2048;
+-		dir = dir + v_right*r + v_up*ru;
++		dir = base_dir + v_right*r + v_up*ru;
+ 		trace_start_org = src;
+ 		trace_ent = self;
+ 		do_break = 0;
+@@ -957,20 +964,30 @@ void (float shotcount, float sprd, float Damage, float side) FireTrace =
+ 
  #ifdef FTE
  
- 			AI_SetAllEnemiesBBOX();
+-			AI_SetAllEnemiesBBOX();
 +			// Co-op server: apply hitscan lag compensation (with sv_antilag "1")
 +			// only on weapon bullet traces, leaving melee/use/door traces untouched.
 +			traceline (trace_start_org, trace_start_org + dir, MOVE_HITMODEL | MOVE_LAGGED, trace_ent);
-+			AI_RevertEnemySolidState();
  
 -#endif // FTE
 +#else
@@ -195,4 +449,34 @@ index 3033046..48d5fff 100644
 -
  #endif // FTE
  
- 			if (trace_fraction != 1.0)
+-			if (trace_fraction != 1.0)
++			if (trace_fraction != 1.0) {
++#ifdef FTE
++				if (trace_ent.takedamage && (trace_ent.classname == "item_radio" || trace_ent.classname == "teddy_spawn" || trace_ent.solid == SOLID_BSP)) {
++					// Preserve exact solid state before th_die()/SUB_UseTargets() callbacks.
++					AI_RevertEnemySolidState();
++					TraceAttack (Damage, dir, trace_endpos, trace_plane_normal, trace_ent, side);
++					AI_SetAllEnemiesBBOX();
++				} else {
++					TraceAttack (Damage, dir, trace_endpos, trace_plane_normal, trace_ent, side);
++				}
++#else
+ 				TraceAttack (Damage, dir, trace_endpos, trace_plane_normal, trace_ent, side);
++#endif // FTE
++			}
+ 			trace_start_org = trace_endpos;
+ 			penetration_times++;
+ 			if (!trace_ent.takedamage)
+@@ -986,6 +1003,12 @@ void (float shotcount, float sprd, float Damage, float side) FireTrace =
+ 
+ 		count++;
+ 	}
++
++#ifdef FTE
++	if (shotcount > 0)
++		AI_RevertEnemySolidState();
++#endif // FTE
++
+ 	if (self.weapon != W_TESLA)
+ 		Parse_Damage();
+ 

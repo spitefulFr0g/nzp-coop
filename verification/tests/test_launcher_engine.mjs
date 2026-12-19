@@ -349,3 +349,129 @@ test('startGame falls back to ftewebgl default loader when WASM pre-compilation 
   assert.ok(p.win.Module, 'engine must still start');
   assert.equal(p.win.Module.instantiateWasm, undefined, 'failed pre-compile must omit instantiateWasm so ftewebgl falls back');
 });
+
+test('in-game lobby polls skip rebuilding hidden lobby DOM and resume rendering after leaveToLobby', async () => {
+  let inGame = true;
+  let pollCount = 0;
+  const p = startEnginePage('Alice', {
+    lobbyAnswer: (_body, done) => {
+      pollCount += 1;
+      return {
+        status: { state: 'ready', release_id: RELEASE, release_tag: '0123456789ab', map: 'ndu', map_title: 'Nacht der Untoten', players: ['Alice'] },
+        map: { name: 'ndu', title: 'Nacht der Untoten', author: 'NZ:P Team', image: false },
+        lobby: {
+          members: [{ name: 'Alice', host: true, you: true, ready: false, files: 'done', progress: 100, phase: inGame ? 'playing' : 'gathering', autojoin: false }],
+          outside: [], match_running: inGame, playing: inGame ? 1 : 0, full: false, max_players: 4,
+          countdown: null, countdown_total: 3, waiting_for_server: false, selection: null, ballot: null,
+          notice: null, poll: 2, last_match: null,
+          you: { name: 'Alice', phase: inGame ? 'playing' : 'gathering', ready: false, autojoin: false, host: true,
+                 go: inGame && done, run: 'run-1', via: 'release', ended: false, release: '1111111111111111', match: '2222222222222222', vote: null },
+        },
+        game_over_ack: true,
+        error: null,
+      };
+    },
+  });
+  await p.settle();
+  p.consoleObj.log('Connected to wss://example.com/socket?r=0123456789ab');
+  p.consoleObj.log('[INFO]: Alice spawned.');
+  await p.settle();
+  assert.equal(p.elements['game-view'].hidden, false, 'game view must be visible while playing');
+
+  let rosterRebuilds = 0;
+  let actionRebuilds = 0;
+  p.elements.roster.replaceChildren = () => { rosterRebuilds += 1; };
+  p.elements.actions.replaceChildren = () => { actionRebuilds += 1; };
+
+  const beforePolls = pollCount;
+  for (let i = 0; i < 4; i += 1) {
+    p.fireTimers(2000);
+    await p.settle();
+  }
+  assert.equal(pollCount, beforePolls + 4, 'polls must still execute while in-game');
+  assert.equal(rosterRebuilds, 0, 'hidden lobby roster must not be rebuilt during in-game polls');
+  assert.equal(actionRebuilds, 0, 'hidden lobby actions must not be rebuilt during in-game polls');
+
+  // After Game Over -> leaveToLobby(), lobby rendering resumes immediately and on subsequent polls.
+  p.consoleObj.log('[STATS] 3 25 0 1 4200 Alice');
+  p.consoleObj.log('[STATS COUNT] 1');
+  p.consoleObj.log('[INFO]: Game over at round 3.');
+  inGame = false;
+  await p.settle();
+  assert.equal(p.reports.at(-1).game_over?.round, 3, 'Game Over stats must still be parsed');
+  assert.equal(p.reports.at(-1).game_over?.stats?.length, 1);
+  p.fireTimers(4000);
+  await p.settle();
+  assert.equal(p.elements['game-view'].hidden, true, 'game view must hide on leaveToLobby');
+  assert.ok(rosterRebuilds >= 1, 'lobby roster must render on leaveToLobby');
+  const afterLeave = rosterRebuilds;
+  p.fireTimers(2000);
+  await p.settle();
+  assert.ok(rosterRebuilds > afterLeave, 'lobby roster must resume rendering on lobby polls');
+});
+
+test('startGame requests high-performance WebGL context with safe fallback', async () => {
+  const nativeCtx = { ok: 'webgl2-hp' };
+  const calls = [];
+  let go = false;
+  let rejectHighPerf = false;
+  let throwHighPerf = false;
+  const p = startEnginePage('Alice', {
+    lobbyAnswer: (_body, done) => ({
+      status: { state: 'ready', release_id: RELEASE, release_tag: '0123456789ab', map: 'ndu', map_title: 'Nacht der Untoten', players: [] },
+      map: { name: 'ndu', title: 'Nacht der Untoten', author: 'NZ:P Team', image: false },
+      lobby: {
+        members: [], outside: [], match_running: go, playing: 0, full: false, max_players: 4,
+        countdown: go ? null : 5, countdown_total: 5, waiting_for_server: false, selection: null, ballot: null,
+        notice: null, poll: 2, last_match: null,
+        you: { name: 'Alice', phase: go ? 'connecting' : 'gathering', ready: true, autojoin: false, host: true,
+               go: go && done, run: 'run-1', via: 'release', ended: false, release: '1111111111111111', match: '2222222222222222', vote: null },
+      },
+      error: null,
+    }),
+  });
+  await p.settle();
+  // Active lobby countdown interval must be cleared when startGame() launches the engine.
+  assert.ok(p.elements['launch-title'].textContent.includes('Starting'), 'countdown should be active before startGame');
+  p.elements['game-canvas'].getContext = function (type, attrs) {
+    calls.push({ type, attrs });
+    if (throwHighPerf && attrs && attrs.powerPreference === 'high-performance') throw new Error('unsupported attr');
+    if (rejectHighPerf && attrs && attrs.powerPreference === 'high-performance') return null;
+    return nativeCtx;
+  };
+  go = true;
+  p.fireTimers(2000);
+  await p.settle();
+  const titleAtLaunch = p.elements['launch-title'].textContent;
+  p.fireTimers(1000);
+  await p.settle();
+  assert.equal(p.elements['launch-title'].textContent, titleAtLaunch, 'countdown interval must not tick after startGame');
+  const canvas = p.win.Module.canvas;
+  const clone = (v) => JSON.parse(JSON.stringify(v));
+  const gl = canvas.getContext('webgl2', { antialias: false, alpha: false });
+  assert.equal(gl, nativeCtx);
+  assert.deepEqual(clone(calls[0]), { type: 'webgl2', attrs: { antialias: false, alpha: false, powerPreference: 'high-performance' } });
+
+  // Caller-provided powerPreference must be preserved untouched.
+  canvas.getContext('webgl2', { powerPreference: 'low-power' });
+  assert.deepEqual(clone(calls[1]), { type: 'webgl2', attrs: { powerPreference: 'low-power' } });
+
+  // Non-WebGL contexts pass through untouched.
+  canvas.getContext('2d', { alpha: true });
+  assert.deepEqual(clone(calls[2]), { type: '2d', attrs: { alpha: true } });
+
+  // If high-performance returns null, it falls back seamlessly to the original attributes.
+  rejectHighPerf = true;
+  const fallback = canvas.getContext('webgl', { antialias: false });
+  assert.equal(fallback, nativeCtx);
+  assert.deepEqual(clone(calls[3]), { type: 'webgl', attrs: { antialias: false, powerPreference: 'high-performance' } });
+  assert.deepEqual(clone(calls[4]), { type: 'webgl', attrs: { antialias: false } });
+
+  // If high-performance throws, it falls back seamlessly to the original attributes.
+  rejectHighPerf = false;
+  throwHighPerf = true;
+  const fallbackThrow = canvas.getContext('webgl2', { antialias: true });
+  assert.equal(fallbackThrow, nativeCtx);
+  assert.deepEqual(clone(calls[5]), { type: 'webgl2', attrs: { antialias: true, powerPreference: 'high-performance' } });
+  assert.deepEqual(clone(calls[6]), { type: 'webgl2', attrs: { antialias: true } });
+});
