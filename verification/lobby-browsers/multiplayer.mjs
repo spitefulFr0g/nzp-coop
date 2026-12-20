@@ -1,6 +1,14 @@
 // Pure judgements for the reusable multiplayer capacity & slot-reuse scenario (s11).
 // No imports, no environment: unit-tested in verification/tests/test_harness_defects.mjs.
 
+export const DEFAULT_MAX_PLAYERS = 8;
+
+export function resolveMaxPlayers(readinessObj, fallback = DEFAULT_MAX_PLAYERS) {
+  const n = Number(readinessObj?.max_players);
+  if (Number.isInteger(n) && n >= 1 && n <= 8) return n;
+  return fallback;
+}
+
 const stripTimestamp = (line) => line.replace(/^\d+(?:\.\d+)? /, '');
 
 export function parseEngineUsers(lines) {
