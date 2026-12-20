@@ -880,25 +880,28 @@ PNG or WebP captures fail-closed:
     browser `<canvas>` (`toDataURL('image/webp', quality)`) and verifies the decoded
     dimensions match the source without modifying the source PNG.
 - **`verification/artifact_receive.py`** (fail-closed):
-  - Live mode (`--thread-id ... --receipts-dir ...`) discovers only the exact read-only
-    `t3_thread_read` tool via stock Hermes registry dispatch
+  - Live mode (`--thread-id ... --receipts-dir ... [--after-position N] [--expected-source S]`)
+    discovers only the exact read-only `t3_thread_read` tool via stock Hermes registry dispatch
     (`tools.mcp.manager.discover_mcp_tools(allowed_mcp_names=[mcp_name])` and
-    `tools.registry.registry.dispatch`), saves raw responses to the private receipts
-    directory (`0700` dir, `0600` files), validates `threadId`/`sourceThreadId`/`runId`/
-    `itemId`/completed `command_execution` exit-0 framing, reassembles strictly contiguous
-    `textOffset`/`nextTextOffset` slices ending with a terminal `null`, and rejects
-    upstream `[Earlier output truncated]` markers even when `textTruncated` is `false`.
-  - Portable mode (`--from-json`) validates the same manifest allowlist, part count,
-    base64 canonical encoding, byte size, SHA-256, PNG/WebP header dimensions (and
-    optional Pillow decode when installed), then writes atomically (`0600`) with path
-    traversal and symlink refusal, leaving no files on failure.
+    `tools.registry.registry.dispatch`), saves exact unmodified raw responses to the private
+    receipts directory (`0700` dir, `0600` files), unwraps stock `{"result": "<json>"}`
+    dispatch envelopes (failing closed on error or unknown wrappers), validates `threadId`/
+    `sourceThreadId`/`runId`/`itemId`/completed `command_execution` exit-0 framing, reassembles
+    strictly contiguous `textOffset`/`nextTextOffset` slices ending with a terminal `null`, and
+    rejects upstream `[Earlier output truncated]` markers even when `textTruncated` is `false`.
+  - Portable mode (`--from-json`) validates the same manifest allowlist, optional pinned
+    `--expected-source`, part count, base64 canonical encoding, byte size, SHA-256, PNG/WebP
+    header dimensions (and optional Pillow decode when installed), then writes atomically
+    (`0600`) with path traversal and symlink refusal, leaving no files on failure.
 - **Measurements:**
   - Manual baseline: `unavailable` (no prior manual transfer receipt in this repository).
   - Automated proof on a 640×400 candidate capture (`s11-01-match-full.png`, 100,195 B,
-    20 parts): export `0.0054 s`, portable JSON receive `0.0076 s`, `t3_thread_read`
-    receive `0.0233 s`. Derived WebP (`quality=0.88`, 640×400, 16,252 B, 4 parts):
-    Playwright canvas derive `0.427 s`, export `0.0069 s`, portable JSON receive
-    `0.0076 s`, `t3_thread_read` receive `0.0148 s`. Source PNG SHA-256 unchanged.
+    20 parts): export `0.0054 s`, portable JSON receive `0.0076 s`, in-process fake
+    `t3_thread_read` replay `0.0233 s`. Derived WebP (`quality=0.88`, 640×400, 16,252 B,
+    4 parts): Playwright canvas derive `0.427 s`, export `0.0069 s`, portable JSON receive
+    `0.0076 s`, in-process fake `t3_thread_read` replay `0.0148 s`. Source PNG SHA-256
+    unchanged. Live remote `t3_thread_read` timings are measured by the local Hermes caller
+    from its private `summary.json` receipts.
   - Unit suite: `python3 -m unittest discover -s verification/tests -t .` covers positive
     and negative fail-closed cases (`verification/tests/test_artifact_transfer.py`) plus
     selector policy regression (`verification/tests/test_lanes.py`).

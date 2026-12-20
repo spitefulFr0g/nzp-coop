@@ -56,6 +56,24 @@ def make_vp8_webp(width: int = 120, height: int = 80) -> bytes:
     return b"RIFF" + struct.pack("<I", 4 + len(chunk)) + b"WEBP" + chunk
 
 
+# Genuinely decodable 12x8 WebP (libwebp VP8X+ICCP+VP8 bitstream) for full decoder tests.
+_VALID_WEBP_12X8_B64 = (
+    "UklGRhYCAABXRUJQVlA4WAoAAAAgAAAACwAABwAASUNDUMgBAAAAAAHIAAAAAAQwAABtbnRyUkdCIFhZWiAH4AABAA"
+    "EAAAAAAABhY3NwAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAQAA9tYAAQAAAADTLQAAAAAAAAAAAAAAAAAAAAAA"
+    "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAlkZXNjAAAA8AAAACRyWFlaAAABFAAAABRnWFlaAAABKA"
+    "AAABRiWFlaAAABPAAAABR3dHB0AAABUAAAABRyVFJDAAABZAAAAChnVFJDAAABZAAAAChiVFJDAAABZAAAAChjcHJ0"
+    "AAABjAAAADxtbHVjAAAAAAAAAAEAAAAMZW5VUwAAAAgAAAAcAHMAUgBHAEJYWVogAAAAAAAAb6IAADj1AAADkFhZWi"
+    "AAAAAAAABimQAAt4UAABjaWFlaIAAAAAAAACSgAAAPhAAAts9YWVogAAAAAAAA9tYAAQAAAADTLXBhcmEAAAAAAAQA"
+    "AAACZmYAAPKnAAANWQAAE9AAAApbAAAAAAAAAABtbHVjAAAAAAAAAAEAAAAMZW5VUwAAACAAAAAcAEcAbwBvAGcAbA"
+    "BlACAASQBuAGMALgAgADIAMAAxADZWUDggKAAAALABAJ0BKgwACAAAwBIljAJ0ugAEMAAA/v5mof5mtjZ5RHrz1MW4"
+    "AAA="
+)
+
+def make_valid_webp_12x8() -> bytes:
+    """Return a genuinely decodable 12x8 WebP image."""
+    return base64.b64decode(_VALID_WEBP_12X8_B64)
+
+
 def _cmd_item(
     *,
     position: int,
@@ -212,7 +230,7 @@ class ReceiverTests(unittest.TestCase):
     def test_portable_json_roundtrip_png_and_webp_with_restrictive_perms(self):
         for fname, content, expected_dims in (
             ("shot.png", make_png(12, 8), (12, 8)),
-            ("shot.webp", make_vp8l_webp(12, 8), (12, 8)),
+            ("shot.webp", make_valid_webp_12x8(), (12, 8)),
         ):
             with tempfile.TemporaryDirectory() as tmp:
                 tmp_path = Path(tmp)
@@ -727,6 +745,213 @@ class ReceiverTests(unittest.TestCase):
                     tool_name="t3_thread_read",
                 )
             self.assertEqual(list(real_target.iterdir()), [])
+
+    def test_pillow_decode_failure_fails_closed_with_no_files_written(self):
+        import sys
+        import types
+        from unittest import mock
+
+        class _FailingImage:
+            format = "WEBP"
+            size = (12, 8)
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_exc):
+                return False
+
+            def load(self):
+                raise OSError("failed to read next frame")
+
+        fake_pil = types.ModuleType("PIL")
+        fake_image = types.ModuleType("PIL.Image")
+        fake_image.open = lambda _bio: _FailingImage()
+        fake_pil.Image = fake_image
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            src = tmp_path / "header_only.webp"
+            src.write_bytes(make_vp8l_webp(12, 8))
+            bpath = tmp_path / "header_only.bundle.json"
+            artifact_export.write_bundle_json(src, bpath, source="cand/header_only.webp")
+            out_dir = tmp_path / "out"
+            with mock.patch.dict(sys.modules, {"PIL": fake_pil, "PIL.Image": fake_image}):
+                with self.assertRaises(artifact_receive.ReceiveError) as ctx:
+                    artifact_receive.receive_from_exported_json(bpath, out_dir)
+            self.assertIn("Pillow decode verification failed", str(ctx.exception))
+            self.assertFalse(out_dir.exists() and list(out_dir.iterdir()))
+
+    def test_hermes_dispatch_string_result_wrapper_unwraps_and_preserves_raw_receipt(self):
+        png = make_png(12, 8)
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            src = tmp_path / "shot.png"
+            src.write_bytes(png)
+            bundle = artifact_export.export_bundle(src, source="cand/shot.png")
+            thread_id = "mcp:launch:hermes-wrap"
+            run_id = "run:wrap:1"
+            items = [
+                _cmd_item(position=165, thread_id=thread_id, run_id=run_id, item_id="m", payload_obj=bundle["manifest"]),
+                _cmd_item(position=166, thread_id=thread_id, run_id=run_id, item_id="p1", payload_obj=bundle["parts"][0]),
+            ]
+            inner_dispatch, _ = _make_fake_t3_dispatcher(thread_id=thread_id, items=items)
+            emitted_raw: list[str] = []
+
+            def wrapped_dispatch(tool: str, args: dict) -> str:
+                inner_json = json.dumps(inner_dispatch(tool, args), separators=(",", ":"))
+                outer = json.dumps({"result": inner_json}, separators=(",", ":"))
+                emitted_raw.append(outer)
+                return outer
+
+            out_dir = tmp_path / "out"
+            receipts_dir = tmp_path / "receipts"
+            res = artifact_receive.receive_from_t3_thread(
+                thread_id=thread_id,
+                out_dir=out_dir,
+                receipts_dir=receipts_dir,
+                dispatch=wrapped_dispatch,
+                tool_name="mcp_example_t3_t3_thread_read",
+                run_id=run_id,
+            )
+            self.assertEqual((out_dir / "shot.png").read_bytes(), png)
+            self.assertEqual(res["read_calls"], 1)
+            raw_receipt = (receipts_dir / "read-0001-page-001.json").read_text(encoding="utf-8")
+            # Raw receipt must be preserved byte-for-byte unmodified!
+            self.assertEqual(raw_receipt, emitted_raw[0])
+
+    def test_hermes_dispatch_rejects_error_and_unknown_wrappers_fail_closed(self):
+        thread_id = "mcp:launch:bad-wrap"
+        bad_payloads = [
+            json.dumps({"error": "upstream denied"}),
+            json.dumps({"result": json.dumps({"thread": {"threadId": thread_id}, "items": [], "hasMore": False}), "extra": 1}),
+            json.dumps({"result": "not-json"}),
+            json.dumps({"result": 12345}),
+            json.dumps({"unexpected": {"thread": {"threadId": thread_id}, "items": [], "hasMore": False}}),
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            for idx, payload in enumerate(bad_payloads):
+                out_dir = tmp_path / f"out_{idx}"
+                with self.assertRaises(artifact_receive.ReceiveError, msg=payload):
+                    artifact_receive.receive_from_t3_thread(
+                        thread_id=thread_id,
+                        out_dir=out_dir,
+                        receipts_dir=tmp_path / f"r_{idx}",
+                        dispatch=lambda _t, _a, p=payload: p,
+                        tool_name="t3_thread_read",
+                    )
+                self.assertFalse(out_dir.exists() and list(out_dir.iterdir()))
+
+    def test_after_position_skips_bootstrap_source_literals_and_validates_bounds(self):
+        png = make_png(12, 8)
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            src = tmp_path / "shot.png"
+            src.write_bytes(png)
+            bundle = artifact_export.export_bundle(src, source="cand/shot.png")
+            thread_id = "mcp:launch:after-pos"
+            run_id = "run:after:1"
+            items = [
+                # Earlier bootstrap command containing literal '"artifact_manifest"' in Python source
+                {
+                    "position": 122,
+                    "sourceThreadId": thread_id,
+                    "itemId": "bootstrap-1",
+                    "runId": run_id,
+                    "type": "command_execution",
+                    "status": "completed",
+                    "text": '$ python3 -c "..."\nCommand exited with code 0.\n\nCommand output:\n{"type":"bootstrap_file","content":"\\"artifact_manifest\\""}\r\n',
+                    "commandOutput": 'Command exited with code 0.\n\nCommand output:\n{"type":"bootstrap_file","content":"\\"artifact_manifest\\""}\r\n',
+                    "textTruncated": False,
+                },
+                _cmd_item(position=165, thread_id=thread_id, run_id=run_id, item_id="m", payload_obj=bundle["manifest"]),
+                _cmd_item(position=166, thread_id=thread_id, run_id=run_id, item_id="p1", payload_obj=bundle["parts"][0]),
+            ]
+            dispatcher, calls = _make_fake_t3_dispatcher(thread_id=thread_id, items=items)
+            out_dir = tmp_path / "out"
+            res = artifact_receive.receive_from_t3_thread(
+                thread_id=thread_id,
+                out_dir=out_dir,
+                receipts_dir=tmp_path / "receipts",
+                dispatch=dispatcher,
+                tool_name="t3_thread_read",
+                run_id=run_id,
+                after_position=164,
+            )
+            self.assertEqual((out_dir / "shot.png").read_bytes(), png)
+            self.assertEqual(calls[0][1]["afterPosition"], 164)
+            self.assertEqual(res["after_position"], 164)
+
+            for bad_pos in (-2, True):
+                with self.assertRaises(artifact_receive.ReceiveError):
+                    artifact_receive.receive_from_t3_thread(
+                        thread_id=thread_id,
+                        out_dir=tmp_path / "bad_out",
+                        receipts_dir=tmp_path / "bad_r",
+                        dispatch=dispatcher,
+                        tool_name="t3_thread_read",
+                        after_position=bad_pos,
+                    )
+
+            # Unfiltered upstream response: receiver itself must skip old positions and reject missing/malformed positions
+            def unfiltered_dispatch(_tool: str, _args: dict) -> dict:
+                return {"thread": {"threadId": thread_id}, "items": items, "nextPosition": 166, "hasMore": False}
+
+            unfilt_out = tmp_path / "unfilt_out"
+            res_unfilt = artifact_receive.receive_from_t3_thread(
+                thread_id=thread_id,
+                out_dir=unfilt_out,
+                receipts_dir=tmp_path / "unfilt_r",
+                dispatch=unfiltered_dispatch,
+                tool_name="t3_thread_read",
+                run_id=run_id,
+                after_position=164,
+            )
+            self.assertEqual((unfilt_out / "shot.png").read_bytes(), png)
+            self.assertEqual(res_unfilt["after_position"], 164)
+
+            for bad_item_pos in (None, "165", True):
+                bad_manifest = dict(items[1])
+                if bad_item_pos is None:
+                    bad_manifest.pop("position", None)
+                else:
+                    bad_manifest["position"] = bad_item_pos
+                bad_out_pos = tmp_path / f"bad_pos_{bad_item_pos}"
+                with self.assertRaises(artifact_receive.ReceiveError):
+                    artifact_receive.receive_from_t3_thread(
+                        thread_id=thread_id,
+                        out_dir=bad_out_pos,
+                        receipts_dir=tmp_path / f"bad_pos_r_{bad_item_pos}",
+                        dispatch=lambda _t, _a, bm=bad_manifest: {
+                            "thread": {"threadId": thread_id},
+                            "items": [bm, items[2]],
+                            "hasMore": False,
+                        },
+                        tool_name="t3_thread_read",
+                        run_id=run_id,
+                        after_position=164,
+                    )
+                self.assertFalse(bad_out_pos.exists() and list(bad_out_pos.iterdir()))
+
+    def test_expected_source_pins_manifest_source_and_fails_closed_on_mismatch(self):
+        png = make_png(12, 8)
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            src = tmp_path / "shot.png"
+            src.write_bytes(png)
+            bpath = tmp_path / "bundle.json"
+            artifact_export.write_bundle_json(src, bpath, source="run-1/shot.png")
+
+            ok_out = tmp_path / "ok_out"
+            res = artifact_receive.receive_from_exported_json(bpath, ok_out, expected_source="run-1/shot.png")
+            self.assertEqual(res["source"], "run-1/shot.png")
+            self.assertEqual((ok_out / "shot.png").read_bytes(), png)
+
+            bad_out = tmp_path / "bad_out"
+            with self.assertRaises(artifact_receive.ReceiveError):
+                artifact_receive.receive_from_exported_json(bpath, bad_out, expected_source="run-2/shot.png")
+            self.assertFalse(bad_out.exists() and list(bad_out.iterdir()))
 
 
 if __name__ == "__main__":

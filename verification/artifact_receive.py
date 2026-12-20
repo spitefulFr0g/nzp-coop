@@ -113,20 +113,53 @@ def _ensure_private_dir(path: Path) -> Path:
 
 
 def _parse_dispatch_result(raw_result: Any) -> tuple[dict, bytes]:
-    """Normalize a Hermes registry dispatch result into (parsed_dict, raw_receipt_bytes)."""
+    """Normalize a Hermes registry dispatch result into (parsed_dict, raw_receipt_bytes).
+
+    Preserves the exact unmodified raw receipt bytes. Supports either a direct
+    `t3_thread_read` envelope (`{"thread": ..., "items": ...}`) or a single stock
+    Hermes wrapper (`{"result": "<json>"}` / `{"result": {...}}`), failing closed
+    on error wrappers or unknown outer structures.
+    """
     if isinstance(raw_result, dict):
         raw_bytes = (json.dumps(raw_result, separators=(",", ":"), sort_keys=True) + "\n").encode("utf-8")
-        return raw_result, raw_bytes
-    if isinstance(raw_result, str):
+        outer = raw_result
+    elif isinstance(raw_result, str):
         raw_bytes = raw_result.encode("utf-8")
         try:
-            parsed = json.loads(raw_result)
+            outer = json.loads(raw_result)
         except json.JSONDecodeError as exc:
             raise ReceiveError(f"t3_thread_read returned invalid JSON: {exc}") from exc
-        if not isinstance(parsed, dict):
+        if not isinstance(outer, dict):
             raise ReceiveError("t3_thread_read response must be a JSON object")
+    else:
+        raise ReceiveError(f"unexpected t3_thread_read response type: {type(raw_result).__name__}")
+
+    if "error" in outer:
+        raise ReceiveError(f"t3_thread_read returned error wrapper: {outer['error']!r}")
+
+    if set(outer.keys()) == {"result"}:
+        inner_raw = outer["result"]
+        if isinstance(inner_raw, str):
+            try:
+                parsed = json.loads(inner_raw)
+            except json.JSONDecodeError as exc:
+                raise ReceiveError(f"t3_thread_read result payload is invalid JSON: {exc}") from exc
+        elif isinstance(inner_raw, dict):
+            parsed = inner_raw
+        else:
+            raise ReceiveError(f"unexpected t3_thread_read result type: {type(inner_raw).__name__}")
+        if not isinstance(parsed, dict):
+            raise ReceiveError("t3_thread_read unwrapped result must be a JSON object")
+        if "error" in parsed:
+            raise ReceiveError(f"t3_thread_read result returned error: {parsed['error']!r}")
+        if "thread" not in parsed or "items" not in parsed:
+            raise ReceiveError("unwrapped t3_thread_read result missing 'thread'/'items'")
         return parsed, raw_bytes
-    raise ReceiveError(f"unexpected t3_thread_read response type: {type(raw_result).__name__}")
+
+    if "thread" in outer and "items" in outer:
+        return outer, raw_bytes
+
+    raise ReceiveError(f"unrecognized t3_thread_read response wrapper keys: {sorted(outer.keys())!r}")
 
 
 def _validate_manifest(manifest: Any, *, max_size: int = DEFAULT_MAX_SIZE, max_parts: int = _DEFAULT_MAX_PARTS) -> dict:
@@ -235,11 +268,21 @@ def assemble_and_write(
     part_objs: list[dict],
     out_dir: Path,
     *,
+    expected_source: str | None = None,
     max_size: int = DEFAULT_MAX_SIZE,
     overwrite: bool = False,
 ) -> dict:
     """Strictly validate manifest + parts, verify image bytes, and write atomically."""
+    if expected_source is not None:
+        try:
+            expected_source = validate_source(expected_source)
+        except ValueError as exc:
+            raise ReceiveError(str(exc)) from exc
     manifest = _validate_manifest(manifest_obj, max_size=max_size)
+    if expected_source is not None and manifest["source"] != expected_source:
+        raise ReceiveError(
+            f"manifest source {manifest['source']!r} != expected_source {expected_source!r}"
+        )
     parts_by_index: dict[int, dict] = {}
     for raw_part in part_objs:
         part = _validate_part(raw_part, manifest)
@@ -309,6 +352,7 @@ def receive_from_exported_json(
     bundle_path: Path,
     out_dir: Path,
     *,
+    expected_source: str | None = None,
     max_size: int = DEFAULT_MAX_SIZE,
     overwrite: bool = False,
 ) -> dict:
@@ -322,7 +366,14 @@ def receive_from_exported_json(
         raise ReceiveError("exported JSON bundle must have exactly keys {'manifest', 'parts'}")
     if not isinstance(bundle["parts"], list):
         raise ReceiveError("exported JSON bundle 'parts' must be a list")
-    result = assemble_and_write(bundle["manifest"], bundle["parts"], out_dir, max_size=max_size, overwrite=overwrite)
+    result = assemble_and_write(
+        bundle["manifest"],
+        bundle["parts"],
+        out_dir,
+        expected_source=expected_source,
+        max_size=max_size,
+        overwrite=overwrite,
+    )
     result["mode"] = "json"
     result["elapsed_s"] = round(time.monotonic() - t0, 4)
     return result
@@ -443,15 +494,24 @@ def receive_from_t3_thread(
     mcp_name: str = "t3-code",
     run_id: str | None = None,
     artifact_name: str | None = None,
+    expected_source: str | None = None,
+    after_position: int = -1,
     max_size: int = DEFAULT_MAX_SIZE,
     overwrite: bool = False,
 ) -> dict:
     """Receive and verify an artifact from a T3 thread using ONLY read-only `t3_thread_read`."""
     if not isinstance(thread_id, str) or not thread_id.strip():
         raise ReceiveError("thread_id must be a non-empty string")
+    if isinstance(after_position, bool) or not isinstance(after_position, int) or after_position < -1:
+        raise ReceiveError(f"after_position must be an integer >= -1, got {after_position!r}")
     if artifact_name is not None:
         try:
             artifact_name = validate_name(artifact_name)
+        except ValueError as exc:
+            raise ReceiveError(str(exc)) from exc
+    if expected_source is not None:
+        try:
+            expected_source = validate_source(expected_source)
         except ValueError as exc:
             raise ReceiveError(str(exc)) from exc
 
@@ -478,7 +538,7 @@ def receive_from_t3_thread(
 
     manifests: list[dict] = []
     parts: list[dict] = []
-    after_pos = -1
+    after_pos = after_position
     seen_item_ids: set[str] = set()
 
     for page_num in range(1, _DEFAULT_MAX_PAGES + 1):
@@ -506,6 +566,15 @@ def receive_from_t3_thread(
             src_thread = item.get("sourceThreadId")
             if src_thread is not None and src_thread != thread_id:
                 raise ReceiveError(f"item sourceThreadId mismatch: {src_thread!r} != {thread_id!r}")
+
+            item_pos = item.get("position")
+            if after_position >= 0:
+                if isinstance(item_pos, bool) or not isinstance(item_pos, int):
+                    raise ReceiveError(
+                        f"item {item_id!r} missing integer position with after_position={after_position}"
+                    )
+                if item_pos <= after_position:
+                    continue
 
             item_run_id = item.get("runId")
             if run_id is not None and item_run_id != run_id:
@@ -601,13 +670,21 @@ def receive_from_t3_thread(
     if len(unique_manifests) != 1:
         raise ReceiveError(f"expected 1 artifact_manifest (use --name to disambiguate), found {len(unique_manifests)}")
 
-    result = assemble_and_write(unique_manifests[0], parts, out_dir, max_size=max_size, overwrite=overwrite)
+    result = assemble_and_write(
+        unique_manifests[0],
+        parts,
+        out_dir,
+        expected_source=expected_source,
+        max_size=max_size,
+        overwrite=overwrite,
+    )
     elapsed_s = round(time.monotonic() - t0, 4)
     result.update(
         {
             "mode": "t3_thread_read",
             "tool_name": resolved_tool,
             "thread_id": thread_id,
+            "after_position": after_position,
             "read_calls": read_calls,
             "raw_bytes": raw_bytes_total,
             "receipts_dir": str(receipts_root),
@@ -629,6 +706,8 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--mcp-name", default="t3-code", help="Allowed MCP server name for Hermes discovery")
     ap.add_argument("--run-id", help="Optional runId filter for t3_thread_read")
     ap.add_argument("--name", help="Optional artifact filename filter")
+    ap.add_argument("--expected-source", help="Optional exact manifest source label to pin")
+    ap.add_argument("--after-position", type=int, default=-1, help="Start t3_thread_read pagination after this position")
     ap.add_argument("--max-size", type=int, default=DEFAULT_MAX_SIZE)
     ap.add_argument("--overwrite", action="store_true")
 
@@ -636,7 +715,11 @@ def main(argv: list[str] | None = None) -> int:
     try:
         if args.from_json:
             res = receive_from_exported_json(
-                args.from_json, args.out_dir, max_size=args.max_size, overwrite=args.overwrite
+                args.from_json,
+                args.out_dir,
+                expected_source=args.expected_source,
+                max_size=args.max_size,
+                overwrite=args.overwrite,
             )
         else:
             if not args.receipts_dir:
@@ -648,6 +731,8 @@ def main(argv: list[str] | None = None) -> int:
                 mcp_name=args.mcp_name,
                 run_id=args.run_id,
                 artifact_name=args.name,
+                expected_source=args.expected_source,
+                after_position=args.after_position,
                 max_size=args.max_size,
                 overwrite=args.overwrite,
             )
