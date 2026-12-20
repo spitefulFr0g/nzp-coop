@@ -981,8 +981,9 @@ by reusing `verification/lanes.py` through `verification/pr_checks.py`:
 ### `gh pr edit` `projectCards` deprecation note
 
 Debian's `gh` 2.46.0 fails on `gh pr edit` with a GraphQL error querying the sunset
-`projectCards` field (GitHub Projects classic sunset; fixed in newer `cli/cli` releases
-`>= v2.82.1`). Without upgrading packages, update PR metadata via the supported REST API:
+`projectCards` field (GitHub Projects classic sunset; fixed by `cli/cli#10942` in
+`cli/cli >= v2.73.0`). Without upgrading packages, update PR metadata via the supported
+REST API:
 
 ```sh
 gh api -X PATCH repos/{owner}/{repo}/pulls/<number> -f title="..." -F body=@path/to/body.md
