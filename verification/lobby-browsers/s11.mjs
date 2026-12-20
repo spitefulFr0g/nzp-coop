@@ -9,7 +9,7 @@
 // Reads the supervisor's published files and the players' own consoles only: no game status queries.
 import fs from 'node:fs';
 import { Client, keepRunningMap, log, readiness, sleep, sockets, waitEmpty, waitForCondition, OUT, t } from './lib.mjs';
-import { parseAmmo, parseEngineUsers, resolveMaxPlayers, verifyActiveRoster, verifyFullRefusal, verifySlotReuse } from './multiplayer.mjs';
+import { clientViewportForCapacity, parseAmmo, parseEngineUsers, resolveMaxPlayers, verifyActiveRoster, verifyFullRefusal, verifySlotReuse } from './multiplayer.mjs';
 
 const results = [];
 const check = (name, ok, detail) => {
@@ -70,8 +70,9 @@ const allNames = [...activeNames, extraName];
 const clients = {};
 let extraToken = null;
 
-for (const name of allNames) {
-  clients[name] = await new Client(name).open();
+for (let i = 0; i < allNames.length; i++) {
+  const name = allNames[i];
+  clients[name] = await new Client(name, clientViewportForCapacity(i, maxPlayers, process.env)).open();
 }
 clients[extraName].page.on('response', async (resp) => {
   if (resp.url().endsWith('/api/lobby') && resp.request().method() === 'POST') {

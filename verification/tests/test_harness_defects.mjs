@@ -4,7 +4,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { deltaSeconds, withinBounds, waitForCondition, clickAndWaitForReload, createCdpThrottle } from '../lobby-browsers/wait.mjs';
-import { parseEngineUsers, resolveMaxPlayers, verifyActiveRoster, verifyFullRefusal, verifySlotReuse } from '../lobby-browsers/multiplayer.mjs';
+import { clientViewportForCapacity, parseEngineUsers, resolveMaxPlayers, verifyActiveRoster, verifyFullRefusal, verifySlotReuse } from '../lobby-browsers/multiplayer.mjs';
 
 test('floating-point boundary tolerance handles IEEE-754 0.1s timestamp subtraction', () => {
   // Raw JS: 172.7 - 168.8 === 3.8999999999999773 (< 3.9)
@@ -174,6 +174,14 @@ test('multiplayer capacity helpers default to 8 players on main and validate 8+1
   assert.equal(resolveMaxPlayers({ max_players: 8 }), 8);
   assert.equal(resolveMaxPlayers({ max_players: 4 }), 4);
   assert.equal(resolveMaxPlayers({ max_players: 2 }), 2);
+
+  // Software-rendered 8-player runs scale secondary viewports to 320x200 unless VW/VH is explicit.
+  assert.deepEqual(clientViewportForCapacity(0, 4, {}), { width: 640, height: 400 });
+  assert.deepEqual(clientViewportForCapacity(3, 4, {}), { width: 640, height: 400 });
+  assert.deepEqual(clientViewportForCapacity(0, 8, {}), { width: 640, height: 400 });
+  assert.deepEqual(clientViewportForCapacity(1, 8, {}), { width: 320, height: 200 });
+  assert.deepEqual(clientViewportForCapacity(8, 8, {}), { width: 320, height: 200 });
+  assert.deepEqual(clientViewportForCapacity(3, 8, { VW: '800', VH: '600' }), { width: 800, height: 600 });
 
   const names8 = ['P1', 'P2', 'P3', 'P4', 'P5', 'P6', 'P7', 'P8'];
   const lines8 = [
