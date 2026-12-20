@@ -7,13 +7,20 @@ gateway that silently rejects every browser.
 from __future__ import annotations
 
 import ipaddress
+import os
 import re
+import tempfile
 import urllib.parse
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Callable, Mapping
 
 MAP_NAME = re.compile(r"^[A-Za-z0-9_-]{1,32}$")
 GAME_PORT = 27500
+DEFAULT_MAX_PLAYERS = 8
+CLASSIC_MAX_PLAYERS = 4
+MAX_PLAYERS = 8
+PLAYER_LIMIT_MODES = (CLASSIC_MAX_PLAYERS, MAX_PLAYERS)
 # The browser engine truncates server addresses at 63 characters, and the
 # launcher connects to <ws|wss>://<host>/socket?r=<12 hex digits>.
 ENGINE_ADDRESS_LIMIT = 63
@@ -186,11 +193,11 @@ def load_config(env: Mapping[str, str], read_file: Callable[[str], str] = _read_
     if "\n" in (env.get("NZP_SERVER_NAME") or "") or not _SERVER_NAME.match(name):
         errors.append("NZP_SERVER_NAME: use 1-40 letters, digits, spaces and . , : ! ? ' ( ) _ + -")
 
-    raw_players = env.get("NZP_MAX_PLAYERS", "") or "4"
+    raw_players = env.get("NZP_MAX_PLAYERS", "") or str(DEFAULT_MAX_PLAYERS)
     max_players = int(raw_players) if raw_players.isdigit() else 0
-    if not 1 <= max_players <= 4:
-        errors.append(f"NZP_MAX_PLAYERS: {raw_players!r} must be 1 to 4")
-        max_players = 4
+    if not 1 <= max_players <= MAX_PLAYERS:
+        errors.append(f"NZP_MAX_PLAYERS: {raw_players!r} must be 1 to {MAX_PLAYERS}")
+        max_players = DEFAULT_MAX_PLAYERS
 
     default_map = env.get("NZP_DEFAULT_MAP", "") or "ndu"
     if not MAP_NAME.match(default_map):
@@ -214,3 +221,44 @@ def load_config(env: Mapping[str, str], read_file: Callable[[str], str] = _read_
         owner_password=owner_password, player_password=player_password,
         verification_fixtures=fixtures,
     )
+
+
+def effective_max_players(saved_limit: int, ceiling: int) -> int:
+    """Effective active player cap: owner's 8 vs classic 4 mode, clamped by NZP_MAX_PLAYERS ceiling."""
+    limit = saved_limit if type(saved_limit) is int and saved_limit in PLAYER_LIMIT_MODES else DEFAULT_MAX_PLAYERS
+    cap = max(1, min(MAX_PLAYERS, ceiling if type(ceiling) is int else DEFAULT_MAX_PLAYERS))
+    return min(limit, cap)
+
+
+def read_player_limit(path: str | Path) -> int:
+    """Persisted owner player-limit mode (8 or classic 4); defaults to 8 when absent or invalid."""
+    try:
+        raw = Path(path).read_text(encoding="ascii")[:32].strip()
+    except (OSError, UnicodeDecodeError):
+        return DEFAULT_MAX_PLAYERS
+    if raw == str(CLASSIC_MAX_PLAYERS):
+        return CLASSIC_MAX_PLAYERS
+    if raw == str(MAX_PLAYERS):
+        return MAX_PLAYERS
+    return DEFAULT_MAX_PLAYERS
+
+
+def write_player_limit(path: str | Path, limit: int, uid: int | None = None, gid: int | None = None) -> None:
+    """Atomically persist the owner player-limit mode (4 or 8) in the data volume."""
+    if type(limit) is not int or limit not in PLAYER_LIMIT_MODES:
+        raise ValueError("player limit must be 4 or 8")
+    target = Path(path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(prefix=".limit-", dir=target.parent)
+    try:
+        with os.fdopen(fd, "w", encoding="ascii") as handle:
+            os.fchmod(handle.fileno(), 0o640)
+            handle.write(f"{limit}\n")
+            handle.flush()
+            os.fsync(handle.fileno())
+            if uid is not None or gid is not None:
+                os.fchown(handle.fileno(), -1 if uid is None else uid, -1 if gid is None else gid)
+        os.replace(tmp, target)
+    except BaseException:
+        Path(tmp).unlink(missing_ok=True)
+        raise

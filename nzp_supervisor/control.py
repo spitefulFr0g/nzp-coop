@@ -1,9 +1,10 @@
 """The supervisor's control socket (replaces polkit + systemctl for the owner panel).
 
 One JSON object per line in each direction, one request per connection.
-Commands: ping, status, start, stop, restart, logs, rotate-password, and
-restart-app (root only, for operators and tests). Only the owner app's user
-and root may connect (checked with SO_PEERCRED as well as file permissions).
+Commands: ping, status, start, stop, restart, logs, rotate-password,
+set-player-limit, and restart-app (root only, for operators and tests). Only
+the owner app's user and root may connect (checked with SO_PEERCRED as well
+as file permissions).
 
 The player app gets its own socket (lobby.sock) served by the same class: its
 peer may use only prepare, the Lobby's request to run a validated catalogue
@@ -23,7 +24,7 @@ from typing import Any, Awaitable, Callable
 MAX_REQUEST = 4096
 READ_TIMEOUT = 5.0
 APPS = frozenset({"auth", "admin"})
-OWNER_COMMANDS = frozenset({"ping", "status", "start", "stop", "restart", "logs", "rotate-password"})
+OWNER_COMMANDS = frozenset({"ping", "status", "start", "stop", "restart", "logs", "rotate-password", "set-player-limit"})
 ROOT_COMMANDS = frozenset({"restart-app"})
 LOBBY_COMMANDS = frozenset({"prepare"})
 MAP_NAME = re.compile(r"[A-Za-z0-9_-]{1,32}")
@@ -135,6 +136,11 @@ class ControlServer:
             if self.rotate is None:
                 return {"ok": False, "error": "unavailable"}
             return await self.rotate()
+        if cmd == "set-player-limit":
+            limit = request.get("limit")
+            if type(limit) is not int or limit not in (4, 8):
+                return {"ok": False, "error": "bad_request"}
+            return await self.game.set_player_limit(limit)
         name = request.get("name")
         if name not in APPS:
             return {"ok": False, "error": "bad_request"}

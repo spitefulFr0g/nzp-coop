@@ -42,7 +42,14 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable
 
-from .config import GAME_PORT, MAP_NAME
+from .config import (
+    DEFAULT_MAX_PLAYERS,
+    GAME_PORT,
+    MAP_NAME,
+    MAX_PLAYERS,
+    PLAYER_LIMIT_MODES,
+    effective_max_players,
+)
 from .readiness import ProbeLimiter, tcp_listening
 
 LOG_LINES = 80
@@ -153,6 +160,7 @@ class _Run:
     run_id: str
     map: str
     title: str
+    max_players: int = DEFAULT_MAX_PLAYERS
     process: asyncio.subprocess.Process | None = None
     outcome: asyncio.Future | None = None
     failure_result: str | None = None
@@ -182,7 +190,12 @@ class GameController:
                  probe: Callable[[str], list[str]], limiter: ProbeLimiter, timing: Timing = Timing(),
                  spawn_options: dict[str, Any] | None = None, clock: Callable[[], float] = time.monotonic,
                  log_sink: Callable[[str], None] | None = None,
-                 tcp_listening: Callable[[], bool] | None = None):
+                 tcp_listening: Callable[[], bool] | None = None,
+                 max_players: int = DEFAULT_MAX_PLAYERS,
+                 max_players_ceiling: int = MAX_PLAYERS,
+                 saved_player_limit: int = DEFAULT_MAX_PLAYERS,
+                 on_before_launch: Callable[[int], None] | None = None,
+                 save_player_limit: Callable[[int], None] | None = None):
         self._argv_for = argv_for
         self._env = dict(env)
         self.paths = paths
@@ -193,6 +206,11 @@ class GameController:
         self._clock = clock
         self._sink = log_sink
         self._tcp_listening = tcp_listening if tcp_listening is not None else (lambda: globals()["tcp_listening"](GAME_PORT))
+        self._max_players_ceiling = max(1, min(MAX_PLAYERS, max_players_ceiling))
+        self._saved_player_limit = saved_player_limit if saved_player_limit in PLAYER_LIMIT_MODES else DEFAULT_MAX_PLAYERS
+        self._target_max_players = max(1, min(self._max_players_ceiling, max_players))
+        self._on_before_launch = on_before_launch
+        self._save_player_limit = save_player_limit
         self._lock = asyncio.Lock()
         self._starts: collections.deque[float] = collections.deque()
         self._logs: collections.deque[str] = collections.deque()
@@ -228,14 +246,32 @@ class GameController:
         while self._starts and now - self._starts[0] >= self.timing.start_window:
             self._starts.popleft()
 
+    def player_limit_info(self) -> dict[str, Any]:
+        running = self._run.max_players if (self._run and self._active in {"activating", "active", "deactivating"}) else None
+        target = self._target_max_players
+        return {
+            "saved_limit": self._saved_player_limit,
+            "ceiling": self._max_players_ceiling,
+            "max_players": running if running is not None else target,
+            "running_max_players": running,
+            "next_max_players": target,
+            "pending": running is not None and running != target,
+            "constrained": self._max_players_ceiling < self._saved_player_limit,
+        }
+
     def status(self) -> dict[str, Any]:
         self._prune_starts()
+        info = self.player_limit_info()
         return {
             "active_state": self._active, "sub_state": self._sub,
             "run_id": self._run.run_id if self._run else None,
             "result": self._result, "exit_status": self._exit_status,
             "map": self._run.map if self._run and self._active in {"activating", "active"} else None,
             "starts_in_window": len(self._starts),
+            "max_players": info["max_players"],
+            "next_max_players": info["next_max_players"],
+            "saved_player_limit": info["saved_limit"],
+            "max_players_ceiling": info["ceiling"],
         }
 
     def logs(self) -> str:
@@ -282,6 +318,11 @@ class GameController:
         if self._prep is not None:
             record["preparation"] = dict(self._prep)
         record["owner"] = dict(self._owner)
+        info = self.player_limit_info()
+        record["max_players"] = info["max_players"]
+        record["next_max_players"] = info["next_max_players"]
+        record["saved_player_limit"] = info["saved_limit"]
+        record["max_players_ceiling"] = info["ceiling"]
         _atomic_json(self.paths.state_dir / "readiness.json", record)
 
     def _set_prep(self, request: _LobbyMap, state: str, reason: str | None = None) -> None:
@@ -312,6 +353,37 @@ class GameController:
     async def publish_initial(self) -> None:
         self._publish()
         self._evidence("stopped", "the game has not been started")
+
+    async def set_player_limit(self, limit: int) -> dict[str, Any]:
+        """Persist the owner's 8 vs classic 4 choice without disrupting a running match."""
+        if type(limit) is not int or limit not in PLAYER_LIMIT_MODES:
+            return {"ok": False, "error": "invalid_limit"}
+        async with self._lock:
+            if self._save_player_limit is not None:
+                try:
+                    await asyncio.to_thread(self._save_player_limit, limit)
+                except (OSError, ValueError):
+                    return {"ok": False, "error": "save_failed"}
+            self._saved_player_limit = limit
+            self._target_max_players = effective_max_players(limit, self._max_players_ceiling)
+            if not self._alive() and self._on_before_launch is not None:
+                try:
+                    self._on_before_launch(self._target_max_players)
+                except OSError:
+                    pass
+            info = self.player_limit_info()
+            if self._record is not None:
+                self._write_record()
+            self._notify()
+            mode_label = "8-player co-op" if limit == MAX_PLAYERS else "classic 4-player"
+            if info["pending"]:
+                self._note(f"player limit saved as {mode_label} (effective {info['next_max_players']}; "
+                           f"running server stays at {info['running_max_players']} until next match or restart)")
+            elif info["running_max_players"] is not None:
+                self._note(f"player limit saved as {mode_label} (effective {info['next_max_players']}; matches running server)")
+            else:
+                self._note(f"player limit saved as {mode_label} (effective {info['next_max_players']}; applies on next Start)")
+            return {"ok": True, **info, "status": self.status()}
 
     # ----- start ------------------------------------------------------------
     async def start(self, wait: bool = False, timeout: float | None = None) -> dict[str, Any]:
@@ -358,9 +430,9 @@ class GameController:
             alive = self._alive()
             if not alive and not self._lobby_down:
                 return {"ok": False, "error": "not_running", "status": self.status()}
-            if alive and run.map == name:
-                # The map is running: bind this run to the selection. Only a probe
-                # of it started from now on publishes it ready for this request.
+            if alive and run.map == name and run.max_players == self._target_max_players:
+                # The map and player limit are already running: bind this run to the selection.
+                # Only a probe of it started from now on publishes it ready for this request.
                 self._pending = None
                 self._lobby = request
                 run.selection, run.attempt = selection, attempt
@@ -408,6 +480,15 @@ class GameController:
                     self._pending = None
                     if not self._alive() and not self._lobby_down and self._sub != "auto-restart":
                         self._set_prep(request, "failed", "not_running")
+                        continue
+                    if self._alive() and self._run is run and run.map == request.map and run.max_players == self._target_max_players:
+                        self._lobby = request
+                        run.selection, run.attempt = request.selection, request.attempt
+                        self._prep_outcome = "reused"
+                        self._set_prep(request, "preparing")
+                        self._notify()
+                        self._wake.set()
+                        self._note(f"Lobby selection reuses running map {request.map} at {run.max_players} players")
                         continue
                     self._prune_starts()
                     if len(self._starts) >= self.timing.start_burst:
@@ -461,7 +542,17 @@ class GameController:
         self._starts.append(self._clock())
         lobby = self._lobby
         name, title = (lobby.map, lobby.title) if lobby else choose_map(self.paths, self._note)
-        run = _Run(run_id=secrets.token_hex(16), map=name, title=title,
+        target_max = self._target_max_players
+        if self._on_before_launch is not None:
+            try:
+                self._on_before_launch(target_max)
+            except OSError as exc:
+                self._note(f"could not render game config: {exc.__class__.__name__}")
+                self._active, self._sub, self._result = "failed", "failed", "resources"
+                self._publish()
+                self._evidence("failed", "the game config could not be written")
+                return "resources"
+        run = _Run(run_id=secrets.token_hex(16), map=name, title=title, max_players=target_max,
                    outcome=asyncio.get_running_loop().create_future(),
                    selection=lobby.selection if lobby else None, attempt=lobby.attempt if lobby else None,
                    prepared=prepared)
@@ -472,7 +563,7 @@ class GameController:
         _atomic_json(self.paths.state_dir / "map.json", {"map": name, "title": title})
         self._publish()
         self._evidence("starting", "waiting for this run's status probe")
-        self._note(f"starting on map {name}")
+        self._note(f"starting on map {name} (max {target_max} players)")
         try:
             run.process = await asyncio.create_subprocess_exec(
                 *self._argv_for(name), env=self._env, stdin=asyncio.subprocess.DEVNULL,
