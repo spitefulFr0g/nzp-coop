@@ -295,6 +295,16 @@ class LobbyRules(unittest.TestCase):
             self.say(cara, "dropin")
         self.assertEqual(caught.exception.code, "match_full")
 
+        self.lobby = Lobby(self.clock, max_players=1)
+        self.tick()
+        solo, other = self.join("Solo"), self.join("Other")
+        self.say(solo, "start"); self.say(solo, "start")
+        self.assertEqual(self.lobby.view(other, self.clock.now)["max_players"], 1)
+        self.assertTrue(self.lobby.view(other, self.clock.now)["full"])
+        with self.assertRaises(LobbyError) as caught:
+            self.say(other, "dropin")
+        self.assertEqual(caught.exception.code, "match_full")
+
     def test_eight_player_lobby_admits_eight_refuses_ninth_and_reopens_on_disconnect(self):
         self.lobby = Lobby(self.clock, max_players=8)
         self.tick()

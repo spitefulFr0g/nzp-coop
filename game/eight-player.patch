@@ -159,25 +159,49 @@ index 57025b4..38683ae 100644
  // GIBBING
  .entity larm;
 diff --git a/source/server/entities/teleporter.qc b/source/server/entities/teleporter.qc
-index 60f626a..eda0c5e 100644
+index 60f626a..635baa4 100644
 --- a/source/server/entities/teleporter.qc
 +++ b/source/server/entities/teleporter.qc
-@@ -59,6 +59,14 @@ vector(float slot) Teleporter_PlayerOffset =
+@@ -59,11 +59,38 @@ vector(float slot) Teleporter_PlayerOffset =
  			return '20 -20 0';
  		case 3:
  			return '-20 -20 0';
 +		case 4:
-+			return '28 0 0';
++			return '56 0 0';
 +		case 5:
-+			return '-28 0 0';
++			return '-56 0 0';
 +		case 6:
-+			return '0 28 0';
++			return '0 56 0';
 +		case 7:
-+			return '0 -28 0';
++			return '0 -56 0';
  	}
  
  	return '0 0 0';
-@@ -91,10 +99,11 @@ void() teleport_entities_back =
+ }
+ 
++vector(vector base, float slot, entity who) Teleporter_ResolveDestination =
++{
++	if (slot < 4)
++		return base + Teleporter_PlayerOffset(slot);
++
++	vector mins = (map_compatibility_mode == MAP_COMPAT_BETA) ? PLAYER_MINS_QUAKE : PLAYER_MINS_STANDING;
++	vector maxs = (map_compatibility_mode == MAP_COMPAT_BETA) ? PLAYER_MAXS_QUAKE : PLAYER_MAXS_STANDING;
++
++	for (float attempt = 0; attempt < 4; attempt++) {
++		float idx = 4 + ((slot - 4 + attempt) % 4);
++		vector candidate = base + Teleporter_PlayerOffset(idx);
++		tracebox(candidate, mins, maxs, candidate, true, who);
++		if (!trace_startsolid)
++			return candidate;
++	}
++
++	return base;
++}
++
+ void() teleporter_cooldown =
+ {
+ 	self.activated = false;
+@@ -91,15 +118,17 @@ void() teleport_entities_back =
      SUB_UseTargets();
      self.iszomb = 0;
  
@@ -191,8 +215,27 @@ index 60f626a..eda0c5e 100644
 +        if (self.entities[i] != world && self.entities[i].classname == "player") {
              player = self.entities[i];
  
- 			destination = en.origin + Teleporter_PlayerOffset(self.iszomb);
-@@ -164,15 +173,15 @@ void() teleport_entities =
+-			destination = en.origin + Teleporter_PlayerOffset(self.iszomb);
++			destination = en.origin;
+ 			if (self.isTimed || en.classname == "func_teleporter_pad")
+ 				destination += '0 0 40';
++			destination = Teleporter_ResolveDestination(destination, self.iszomb, player);
+ 
+ 			// setorigin relinks the player's collision bounds at the spaced position.
+ 			setorigin(player, destination);
+@@ -139,9 +168,10 @@ void(entity who) teleport_entity =
+   
+     SUB_UseTargets ();
+         
+-	destination = who.tele_target.origin + Teleporter_PlayerOffset(self.iszomb);
++	destination = who.tele_target.origin;
+ 	if (self.isTimed || en.classname == "func_teleporter_pad")
+ 		destination += '0 0 40';
++	destination = Teleporter_ResolveDestination(destination, self.iszomb, who);
+ 
+ 	// Apply the final position through setorigin so each player is relinked apart.
+ 	setorigin(who, destination);
+@@ -164,15 +194,15 @@ void() teleport_entities =
      entity people = findradius(self.origin, self.stance);
      float i = 0;
  

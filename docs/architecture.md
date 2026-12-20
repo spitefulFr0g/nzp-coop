@@ -208,11 +208,12 @@ replaces a mismatched one.
 | `/opt/nzp/runtime/nzp/qwprogs.dat` | the modified server game code |
 | `/opt/nzp/{release,manifest}.json` | release id, pins, and size + SHA-256 of every file above |
 | `/opt/nzp/app/` | `web/`, `nzp_supervisor/`, `launcher/` without tests |
-| `/usr/share/doc/nzp-coop/` | `LICENSE`, `NOTICE.md`, `game-over.patch` |
+| `/usr/share/doc/nzp-coop/` | `LICENSE`, `NOTICE.md`, `game-over.patch`, `eight-player.patch` |
 
 The release id names every pinned input, for example
-`webgl-7f04e065-fte-f68a2b5-maps-1a2b3c4d.qc-08751d54.r249529537` (client commit,
-engine source, the community map pk3s' hashes, game code hash, engine release).
+`webgl-7f04e065-fte-f68a2b5-csqc-1f15d830-maps-1a2b3c4d.qc-08751d54.r249529537` (client
+commit, engine source, patched client game code hash, the community map pk3s' hashes,
+server game code hash, engine release).
 
 The co-op map catalogue is every `maps/<name>.bsp` in `game.pk3`, then in each map
 pk3. A name that an earlier pk3 already offers, in any letter case, keeps the earlier
@@ -226,10 +227,12 @@ Eight stages in the `Dockerfile`:
 1. **fetch**: downloads every pinned file and checks size, SHA-256 and, for the GitHub
    files, the git blob SHA-1 and release asset identity.
 2. **gamecode**: as an unprivileged user, installs hash-pinned Python wheels, applies
-   `game/game-over.patch` to the pinned QuakeC source, compiles it, and requires the
-   result to match `patched_qwprogs_sha256`.
+   `game/game-over.patch` and `game/eight-player.patch` to the pinned QuakeC source,
+   compiles server (`qwprogs.dat`) and client (`csprogs.dat`) progs, and requires both
+   outputs to match `patched_qwprogs_sha256` and `patched_csprogs_sha256`.
 3. **shim**: compiles `game/nzp-reuseaddr.c`.
-4. **assemble**: lays out the release and runtime (`build/assemble_image.py`).
+4. **assemble**: lays out the release and runtime (`build/assemble_image.py`),
+   deterministically repacking `nzp/progs.pk3` with the patched `csprogs.dat`.
 5. **base**: Debian trixie-slim pinned by digest, Debian's `nginx`, `python3-flask`,
    `gunicorn` and `tini`, and the four accounts.
 6. **app**: our code without tests.

@@ -3,8 +3,13 @@ from __future__ import annotations
 
 import json
 import re
+import tempfile
 import unittest
+import zipfile
 from pathlib import Path
+from unittest import mock
+
+from build import build_game_code as bgc
 
 ROOT = Path(__file__).resolve().parents[2]
 PATCH = ROOT / "game/game-over.patch"
@@ -95,7 +100,11 @@ class GamePatchTests(unittest.TestCase):
         tp_sec = patch.split("diff --git a/source/server/entities/teleporter.qc b/source/server/entities/teleporter.qc", 1)[1].split("\ndiff --git ", 1)[0]
         self.assertIn("i < 8", tp_sec)
         self.assertIn("case 4:", tp_sec)
+        self.assertIn("'56 0 0'", tp_sec)
         self.assertIn("case 7:", tp_sec)
+        self.assertIn("'0 -56 0'", tp_sec)
+        self.assertIn("Teleporter_ResolveDestination", tp_sec)
+        self.assertIn("trace_startsolid", tp_sec)
 
         hud_sec = patch.split("diff --git a/source/client/hud.qc b/source/client/hud.qc", 1)[1].split("\ndiff --git ", 1)[0]
         self.assertIn("for (int i = 0; i < 8; i = i + 1)", hud_sec)
@@ -108,6 +117,39 @@ class GamePatchTests(unittest.TestCase):
         chat_sec = patch.split("diff --git a/source/client/chat.qc b/source/client/chat.qc", 1)[1].split("\ndiff --git ", 1)[0]
         self.assertIn("case 5:", chat_sec)
         self.assertIn("case 8:", chat_sec)
+
+    def test_build_game_code_verifies_both_hashes_before_writing_and_normalizes_date(self):
+        stock = b"hdr Compiled [2024/01/02] body"
+        built = b"hdr Compiled [2026/12/20] body"
+        self.assertEqual(bgc._apply_stock_date(built, stock), stock)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            pk3 = base / "progs.pk3"
+            with zipfile.ZipFile(pk3, "w") as zf:
+                zf.writestr("qwprogs.dat", b"stock-ssqc")
+                zf.writestr("csprogs.dat", b"stock-csqc")
+            pins = base / "pins.json"
+            pins.write_text(json.dumps({
+                "game_code": {
+                    "patches": [],
+                    "patched_qwprogs_sha256": bgc.sha256(b"built-ssqc"),
+                    "patched_csprogs_sha256": bgc.sha256(b"expected-csqc"),
+                }
+            }))
+            out_srv = base / "out/qwprogs.dat"
+            out_cli = base / "out/csprogs.dat"
+            argv = [
+                "build_game_code.py", "--progs-pk3", str(pk3),
+                "--output", str(out_srv), "--client-output", str(out_cli),
+                "--pins", str(pins), "--cache", str(base / "cache"),
+            ]
+            with mock.patch.object(bgc, "build", return_value=(b"built-ssqc", b"wrong-csqc")), \
+                 mock.patch("sys.argv", argv):
+                with self.assertRaisesRegex(bgc.BuildStop, "patched csprogs.dat"):
+                    bgc.main()
+            self.assertFalse(out_srv.exists(), "qwprogs.dat must not be written if csprogs.dat fails hash check")
+            self.assertFalse(out_cli.exists())
 
 
 if __name__ == "__main__":

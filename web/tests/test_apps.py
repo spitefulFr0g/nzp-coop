@@ -169,6 +169,9 @@ class PlayerAuthTests(unittest.TestCase):
         with mock.patch.dict("os.environ", {}, clear=False) as env:
             env.pop("NZP_MAX_PLAYERS", None)
             self.assertEqual(create_auth_app(base_cfg).config["MAX_PLAYERS"], 4)
+        for fallback in ("", "invalid"):
+            with mock.patch.dict("os.environ", {"NZP_MAX_PLAYERS": fallback}):
+                self.assertEqual(create_auth_app(base_cfg).config["MAX_PLAYERS"], 4)
         with mock.patch.dict("os.environ", {"NZP_MAX_PLAYERS": "8"}):
             app8 = create_auth_app(base_cfg)
             self.assertEqual(app8.config["MAX_PLAYERS"], 8)

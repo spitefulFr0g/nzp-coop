@@ -1,19 +1,21 @@
 #!/usr/bin/env python3
-"""Build our patched NZP server game code (qwprogs.dat) from pinned QuakeC source.
+"""Build our patched NZP server (qwprogs.dat) and client (csprogs.dat) game code from pinned QuakeC source.
 
 Unattended and repeatable; runs in the image's game-code build stage:
   1. fetch nzp-team/quakec at the pinned commit into <cache>/quakec/<commit>
   2. check the pinned compiler's sha256
-  3. rebuild the unpatched server code and compare it with the stock qwprogs.dat
-     from the release's progs.pk3, ignoring the compile date; stop on a mismatch
-  4. stop if our patch (game/*.patch) does not apply cleanly
-  5. build the patched qwprogs.dat, check it against the pinned SHA-256 and
-     write it to --output
+  3. rebuild the unpatched server (and, with --client-output, client) code and
+     compare each with the stock file from the release's progs.pk3, ignoring
+     the compile date; stop on a mismatch
+  4. stop if our patches (game/*.patch) do not apply cleanly
+  5. build the patched qwprogs.dat (and csprogs.dat when --client-output is
+     given), check every output against its pinned SHA-256 before writing
+     anything, and write the outputs read-only
 
 Needs Python with pandas 2.x for NZP's hash-table generator (--python; pandas 3
 silently writes a broken table; see build/requirements-gamecode.txt). Inputs are
-pinned in pins/artifacts.json under "game_code". Only the patch is committed,
-never the compiled file.
+pinned in pins/artifacts.json under "game_code". Only the patches are committed,
+never the compiled files.
 """
 from __future__ import annotations
 
@@ -157,13 +159,14 @@ def main() -> int:
     if expected and sha256(built) != expected:
         raise BuildStop(f"the patched qwprogs.dat is {sha256(built)}, not the pinned {expected}: "
                         "update patched_qwprogs_sha256 only after reviewing the patch change")
-    _write_readonly(args.output, built)
-    summary = {"output": str(args.output), "bytes": len(built), "sha256": sha256(built)}
     if args.client_output and built_client is not None:
         expected_client = pins.get("patched_csprogs_sha256")
         if expected_client and sha256(built_client) != expected_client:
             raise BuildStop(f"the patched csprogs.dat is {sha256(built_client)}, not the pinned {expected_client}: "
                             "update patched_csprogs_sha256 only after reviewing the patch change")
+    _write_readonly(args.output, built)
+    summary = {"output": str(args.output), "bytes": len(built), "sha256": sha256(built)}
+    if args.client_output and built_client is not None:
         _write_readonly(args.client_output, built_client)
         summary["client_output"] = str(args.client_output)
         summary["client_bytes"] = len(built_client)

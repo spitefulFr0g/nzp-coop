@@ -2,7 +2,11 @@
 """Lay out the verified NZP files the way the runtime image uses them.
 
 Inputs: the cache written by build/fetch_artifacts.py and the patched
-qwprogs.dat from build/build_game_code.py. Output (under --root):
+qwprogs.dat (and, with --client-game-code, csprogs.dat) from
+build/build_game_code.py. When --client-game-code is given, nzp/progs.pk3 is
+deterministically repacked with the patched csprogs.dat (dropping stale
+csprogs.lno) so browsers and the server load identical client game code.
+Output (under --root):
 
   opt/nzp/releases/<release id>/client/   browser files served by Nginx (after sign-in),
       nzp/map-<name>.pk3                  the community maps (build/fetch_artifacts.py repacks them)
@@ -118,6 +122,8 @@ def main(argv: list[str] | None = None) -> int:
     client_game_sha = pins["game_code"].get("patched_csprogs_sha256")
     if client_game_sha and not args.client_game_code:
         raise ValueError("pins require --client-game-code (patched_csprogs_sha256 is set)")
+    if args.client_game_code and not client_game_sha:
+        raise ValueError("--client-game-code was given, but pins have no patched_csprogs_sha256")
     maps = built_maps(pins, args.cache)
     rid = release_id(pins, game_sha, maps, client_game_code_sha=client_game_sha if args.client_game_code else None)
     opt = args.root / "opt/nzp"

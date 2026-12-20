@@ -219,6 +219,11 @@ class AssembleTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "client-game-code"):
             ai.main(["--pins", str(pins), "--cache", str(self.cache), "--game-code", str(self.game_code),
                      "--root", str(self.root)])
+        del self.pins["game_code"]["patched_csprogs_sha256"]
+        pins.write_text(json.dumps(self.pins))
+        with self.assertRaisesRegex(ValueError, "patched_csprogs_sha256"):
+            ai.main(["--pins", str(pins), "--cache", str(self.cache), "--game-code", str(self.game_code),
+                     "--client-game-code", str(csqc), "--root", str(self.root)])
 
 
 if __name__ == "__main__":
