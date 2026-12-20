@@ -89,7 +89,7 @@ export function verifyActiveRoster(
 export function verifyFullRefusal({ panel, actions = [], apiStatus, apiError, maxPlayers }) {
   const ratio = `${maxPlayers}/${maxPlayers}`;
   const uiFull = typeof panel === 'string' && /Match full/.test(panel) && panel.includes(ratio);
-  const buttonDisabled = Array.isArray(actions) && actions.some((a) => /Match full/.test(a));
+  const buttonDisabled = Array.isArray(actions) && actions.some((a) => /Match full.*\[disabled\]/.test(a));
   const apiRefused = (apiStatus === 200 || apiStatus === 409) && apiError === 'match_full';
   return {
     ok: uiFull && buttonDisabled && apiRefused,

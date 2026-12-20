@@ -1005,12 +1005,22 @@ defects without changing production or game-balance code:
   - Batch C (`s3`): 8/8 passed (63.82 s)
 - **Repeated flaky-scenario trials (initial failures retained in `verification/out/`):**
   - Initial `s11` development trials (`20261220-011814-52063b`, `20261220-012347-ac8677`,
-    and `20261220-014539-20ce47` for `s11`) exposed host-poll ordering, round-1 sequential
-    probe timing, and FTE's 2 s `sv_zombietime` slot cooldown; all raw failure artifacts
-    are retained without relabeling.
+    `20261220-014539-20ce47`, `20261220-030452-ea36f0`, and `20261220-030739-e8fa16`)
+    exposed host-poll ordering, round-1 sequential probe timing, FTE's 2 s `sv_zombietime`
+    slot cooldown, natural round-1 idle Game Over when `P1`'s weapon probe ran after `P4`
+    spawned, and SwiftShader renderer stall from an unawaited mid-path screenshot on `P5`.
+    All raw failure artifacts are retained without relabeling.
   - Final consecutive passes: `s2` 3/3 (75.9 s, 72.7 s, 72.8 s), `s4` 3/3 (78.1 s, 80.3 s,
-    75.4 s), `s5` 3/3 (123.9 s, 115.3 s, 118.9 s), and final `s11` 3/3 (88.2 s, 89.6 s,
-    76.6 s).
+    75.4 s), `s5` 3/3 (123.9 s, 115.3 s, 118.9 s), and final `s11` 3/3 (75.2 s in
+    `20261220-031114-15dba1`, 78.2 s in `20261220-031240-c436af`, 80.0 s in
+    `20261220-031409-d6009b`).
+- **Independent review findings fixed (RED -> GREEN):**
+  - `multiplayer.mjs`: `buttonDisabled` now requires `[disabled]` alongside `Match full`
+    (negative regression test added in `test_harness_defects.mjs`).
+  - `candidate.py`: `scenario_result` preserves `failed_details`; JS runtime errors
+    classify as `harness`, and ambiguous `scenario error` / `scenario finished` entries
+    classify as `unknown` instead of defaulting to `app` (regression tests added in
+    `test_candidate.py`).
 
 ## Not verified
 

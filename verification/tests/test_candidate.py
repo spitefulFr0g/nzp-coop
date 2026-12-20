@@ -364,6 +364,37 @@ class HarnessReliabilityTests(unittest.TestCase):
         })
         self.assertEqual(unknown_fail["category"], "unknown")
 
+        # Ambiguous scenario error must not default to app; harness TypeError classifies as harness.
+        ambiguous_err = candidate.classify_failure({
+            "ok": False,
+            "steps": [{"step": "s11", "exit": 1}],
+            "scenarios": [{
+                "scenario": "s11",
+                "ok": False,
+                "passed": 1,
+                "total": 2,
+                "failed": ["scenario error"],
+                "failed_details": {"scenario error": "something unexpected happened"},
+            }],
+        })
+        self.assertEqual(ambiguous_err["category"], "unknown")
+        self.assertTrue(any("something unexpected happened" in r for r in ambiguous_err["reasons"]))
+
+        js_harness_err = candidate.classify_failure({
+            "ok": False,
+            "steps": [{"step": "s11", "exit": 1}],
+            "scenarios": [{
+                "scenario": "s11",
+                "ok": False,
+                "passed": 1,
+                "total": 2,
+                "failed": ["scenario error"],
+                "failed_details": {"scenario error": "TypeError: Cannot read properties of undefined"},
+            }],
+        })
+        self.assertEqual(js_harness_err["category"], "harness")
+        self.assertTrue(any("TypeError" in r for r in js_harness_err["reasons"]))
+
     def test_collect_provenance_includes_commit_image_and_browser_pin(self):
         prov = candidate.collect_provenance(ROOT, "nzp-coop:candidate-0123456789ab", "sha256:deadbeef")
         self.assertRegex(prov["git_commit"], r"^[0-9a-f]{40}$")

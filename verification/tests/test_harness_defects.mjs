@@ -132,6 +132,16 @@ test('multiplayer helpers parse engine users and judge full capacity, refusal, a
   });
   assert.equal(refusalOk.ok, true, JSON.stringify(refusalOk.detail));
 
+  const refusalEnabledButton = verifyFullRefusal({
+    panel: 'Match full | Nacht der Untoten · 4/4 playing',
+    actions: ['Match full'],
+    apiStatus: 200,
+    apiError: 'match_full',
+    maxPlayers: 4,
+  });
+  assert.equal(refusalEnabledButton.ok, false, 'an enabled Match full button must not pass refusal judgement');
+  assert.equal(refusalEnabledButton.detail.buttonDisabled, false);
+
   const afterLines = [
     '39.0 [INFO]: P5 spawned.',
     '40.0 userid frags name',

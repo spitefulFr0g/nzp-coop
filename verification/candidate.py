@@ -193,8 +193,11 @@ def scenario_result(out: Path, scenario: str) -> dict:
             isinstance(r, dict) and isinstance(r.get("name"), str) and isinstance(r.get("ok"), bool) for r in results):
         return {**base, "error": "malformed record: expected results [{name, ok}]"}
     failed = [r["name"] for r in results if not r["ok"]]
+    failed_details = {r["name"]: str(r["detail"]) for r in results if not r["ok"] and r.get("detail") not in (None, "")}
     result = {**base, "ok": bool(results) and not failed, "passed": len(results) - len(failed),
               "total": len(results), "failed": failed}
+    if failed_details:
+        result["failed_details"] = failed_details
     if not results:
         result["error"] = "the scenario recorded no checks"
     if isinstance(body.get("elapsed_s"), (int, float)):
@@ -252,6 +255,10 @@ _HARNESS_ERROR_PATTERNS = (
     "recorded no checks",
     "target page, context or browser has been closed",
     "browsertype.launch",
+    "typeerror:",
+    "referenceerror:",
+    "syntaxerror:",
+    "rangeerror:",
 )
 _APP_ERROR_PATTERNS = (
     "an assertion failed; see scenarios.log",
@@ -266,6 +273,7 @@ def classify_failure(summary: dict, *, log_text: str = "") -> dict:
         return {"category": "none", "reasons": []}
     harness_reasons: list[str] = []
     app_reasons: list[str] = []
+    unknown_reasons: list[str] = []
 
     top_error = str(summary.get("error") or "")
     low_error = top_error.lower()
@@ -282,27 +290,34 @@ def classify_failure(summary: dict, *, log_text: str = "") -> dict:
         err = str(scen.get("error") or "")
         low = err.lower()
         failed_checks = [str(f) for f in scen.get("failed") or []]
+        failed_details = scen.get("failed_details") if isinstance(scen.get("failed_details"), dict) else {}
         if err:
             if any(p in low for p in _APP_ERROR_PATTERNS):
                 app_reasons.append(f"{name}: {err}")
             elif any(p in low for p in _HARNESS_ERROR_PATTERNS):
                 harness_reasons.append(f"{name}: {err}")
         for check_name in failed_checks:
+            detail = str(failed_details.get(check_name) or "")
+            label = f"{name}: {check_name}" + (f" ({detail})" if detail else "")
             if check_name in ("scenario error", "scenario finished"):
-                low_log = log_text.lower()
-                if any(p in low_log for p in _HARNESS_ERROR_PATTERNS):
-                    harness_reasons.append(f"{name}: {check_name}")
+                combined = f"{detail}\n{log_text}".lower()
+                if any(p in combined for p in _HARNESS_ERROR_PATTERNS):
+                    harness_reasons.append(label)
+                elif any(p in combined for p in _APP_ERROR_PATTERNS):
+                    app_reasons.append(label)
                 else:
-                    app_reasons.append(f"{name}: {check_name}")
+                    unknown_reasons.append(label)
             else:
-                app_reasons.append(f"{name}: {check_name}")
+                app_reasons.append(label)
 
     if app_reasons:
-        return {"category": "app", "reasons": app_reasons + harness_reasons}
+        return {"category": "app", "reasons": app_reasons + harness_reasons + unknown_reasons}
     if harness_reasons:
-        return {"category": "harness", "reasons": harness_reasons}
+        return {"category": "harness", "reasons": harness_reasons + unknown_reasons}
     lanes_exit = summary.get("lanes_exit")
-    reasons = [f"lanes_exit={lanes_exit}"] if lanes_exit not in (0, None) else []
+    reasons = list(unknown_reasons)
+    if lanes_exit not in (0, None):
+        reasons.append(f"lanes_exit={lanes_exit}")
     if top_error:
         reasons.append(top_error)
     return {"category": "unknown", "reasons": reasons or ["unclassified failure"]}

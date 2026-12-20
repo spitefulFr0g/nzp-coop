@@ -127,12 +127,15 @@ try {
   );
   await clients[activeNames[0]].click('Start now');
 
-  // Wait for all N active clients to spawn into active play.
-  for (const name of activeNames) {
-    await clients[name].waitFor(playing, `${name} playing`, 180000);
-  }
+  // Wait for P1 to spawn first, then verify P1's weapon input immediately while P2..PN load
+  // in the Join line (shaves ~5 s off the critical path before round-1 idle Game Over).
+  await clients[activeNames[0]].waitFor(playing, `${activeNames[0]} playing`, 180000);
+  const [p1FireLines] = await Promise.all([
+    probeClient(clients[activeNames[0]], { fire: true }),
+    Promise.all(activeNames.slice(1).map((name) => clients[name].waitFor(playing, `${name} playing`, 180000))),
+  ]);
 
-  // Run full-capacity UI/API refusal check and engine probes in parallel to finish well before idle Game Over.
+  // Run full-capacity UI/API refusal check and lightweight `users`/`mapname` probes in parallel.
   const departedName = activeNames.at(-1);
   const [fullRefusalCheck, probeEntries] = await Promise.all([
     (async () => {
@@ -165,10 +168,8 @@ try {
       });
     })(),
     Promise.all(activeNames.map(async (name) => {
-      const lines = await probeClient(clients[name], {
-        fire: name === activeNames[0],
-      });
-      return [name, { lines }];
+      const lines = await probeClient(clients[name], { fire: false });
+      return [name, { lines: name === activeNames[0] ? [...p1FireLines, ...lines] : lines }];
     })),
   ]);
 
@@ -178,7 +179,6 @@ try {
     verifyActiveRoster(perClientEvidence, activeNames, expectedMap, {
       inputClients: [activeNames[0]],
     }));
-  const fullShot = clients[extraName].shot('s11-01-match-full', 'acceptance').catch(() => {});
 
   // Vacate the last slot (PN returns to lobby), wait for FTE socket teardown, Lobby slot release,
   // and FTE's sv_zombietime (2 s) slot-free cooldown (verified via P1's engine `users` table),
@@ -249,7 +249,7 @@ try {
     Boolean(readyAfter && readyAfter.player_count === maxPlayers && expectedAfterNames.every((n) => (readyAfter.players || []).includes(n))),
     { player_count: readyAfter?.player_count ?? null, players: readyAfter?.players ?? null });
 
-  await fullShot;
+  await clients[departedName].shot('s11-01-match-full', 'acceptance');
   await clients[extraName].shot('s11-02-slot-reused', 'acceptance');
 } catch (error) {
   check('scenario error', false, String(error.message || error));
