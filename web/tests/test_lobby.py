@@ -2416,12 +2416,15 @@ class LobbyStagedMapEndpoint(MapLobbyFixture, unittest.TestCase):
         evidence.update(max_players=8, next_max_players=8)
         self.readiness.write_text(json.dumps(evidence))
         self.assertEqual(self.say("Alice")["lobby"]["selection"]["state"], "ready")
-        # Owner switches to classic 4 before match starts: no prepare sent while nobody starts yet.
+        # Owner switches to classic 4 before match starts: no prepare sent while nobody starts yet,
+        # and idle browsers stay quiet (no "preparing" banner, steady idle poll interval).
         evidence["next_max_players"] = 4
         self.readiness.write_text(json.dumps(evidence))
         self.clock.now += 2
-        self.say("Alice")
+        idle_view = self.say("Alice")["lobby"]
         self.assertEqual(len(self.requests), 1)
+        self.assertEqual(idle_view["selection"]["state"], "ready")
+        self.assertEqual(idle_view["poll"], 2)
         # Players Ready up: confirmed selection on old capacity is re-prepared under a new attempt.
         self.say("Alice", "ready"); self.say("Bob", "ready")
         self.assertEqual(len(self.requests), 2)
@@ -2430,8 +2433,23 @@ class LobbyStagedMapEndpoint(MapLobbyFixture, unittest.TestCase):
         self.assertNotEqual(second["attempt"], first["attempt"])
         # Countdown waits until new 4-player run confirms.
         self.assertIsNone(self.say("Alice")["lobby"]["countdown"])
+        # If the owner reverses back to 8 and the supervisor reuses the same run, restart_from clears.
+        evidence.update(selection=second["selection"], attempt=second["attempt"], max_players=8, next_max_players=8)
+        self.readiness.write_text(json.dumps(evidence))
+        self.clock.now += 2
+        reused_view = self.say("Alice")["lobby"]
+        self.assertEqual(reused_view["countdown"], COUNTDOWN)
+        self.assertIsNone(self.app.extensions["nzp_lobby"].restart_from)
+        # Switching back to 4 again after unready still re-prepares cleanly to a new 4-player run.
+        self.say("Alice", "unready")
+        evidence["next_max_players"] = 4
+        self.readiness.write_text(json.dumps(evidence))
+        self.clock.now += 2
+        self.say("Alice", "ready")
+        self.assertEqual(len(self.requests), 3)
+        third = self.requests[-1]
         self.invocation = "inv-cap4"
-        self.server("ready", self.invocation, "ndu", second["selection"], second["attempt"])
+        self.server("ready", self.invocation, "ndu", third["selection"], third["attempt"])
         evidence = json.loads(self.readiness.read_text())
         evidence.update(max_players=4, next_max_players=4)
         self.readiness.write_text(json.dumps(evidence))

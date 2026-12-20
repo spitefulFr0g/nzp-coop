@@ -187,6 +187,26 @@ class PlayerAuthTests(unittest.TestCase):
         with mock.patch.dict("os.environ", {"NZP_MAX_PLAYERS": "99"}):
             self.assertEqual(create_auth_app(base_cfg).config["MAX_PLAYERS"], 8)
 
+    def test_read_game_status_reads_readiness_once_when_active(self):
+        Path(self.readiness).write_text(json.dumps({
+            "state": "ready", "invocation_id": "invocation-current", "updated": 1000,
+            "map_loaded": True, "fteqw_upgrade": True, "map": "ndu", "map_title": "Nacht der Untoten",
+            "max_players": 4, "next_max_players": 4,
+        }))
+        opens = 0
+        real_open = open
+
+        def counting_open(path, *args, **kwargs):
+            nonlocal opens
+            if str(path) == self.readiness:
+                opens += 1
+            return real_open(path, *args, **kwargs)
+
+        with mock.patch("builtins.open", side_effect=counting_open):
+            status = read_game_status("r1", self.readiness, lambda: dict(self.properties), max_age=60, now=lambda: 1030)
+        self.assertEqual(opens, 1)
+        self.assertEqual((status["ready"], status["max_players"], status["next_max_players"]), (True, 4, 4))
+
     def test_status_carries_the_release_tag_for_browsers_without_webcrypto(self):
         # crypto.subtle only exists in secure contexts (HTTPS or localhost); a
         # player on http://<LAN address> needs the tag from the server.

@@ -1,5 +1,5 @@
 // Scenario 2: 4 players + a 5th. Start now with a not-Ready player, a 3-player join line,
-// a Drop in queued behind the release, Match full at 4, a closed tab.
+// a Drop in queued behind the release, Match full at 4 (or Drop in at higher cap), a closed tab.
 import { Client, keepRunningMap, log, sleep, readiness, sockets, waitEmpty, OUT, t } from './lib.mjs';
 import fs from 'node:fs';
 

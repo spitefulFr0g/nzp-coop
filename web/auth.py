@@ -142,29 +142,33 @@ def read_game_status(
         "release_tag": release_tag(release_id),
         "reason": "status_unavailable",
     }
-    limits = read_player_limit_state(readiness_file)
-    if limits is not None:
-        base["max_players"] = limits["max_players"]
-        base["next_max_players"] = limits["next_max_players"]
-    if not props:
+
+    def attach_limits(data: Any = None) -> dict[str, Any]:
+        limits = _player_limits_from(data) if data is not None else read_player_limit_state(readiness_file)
+        if limits is not None:
+            base["max_players"] = limits["max_players"]
+            base["next_max_players"] = limits["next_max_players"]
         return base
+
+    if not props:
+        return attach_limits()
     if include_run and invocation:
         base["run"] = hashlib.sha256(invocation.encode("utf-8")).hexdigest()[:12]
     if active == "failed":
         base.update(state="failed", reason="game_failed")
-        return base
+        return attach_limits()
     if active in {"inactive", "deactivating"}:
         base.update(state="stopped" if active == "inactive" else "stopping", reason=None)
-        return base
+        return attach_limits()
     if active == "activating":
         base.update(state="starting", reason=None)
-        return base
+        return attach_limits()
     if active != "active":
         base.update(state="failed", reason="service_not_active")
-        return base
+        return attach_limits()
     if result not in {"", "success"}:
         base.update(state="failed", reason="service_failed")
-        return base
+        return attach_limits()
     try:
         with open(readiness_file, "rb") as evidence_file:
             raw = evidence_file.read(_READINESS_MAX_BYTES + 1)
@@ -174,6 +178,7 @@ def read_game_status(
     except (OSError, ValueError, json.JSONDecodeError):
         base.update(state="starting", reason="readiness_evidence_missing_or_invalid")
         return base
+    attach_limits(evidence)
     if not isinstance(evidence, dict) or evidence.get("invocation_id") != invocation:
         base.update(state="starting", reason="readiness_evidence_stale")
         return base
@@ -229,16 +234,7 @@ def _readiness_entry(readiness_file: str, key: str) -> Any:
         return None
 
 
-def read_player_limit_state(readiness_file: str) -> dict[str, int] | None:
-    """Published player-limit state from readiness.json, whatever state the game is in."""
-    try:
-        with open(readiness_file, "rb") as evidence_file:
-            raw = evidence_file.read(_READINESS_MAX_BYTES + 1)
-        if len(raw) > _READINESS_MAX_BYTES:
-            return None
-        data = json.loads(raw)
-    except (OSError, ValueError):
-        return None
+def _player_limits_from(data: Any) -> dict[str, int] | None:
     if not isinstance(data, dict):
         return None
     max_p = data.get("max_players")
@@ -255,6 +251,19 @@ def read_player_limit_state(readiness_file: str) -> dict[str, int] | None:
     if type(ceiling) is int and 1 <= ceiling <= MAX_PLAYERS:
         result["max_players_ceiling"] = ceiling
     return result
+
+
+def read_player_limit_state(readiness_file: str) -> dict[str, int] | None:
+    """Published player-limit state from readiness.json, whatever state the game is in."""
+    try:
+        with open(readiness_file, "rb") as evidence_file:
+            raw = evidence_file.read(_READINESS_MAX_BYTES + 1)
+        if len(raw) > _READINESS_MAX_BYTES:
+            return None
+        data = json.loads(raw)
+    except (OSError, ValueError):
+        return None
+    return _player_limits_from(data)
 
 
 def read_owner(readiness_file: str) -> dict[str, Any] | None:

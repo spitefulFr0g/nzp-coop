@@ -40,7 +40,7 @@ browser ──► :8080 nginx ─┬─ /auth/login, /auth/logout ────�
 owner   ──► :8081 nginx ─┬─ /login (rate limited), / and /api/* ► admin app (unix socket)
                          ├─ /favicon.ico ── the release's nzportable.ico (no session)
                          └─ /healthz ──────────────────────────► admin app
-admin app ─► /run/nzp/control.sock ─► supervisor (start, stop, restart, logs, rotate-password)
+admin app ─► /run/nzp/control.sock ─► supervisor (start, stop, restart, logs, rotate-password, set-player-limit)
 auth app  ─► /run/nzp/lobby.sock ───► supervisor (prepare: the Lobby's next map, nothing else)
 ```
 
@@ -67,8 +67,8 @@ auth app  ─► /run/nzp/lobby.sock ───► supervisor (prepare: the Lobby
 
 `/run/nzp/control.sock` (root:nzp-admin 0660) takes one JSON request per connection
 (at most 4096 bytes) and checks the caller with `SO_PEERCRED`: root and nzp-admin may
-use `ping`, `status`, `start`, `stop`, `restart`, `logs` and `rotate-password`; only
-root (that is, `docker exec … nzp-ctl`) may use `restart-app`. `nzp-ctl` is the
+use `ping`, `status`, `start`, `stop`, `restart`, `logs`, `rotate-password` and
+`set-player-limit`; only root (that is, `docker exec … nzp-ctl`) may use `restart-app`. `nzp-ctl` is the
 command-line client.
 
 `/run/nzp/lobby.sock` (root:nzp-auth 0660) is the player app's own socket, served the
@@ -84,8 +84,9 @@ left). The Lobby's own count is not proof the server is empty: the supervisor st
 for its own probe, below. The supervisor checks the arguments and the catalogue again,
 then answers at once:
 
-- `reused` when the running game is already on that map: no restart; the next probe of
-  this run (started after the request) publishes it ready for the selection and attempt.
+- `reused` when the running game is already on that map with the saved effective player
+  limit: no restart; the next probe of this run (started after the request) publishes it
+  ready for the selection and attempt.
 - `preparing`: the game is restarted on that map, and the new run's evidence carries the
   selection and attempt. A server that has been ready is restarted only once a probe
   started after the request finds nobody on it; until then the old game keeps running and

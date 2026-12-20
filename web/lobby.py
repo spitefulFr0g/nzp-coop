@@ -213,6 +213,14 @@ class Lobby:
         """The running server has a different player cap than the saved next-match cap."""
         return self.server_ready() and self.next_max_players != self.max_players
 
+    def _confirmed_on_old_capacity(self, chosen: Selection) -> bool:
+        """Selection was already confirmed on the currently running server before a capacity toggle."""
+        return (
+            chosen.owner is not None
+            or (chosen.dispatched and chosen.failure is None
+                and (self.status.get("selection"), self.status.get("attempt")) == (chosen.id, chosen.attempt))
+        )
+
     def selection_confirmed(self) -> bool:
         """The supervisor's current run is ready on the selected map, prepared for this
         exact selection and attempt. Nothing else (a start acknowledgement, the map
@@ -368,6 +376,7 @@ class Lobby:
     def _release(self, now: float) -> None:
         """The countdown ended: Ready players with their files go into the join line."""
         self._cancel_start()
+        self.restart_from = None
         self.selection = None              # used by this Match
         self.owner_map = None
         self.notice = None
@@ -517,8 +526,8 @@ class Lobby:
                 return
         elif not was_ready:
             self.notice = None     # the server is back
-        if expected and run != self.restart_from:
-            self.restart_from = None   # the requested restart is up
+        if expected and (run != self.restart_from or (self.selection is not None and self.selection_confirmed())):
+            self.restart_from = None   # the requested restart is up (or reused on the same run)
         if (self.owner_map is not None and self.selection is None and self.status.get("map") == self.owner_map
                 and "selection" not in self.status):
             # The Owner's newly chosen map is running for the Owner: it is the Lobby's selection.
@@ -543,20 +552,14 @@ class Lobby:
         # If the owner changed the player limit while a selection was already confirmed on
         # the old capacity, re-prepare it under a new attempt once a match is starting.
         if (self.start_signal is not None and self.selection is not None and self.match_over()
-                and self._capacity_pending()):
+                and self._capacity_pending() and self._confirmed_on_old_capacity(self.selection)):
             chosen = self.selection
-            confirmed_on_old = (
-                chosen.owner is not None
-                or (chosen.dispatched and chosen.failure is None
-                    and (self.status.get("selection"), self.status.get("attempt")) == (chosen.id, chosen.attempt))
-            )
-            if confirmed_on_old:
-                chosen.owner = None
-                chosen.attempt = secrets.token_hex(8)
-                chosen.dispatched = False
-                chosen.sent = None
-                chosen.reask_at = None
-                chosen.failure = None
+            chosen.owner = None
+            chosen.attempt = secrets.token_hex(8)
+            chosen.dispatched = False
+            chosen.sent = None
+            chosen.reask_at = None
+            chosen.failure = None
         # A failure the view shows holds the Join line here too, even should that attempt's
         # run turn up ready later: only the Host's retry (a new attempt) clears it.
         confirmed = self.selection_confirmed() and (self.selection is None or self.selection.failure is None)
@@ -891,6 +894,9 @@ class Lobby:
             if self.selection.failure is not None:
                 state, countdown = self.selection.failure, None   # the Join line is held
             elif self.selection_confirmed():
+                state = "ready"
+            elif self._capacity_pending() and self.start_signal is None and self._confirmed_on_old_capacity(self.selection):
+                # Re-preparation waits for a start signal so an idle toggle stays quiet and reversible.
                 state = "ready"
             elif not self.selection.dispatched:
                 state = "staged"           # for the next Match, once this one is over

@@ -1,9 +1,10 @@
 """The supervisor's control socket (replaces polkit + systemctl for the owner panel).
 
 One JSON object per line in each direction, one request per connection.
-Commands: ping, status, start, stop, restart, logs, rotate-password, and
-restart-app (root only, for operators and tests). Only the owner app's user
-and root may connect (checked with SO_PEERCRED as well as file permissions).
+Commands: ping, status, start, stop, restart, logs, rotate-password,
+set-player-limit, and restart-app (root only, for operators and tests). Only
+the owner app's user and root may connect (checked with SO_PEERCRED as well
+as file permissions).
 
 The player app gets its own socket (lobby.sock) served by the same class: its
 peer may use only prepare, the Lobby's request to run a validated catalogue
