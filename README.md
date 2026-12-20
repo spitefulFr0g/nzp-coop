@@ -93,7 +93,7 @@ All options are environment variables. Each `*_PASSWORD` also has a `*_FILE` for
 | `NZP_TRUSTED_PROXIES` | empty | IPs or networks of reverse proxies whose `X-Forwarded-For` header is trusted (for sign-in rate limits and logs). Nginx in the container takes the client address from that header only when the connection comes from one of these; it ignores any incoming `X-Real-IP` and sets its own for the web apps. Empty: the TCP peer is the client. |
 | `NZP_COOKIE_SECURE` | `auto` | `auto` marks session cookies Secure when every configured origin is `https://`; `true`/`false` force it. |
 | `NZP_SERVER_NAME` | `NZP Co-op` | Server name shown in game. |
-| `NZP_MAX_PLAYERS` | `4` | 1–8 active co-op players (default `4`; set `8` to opt in to eight-player co-op). |
+| `NZP_MAX_PLAYERS` | `8` | 1–8 active co-op player ceiling (default `8`). The owner panel includes a persistent **8-player co-op** toggle (on by default; switch off for classic 4-player). Changes apply safely on the next match or next Restart without kicking active players, and never exceed an explicit `NZP_MAX_PLAYERS` limit. |
 | `NZP_DEFAULT_MAP` | `ndu` | Map used until the owner chooses another. |
 | `NZP_AUTOSTART` | `false` | `true` starts the game with the container. By default the game stays stopped until the owner presses Start. |
 | `NZP_PLAYER_PORT`, `NZP_OWNER_PORT` | `8080`, `8081` | Ports inside the container (change the published ports instead, unless you need to). |
@@ -256,7 +256,8 @@ docker compose logs -f                            # everything: supervisor, Ngin
 
 Everything that persists is in the `/data` volume: owner and player password hashes
 and session keys, the plaintext player password (for the owner's Show button), the
-map choice, and the game's home and logs. Back it up while the container is stopped:
+map choice, the owner's player-limit mode (`8` vs classic `4`), and the game's home
+and logs. Back it up while the container is stopped:
 
 ```sh
 docker compose stop

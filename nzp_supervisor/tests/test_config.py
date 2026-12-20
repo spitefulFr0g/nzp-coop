@@ -5,7 +5,14 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from nzp_supervisor.config import ConfigError, load_config
+from nzp_supervisor.config import (
+    ConfigError,
+    DEFAULT_MAX_PLAYERS,
+    effective_max_players,
+    load_config,
+    read_player_limit,
+    write_player_limit,
+)
 
 
 class DefaultsTests(unittest.TestCase):
@@ -16,7 +23,8 @@ class DefaultsTests(unittest.TestCase):
         self.assertEqual((config.player_port, config.owner_port), (8080, 8081))
         self.assertEqual(config.trusted_proxies, ())
         self.assertEqual(config.server_name, "NZP Co-op")
-        self.assertEqual(config.max_players, 4)
+        self.assertEqual(config.max_players, 8)
+        self.assertEqual(DEFAULT_MAX_PLAYERS, 8)
         self.assertEqual(config.default_map, "ndu")
         self.assertFalse(config.autostart)
         # Plain-HTTP origins cannot carry Secure cookies (browsers drop them).
@@ -153,6 +161,43 @@ class PasswordInputTests(unittest.TestCase):
         config = load_config({"NZP_PLAYER_PASSWORD": "friends only 1", "NZP_OWNER_PASSWORD": "correct horse battery"})
         self.assertEqual(config.player_password, "friends only 1")
         self.assertEqual(config.owner_password, "correct horse battery")
+
+
+class PlayerLimitTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.path = Path(self.temp.name) / "limit"
+
+    def tearDown(self):
+        self.temp.cleanup()
+
+    def test_missing_or_corrupt_limit_defaults_to_eight(self):
+        self.assertEqual(read_player_limit(self.path), 8)
+        for raw in ("", "invalid", "6\n", "0\n", "9\n"):
+            self.path.write_text(raw, encoding="ascii")
+            self.assertEqual(read_player_limit(self.path), 8, raw)
+
+    def test_write_and_read_round_trip_and_reject_invalid(self):
+        write_player_limit(self.path, 4)
+        self.assertEqual(self.path.read_text(encoding="ascii"), "4\n")
+        self.assertEqual(read_player_limit(self.path), 4)
+        write_player_limit(self.path, 8)
+        self.assertEqual(self.path.read_text(encoding="ascii"), "8\n")
+        self.assertEqual(read_player_limit(self.path), 8)
+        for bad in (0, 2, 5, 6, 9, True, False, "4"):
+            with self.assertRaises(ValueError, msg=repr(bad)):
+                write_player_limit(self.path, bad)
+
+    def test_effective_max_players_respects_ceiling(self):
+        self.assertEqual(effective_max_players(8, 8), 8)
+        self.assertEqual(effective_max_players(4, 8), 4)
+        self.assertEqual(effective_max_players(8, 6), 6)
+        self.assertEqual(effective_max_players(4, 6), 4)
+        self.assertEqual(effective_max_players(8, 4), 4)
+        self.assertEqual(effective_max_players(4, 4), 4)
+        self.assertEqual(effective_max_players(8, 2), 2)
+        self.assertEqual(effective_max_players(4, 2), 2)
+        self.assertEqual(effective_max_players(8, 1), 1)
 
 
 if __name__ == "__main__":

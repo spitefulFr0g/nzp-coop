@@ -142,6 +142,10 @@ def read_game_status(
         "release_tag": release_tag(release_id),
         "reason": "status_unavailable",
     }
+    limits = read_player_limit_state(readiness_file)
+    if limits is not None:
+        base["max_players"] = limits["max_players"]
+        base["next_max_players"] = limits["next_max_players"]
     if not props:
         return base
     if include_run and invocation:
@@ -223,6 +227,34 @@ def _readiness_entry(readiness_file: str, key: str) -> Any:
         return json.loads(raw).get(key)
     except (OSError, ValueError, AttributeError):
         return None
+
+
+def read_player_limit_state(readiness_file: str) -> dict[str, int] | None:
+    """Published player-limit state from readiness.json, whatever state the game is in."""
+    try:
+        with open(readiness_file, "rb") as evidence_file:
+            raw = evidence_file.read(_READINESS_MAX_BYTES + 1)
+        if len(raw) > _READINESS_MAX_BYTES:
+            return None
+        data = json.loads(raw)
+    except (OSError, ValueError):
+        return None
+    if not isinstance(data, dict):
+        return None
+    max_p = data.get("max_players")
+    next_p = data.get("next_max_players")
+    if type(max_p) is not int or not 1 <= max_p <= MAX_PLAYERS:
+        return None
+    if type(next_p) is not int or not 1 <= next_p <= MAX_PLAYERS:
+        next_p = max_p
+    result: dict[str, int] = {"max_players": max_p, "next_max_players": next_p}
+    saved = data.get("saved_player_limit")
+    if type(saved) is int and saved in (4, 8):
+        result["saved_player_limit"] = saved
+    ceiling = data.get("max_players_ceiling")
+    if type(ceiling) is int and 1 <= ceiling <= MAX_PLAYERS:
+        result["max_players_ceiling"] = ceiling
+    return result
 
 
 def read_owner(readiness_file: str) -> dict[str, Any] | None:

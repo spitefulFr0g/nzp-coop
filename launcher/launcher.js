@@ -244,7 +244,7 @@
   }
 
   function actionError(code) {
-    const cap = view?.lobby?.max_players || 4;
+    const cap = view?.lobby?.max_players || 8;
     const words = {
       match_full: `The match is full (${cap} of ${cap}).`,
       unknown_map: 'That map isn’t in this release.',

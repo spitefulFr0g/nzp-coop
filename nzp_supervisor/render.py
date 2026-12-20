@@ -184,5 +184,6 @@ def render_nginx(config: Config, release_root: str = "/opt/nzp/releases",
     )
 
 
-def render_ftesrv_cfg(config: Config) -> str:
-    return _FTESRV.format(game_port=GAME_PORT, server_name=config.server_name, max_players=config.max_players)
+def render_ftesrv_cfg(config: Config, max_players: int | None = None) -> str:
+    effective = config.max_players if max_players is None else max(1, min(config.max_players, max_players))
+    return _FTESRV.format(game_port=GAME_PORT, server_name=config.server_name, max_players=effective)

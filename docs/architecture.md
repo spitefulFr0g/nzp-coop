@@ -195,6 +195,7 @@ replaces a mismatched one.
 | `player/current/credentials.json` | root:nzp-auth 0640 | player hash and session key |
 | `player/current/password` | root:nzp-admin 0640 | plaintext player password |
 | `map/choice` | nzp-admin | chosen map |
+| `players/limit` | nzp-admin:root 0640 | owner's player-limit mode (`8` or classic `4`) |
 | `secrets/owner-password` | root 0600 | generated owner password (only if none was supplied) |
 | `secrets/player-variable.json` | root 0600 | hash of the last `NZP_PLAYER_PASSWORD` applied |
 | `game/{home,logs,tls}` | nzp-game 0700 | the only places the game can write |
