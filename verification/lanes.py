@@ -78,6 +78,9 @@ RULES: list[tuple[str, list[str], list[str], bool, bool, list[str]]] = [
     ("verification/lanes.py", ["verification"], [], False, False, []),
     ("verification/__init__.py", ["verification"], [], False, False, []),
     ("verification/candidate.py", ["verification"], ["py-compile"], False, False, []),
+    # Private read-only artifact export/receive utilities (non-runtime, excluded from image).
+    ("verification/artifact_export.py", ["verification"], ["py-compile"], False, False, []),
+    ("verification/artifact_receive.py", ["verification"], ["py-compile"], False, False, []),
     # The pinned browser runtime every scenario runs on.
     ("verification/browser-runtime/*", ["verification"], [], False, False, BROWSER),
     ("verification/check_gateway.py", [], ["py-compile"], False, False, ["gateway"]),
@@ -353,7 +356,8 @@ def main(argv: list[str] | None = None) -> int:
             records.append(measure("static:py-compile", ["python3", "-B", "-c",
                                    "import ast,sys\nfor f in sys.argv[1:]: ast.parse(open(f).read(), f)",
                                    "verification/check_gateway.py", "verification/check_owner.py",
-                                   "verification/candidate.py"]))
+                                   "verification/candidate.py", "verification/artifact_export.py",
+                                   "verification/artifact_receive.py"]))
         if "node-check" in sel["static"]:
             for f in sorted((ROOT / "verification/lobby-browsers").glob("*.mjs")):
                 records.append(measure(f"static:node-check:{f.name}", ["node", "--check", str(f.relative_to(ROOT))]))

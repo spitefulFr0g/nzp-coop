@@ -279,7 +279,9 @@ python3 verification/lanes.py summarize fast.json run.json build.json --bytes re
   the other's modules), the image and every integration step; the owner panel only
   `owner` and `screenshots`; one scenario file only that scenario; `lib.mjs` or
   `wait.mjs` the verification suite and all of them; `geometry.mjs` only s5;
-  `candidate.py` the verification suite and a syntax check; the browser runtime pin
+  `candidate.py` the verification suite and a syntax check; `artifact_export.py` and
+  `artifact_receive.py` (non-runtime private artifact transfer utilities, excluded from
+  the image build context) the verification suite and a syntax check; the browser runtime pin
   (`verification/browser-runtime/`) the verification suite and every scenario.
 - A change to `launcher/` should also run the container-free layout check by hand
   (`layout.mjs`, below); no lane runs it.
@@ -857,6 +859,49 @@ its 60 s read timeout. A later build fetched everything in 27 s. Two changes fol
   all (`RUN --network=none`, release API check skipped) verified every client file, all
   five maps and both engine archives from the cache in 8.3 s. `--no-cache` and
   `--no-cache-filter` give the step an empty cache mount, so they always download.
+
+## Private artifact export and receiver
+
+Verification screenshots live under ignored paths (`verification/out/`) and never enter
+Git or the Docker build context (`.dockerignore` allowlist). When a caller has no native
+private read-only binary download handle (only upload-only thread attachments, browser
+inspection tools, and read-only `t3_thread_read`), two non-runtime utilities transfer
+PNG or WebP captures fail-closed:
+
+- **`verification/artifact_export.py`** (read-only on source files):
+  - `manifest` emits one compact JSON object with strict allowlisted keys
+    (`type`, `version`, `name`, `source`, `media_type`, `width`, `height`, `size`,
+    `sha256`, `parts`, `max_part_b64_chars`).
+  - `part --part K` emits one compact JSON object per 1-indexed part, each bounded to at
+    most `6800` base64 characters (`MAX_PART_B64_CHARS = 6800`).
+  - `export-json` writes a portable `{"manifest", "parts"}` JSON bundle (`0600`) for
+    offline tests.
+  - `derive-webp` derives a readable WebP from an existing PNG via the pinned Playwright
+    browser `<canvas>` (`toDataURL('image/webp', quality)`) and verifies the decoded
+    dimensions match the source without modifying the source PNG.
+- **`verification/artifact_receive.py`** (fail-closed):
+  - Live mode (`--thread-id ... --receipts-dir ...`) discovers only the exact read-only
+    `t3_thread_read` tool via stock Hermes registry dispatch
+    (`tools.mcp.manager.discover_mcp_tools(allowed_mcp_names=[mcp_name])` and
+    `tools.registry.registry.dispatch`), saves raw responses to the private receipts
+    directory (`0700` dir, `0600` files), validates `threadId`/`sourceThreadId`/`runId`/
+    `itemId`/completed `command_execution` exit-0 framing, reassembles strictly contiguous
+    `textOffset`/`nextTextOffset` slices ending with a terminal `null`, and rejects
+    upstream `[Earlier output truncated]` markers even when `textTruncated` is `false`.
+  - Portable mode (`--from-json`) validates the same manifest allowlist, part count,
+    base64 canonical encoding, byte size, SHA-256, PNG/WebP header dimensions (and
+    optional Pillow decode when installed), then writes atomically (`0600`) with path
+    traversal and symlink refusal, leaving no files on failure.
+- **Measurements:**
+  - Manual baseline: `unavailable` (no prior manual transfer receipt in this repository).
+  - Automated proof on a 640×400 candidate capture (`s11-01-match-full.png`, 100,195 B,
+    20 parts): export `0.0054 s`, portable JSON receive `0.0076 s`, `t3_thread_read`
+    receive `0.0233 s`. Derived WebP (`quality=0.88`, 640×400, 16,252 B, 4 parts):
+    Playwright canvas derive `0.427 s`, export `0.0069 s`, portable JSON receive
+    `0.0076 s`, `t3_thread_read` receive `0.0148 s`. Source PNG SHA-256 unchanged.
+  - Unit suite: `python3 -m unittest discover -s verification/tests -t .` covers positive
+    and negative fail-closed cases (`verification/tests/test_artifact_transfer.py`) plus
+    selector policy regression (`verification/tests/test_lanes.py`).
 
 ## Not verified
 

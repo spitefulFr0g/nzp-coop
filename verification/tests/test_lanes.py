@@ -118,6 +118,15 @@ class SelectionTests(unittest.TestCase):
         sel = lanes.select(["verification/candidate.py"])
         self.assertEqual((sel["unit"], sel["static"], sel["image"], sel["integration"], sel["unknown"]),
                          (["verification"], ["py-compile"], False, [], []))
+
+    def test_artifact_transfer_utilities_run_verification_unit_and_syntax_checks_only(self):
+        for path in ("verification/artifact_export.py", "verification/artifact_receive.py"):
+            sel = lanes.select([path])
+            self.assertEqual(
+                (sel["unit"], sel["static"], sel["image"], sel["compose"], sel["integration"], sel["unknown"]),
+                (["verification"], ["py-compile"], False, False, [], []),
+                path,
+            )
         sel = lanes.select(["verification/browser-runtime/package-lock.json"])
         self.assertEqual((sel["unit"], sel["image"], sel["integration"], sel["unknown"]),
                          (["verification"], False, ALL_BROWSER, []))
