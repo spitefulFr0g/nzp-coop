@@ -295,6 +295,60 @@ class LobbyRules(unittest.TestCase):
             self.say(cara, "dropin")
         self.assertEqual(caught.exception.code, "match_full")
 
+    def test_eight_player_lobby_admits_eight_refuses_ninth_and_reopens_on_disconnect(self):
+        self.lobby = Lobby(self.clock, max_players=8)
+        self.tick()
+        players = [self.join(f"Player{i}") for i in range(1, 10)]
+        for member in players[:8]:
+            self.say(member, "ready")
+        self.say(players[0], "start")
+        self.say(players[0], "start")
+        self.assertEqual(players[0].phase, "connecting")
+        self.assertEqual([m.phase for m in players[1:8]], ["line"] * 7)
+        view_ninth = self.lobby.view(players[8], self.clock.now)
+        self.assertEqual(view_ninth["max_players"], 8)
+        self.assertTrue(view_ninth["full"])
+        with self.assertRaises(LobbyError) as caught:
+            self.say(players[8], "dropin")
+        self.assertEqual(caught.exception.code, "match_full")
+        # Release all 8 into playing, then disconnect Player8 so Player9 can drop in.
+        for member in players[:8]:
+            self.say(member, state="playing", connected=True)
+            self.tick(1)
+            self.keep_alive(*players)
+        self.assertEqual(self.lobby.view(players[8], self.clock.now)["playing"], 8)
+        self.assertTrue(self.lobby.view(players[8], self.clock.now)["full"])
+        self.say(players[7], fresh=True, state="gathering")
+        self.assertFalse(self.lobby.view(players[8], self.clock.now)["full"])
+        self.say(players[8], "dropin")
+        self.assertEqual(players[8].phase, "connecting")
+
+    def test_eight_player_game_over_stats_card_accepts_all_eight_players(self):
+        self.lobby = Lobby(self.clock, max_players=8)
+        self.tick()
+        players = [self.join(f"P{i}") for i in range(1, 9)]
+        for member in players[1:]:
+            self.say(member, "ready")
+        self.say(players[0], "start")
+        self.say(players[0], "start")
+        for member in players:
+            self.keep_alive(*players)
+            self.wait(CHAIN_GAP + 0.5, *players)
+            if member.phase == "connecting":
+                self.say(member, state="playing", connected=True)
+        self.assertTrue(all(member.phase == "playing" for member in players))
+        stats = [
+            {"name": f"P{i}", "rounds": 3, "kills": 10 + i, "downs": i % 2, "revives": 1, "points": 1000 * i}
+            for i in range(1, 9)
+        ]
+        self.say(players[0], state="playing", connected=True,
+                 game_over={"kind": "over", "round": 3, "stats": stats, "expected": 8})
+        last = self.lobby.view(players[0], self.clock.now)["last_match"]
+        self.assertIsNotNone(last)
+        self.assertEqual(len(last["players"]), 8)
+        self.assertEqual(last["players"][0]["name"], "P8")
+        self.assertEqual(last["players"][-1]["name"], "P1")
+
     def test_drop_in_with_no_release_connects_straight_away(self):
         alice, bob = self.join("Alice"), self.join("Bob")
         self.say(alice, "start"); self.say(alice, "start")

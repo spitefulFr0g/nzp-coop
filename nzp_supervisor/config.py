@@ -188,8 +188,8 @@ def load_config(env: Mapping[str, str], read_file: Callable[[str], str] = _read_
 
     raw_players = env.get("NZP_MAX_PLAYERS", "") or "4"
     max_players = int(raw_players) if raw_players.isdigit() else 0
-    if not 1 <= max_players <= 4:
-        errors.append(f"NZP_MAX_PLAYERS: {raw_players!r} must be 1 to 4")
+    if not 1 <= max_players <= 8:
+        errors.append(f"NZP_MAX_PLAYERS: {raw_players!r} must be 1 to 8")
         max_players = 4
 
     default_map = env.get("NZP_DEFAULT_MAP", "") or "ndu"

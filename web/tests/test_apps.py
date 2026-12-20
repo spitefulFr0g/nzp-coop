@@ -158,6 +158,30 @@ class PlayerAuthTests(unittest.TestCase):
         self.assertTrue(ready["ready"])
         self.assertEqual(ready["release_id"], "release-test")
 
+    def test_max_players_defaults_to_four_and_allows_opt_in_to_eight(self):
+        base_cfg = {
+            "TESTING": True,
+            "SECRET_KEY": "test-auth-secret-maxp",
+            "PLAYER_PASSWORD_HASH": fixture_hash("shared-passphrase"),
+            "PUBLIC_ORIGINS": (PLAYER_ORIGIN,),
+            "GAME_STATE": lambda: dict(self.properties),
+        }
+        with mock.patch.dict("os.environ", {}, clear=False) as env:
+            env.pop("NZP_MAX_PLAYERS", None)
+            self.assertEqual(create_auth_app(base_cfg).config["MAX_PLAYERS"], 4)
+        with mock.patch.dict("os.environ", {"NZP_MAX_PLAYERS": "8"}):
+            app8 = create_auth_app(base_cfg)
+            self.assertEqual(app8.config["MAX_PLAYERS"], 8)
+            client = app8.test_client()
+            with client.session_transaction() as sess:
+                sess["authenticated"] = True
+                sess.permanent = True
+            reply = client.post("/api/lobby", json={"op": "peek"}, headers={"Origin": PLAYER_ORIGIN})
+            self.assertEqual(reply.status_code, 200)
+            self.assertEqual(reply.get_json()["lobby"]["max_players"], 8)
+        with mock.patch.dict("os.environ", {"NZP_MAX_PLAYERS": "99"}):
+            self.assertEqual(create_auth_app(base_cfg).config["MAX_PLAYERS"], 8)
+
     def test_status_carries_the_release_tag_for_browsers_without_webcrypto(self):
         # crypto.subtle only exists in secure contexts (HTTPS or localhost); a
         # player on http://<LAN address> needs the tag from the server.

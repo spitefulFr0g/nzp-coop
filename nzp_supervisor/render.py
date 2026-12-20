@@ -155,6 +155,7 @@ net_enable_rtcbroker "0"
 com_protocolname "NZP-REBOOT-WEB"
 hostname "{server_name}"
 sv_playerslots "{max_players}"
+maxclients "{max_players}"
 // Clients already load release-verified assets over HTTP (?r=<tag>); disable
 // throttled WebSocket re-downloads and tune network pacing and lag compensation.
 allow_download "0"

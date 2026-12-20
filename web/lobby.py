@@ -69,7 +69,8 @@ FIRST_TIMEOUT = 30.0   # first player gave no spawn signal: release the rest any
 START_TIMEOUT = 10.0   # a released browser that never starts its game goes back to gathering
 RESUME_TIMEOUT = 30.0  # allow the spent page to unload and its replacement to start
 STEP_TIMEOUT = 30.0    # a later player never reported "Connected": move on
-MAX_PLAYERS = 4        # the most the game allows; NZP_MAX_PLAYERS (sv_playerslots) may be lower
+DEFAULT_MAX_PLAYERS = 4  # default session size; opt in up to MAX_PLAYERS via NZP_MAX_PLAYERS
+MAX_PLAYERS = 8          # maximum active players supported (sv_playerslots / maxclients)
 MAX_MEMBERS = 16
 LIST_QUIET = 8.0       # after Game Over, ignore server player lists probed earlier than this
 LIST_LEAVE = 2.0       # ... and earlier than this after the last returning page checked back in (fresh)
@@ -151,7 +152,7 @@ class Member:
 
 class Lobby:
     def __init__(self, clock: Callable[[], float] = time.monotonic, wall: Callable[[], float] = time.time,
-                 max_players: int = MAX_PLAYERS, countdown: float = COUNTDOWN, ballot: float = BALLOT,
+                 max_players: int = DEFAULT_MAX_PLAYERS, countdown: float = COUNTDOWN, ballot: float = BALLOT,
                  catalogue: Callable[[], Sequence[dict[str, Any]]] | None = None, rng: Any = None):
         self.clock = clock
         self.countdown = countdown         # COUNTDOWN except under verification fixtures (web/fixtures.py)

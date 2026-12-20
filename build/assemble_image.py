@@ -28,6 +28,7 @@ import json
 import pathlib
 import shutil
 import sys
+import zipfile
 
 
 def digest(path: pathlib.Path) -> str:
@@ -47,10 +48,40 @@ def copy_checked(src: pathlib.Path, dst: pathlib.Path, expected: str) -> dict:
     return {"bytes": dst.stat().st_size, "sha256": actual}
 
 
-def release_id(pins: dict, game_code_sha: str, maps: list[dict] = ()) -> str:
+def repack_progs_pk3(src: pathlib.Path, expected_stock: str, csprogs: pathlib.Path,
+                     expected_csprogs: str, dst: pathlib.Path) -> dict:
+    """Deterministically replace csprogs.dat inside progs.pk3 and drop stale csprogs.lno."""
+    actual_stock = digest(src)
+    if actual_stock != expected_stock:
+        raise ValueError(f"{src.name}: SHA-256 {actual_stock} is not the pinned {expected_stock}")
+    actual_csprogs = digest(csprogs)
+    if actual_csprogs != expected_csprogs:
+        raise ValueError(f"{csprogs.name}: SHA-256 {actual_csprogs} is not the pinned {expected_csprogs}")
+    patched_bytes = csprogs.read_bytes()
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    with zipfile.ZipFile(src, "r") as zin:
+        members: dict[str, bytes] = {}
+        for info in zin.infolist():
+            if info.is_dir() or info.filename == "csprogs.lno":
+                continue
+            members[info.filename] = patched_bytes if info.filename == "csprogs.dat" else zin.read(info.filename)
+        members["csprogs.dat"] = patched_bytes
+    with zipfile.ZipFile(dst, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=9) as zout:
+        for name in sorted(members):
+            zi = zipfile.ZipInfo(name, date_time=(2020, 1, 1, 0, 0, 0))
+            zi.compress_type = zipfile.ZIP_DEFLATED
+            zi.external_attr = 0o644 << 16
+            zout.writestr(zi, members[name])
+    return {"bytes": dst.stat().st_size, "sha256": digest(dst)}
+
+
+def release_id(pins: dict, game_code_sha: str, maps: list[dict] = (),
+               client_game_code_sha: str | None = None) -> str:
     """<client id>.qc-<game code>.r<engine release>. The launcher caches downloads under the
-    client id, so the map pk3s' own hashes are part of it: a changed map is downloaded again."""
+    client id, so patched client code and map pk3s' own hashes are part of it."""
     client = f"webgl-{pins['client']['commit'][:8]}-fte-{pins['engine']['source_reference'][:7]}"
+    if client_game_code_sha:
+        client += f"-csqc-{client_game_code_sha[:8]}"
     if maps:
         tag = hashlib.sha256(json.dumps([[m["name"], m["sha256"]] for m in maps]).encode()).hexdigest()[:8]
         client += f"-maps-{tag}"
@@ -79,12 +110,16 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--pins", type=pathlib.Path, required=True)
     ap.add_argument("--cache", type=pathlib.Path, required=True)
     ap.add_argument("--game-code", type=pathlib.Path, required=True)
+    ap.add_argument("--client-game-code", type=pathlib.Path, default=None)
     ap.add_argument("--root", type=pathlib.Path, required=True)
     args = ap.parse_args(argv)
     pins = json.loads(args.pins.read_text())
     game_sha = pins["game_code"]["patched_qwprogs_sha256"]
+    client_game_sha = pins["game_code"].get("patched_csprogs_sha256")
+    if client_game_sha and not args.client_game_code:
+        raise ValueError("pins require --client-game-code (patched_csprogs_sha256 is set)")
     maps = built_maps(pins, args.cache)
-    rid = release_id(pins, game_sha, maps)
+    rid = release_id(pins, game_sha, maps, client_game_code_sha=client_game_sha if args.client_game_code else None)
     opt = args.root / "opt/nzp"
     client_dir = opt / "releases" / rid / "client"
     runtime = opt / "runtime"
@@ -94,7 +129,12 @@ def main(argv: list[str] | None = None) -> int:
     for item in pins["client"]["files"]:
         rel = pathlib.PurePosixPath(item["path"])
         dst = client_dir.joinpath(*rel.parts)
-        files[f"releases/{rid}/client/{rel}"] = copy_checked(source.joinpath(*rel.parts), dst, item["sha256"])
+        if item["path"] == "nzp/progs.pk3" and args.client_game_code:
+            files[f"releases/{rid}/client/{rel}"] = repack_progs_pk3(
+                source.joinpath(*rel.parts), item["sha256"], args.client_game_code, client_game_sha, dst,
+            )
+        else:
+            files[f"releases/{rid}/client/{rel}"] = copy_checked(source.joinpath(*rel.parts), dst, item["sha256"])
         if item["path"] in PRECOMPRESSED_FILES:
             dst.with_name(dst.name + ".gz").write_bytes(gzip.compress(dst.read_bytes(), compresslevel=9, mtime=0))
     for item in maps:
@@ -136,6 +176,7 @@ def main(argv: list[str] | None = None) -> int:
         "server_asset_id": server["asset_id"],
         "quakec_commit": pins["game_code"]["commit"],
         "game_code_sha256": game_sha,
+        **({"client_game_code_sha256": client_game_sha} if args.client_game_code and client_game_sha else {}),
         "patches": pins["game_code"]["patches"],
         "game_pk3": f"/opt/nzp/releases/{rid}/client/nzp/game.pk3",
         "map_pk3s": [f"/opt/nzp/releases/{rid}/client/{m['file']}" for m in maps],

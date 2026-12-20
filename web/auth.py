@@ -24,7 +24,7 @@ from werkzeug.security import check_password_hash
 from . import fixtures
 from .control import DEFAULT_LOBBY_SOCKET, DEFAULT_STATE_FILE, ControlError, read_state
 from .control import request as control_request
-from .lobby import BALLOT, COUNTDOWN, MAX_PLAYERS, Lobby, LobbyError
+from .lobby import BALLOT, COUNTDOWN, DEFAULT_MAX_PLAYERS, MAX_PLAYERS, Lobby, LobbyError
 from .maps import MAP_NAME as _MAP_NAME, available_maps, map_image
 
 _LOGIN_PAGE = """<!doctype html>
@@ -275,9 +275,10 @@ def create_app(config: dict[str, Any] | None = None) -> Flask:
     app = Flask(__name__)
     state_file = os.environ.get("NZP_STATE_FILE", DEFAULT_STATE_FILE)
     try:
-        max_players = min(MAX_PLAYERS, max(1, int(os.environ.get("NZP_MAX_PLAYERS", MAX_PLAYERS))))
+        raw_max_players = os.environ.get("NZP_MAX_PLAYERS", "")
+        max_players = min(MAX_PLAYERS, max(1, int(raw_max_players or DEFAULT_MAX_PLAYERS)))
     except ValueError:
-        max_players = MAX_PLAYERS
+        max_players = DEFAULT_MAX_PLAYERS
     app.config.from_mapping(
         # SECRET_KEY and PLAYER_PASSWORD_HASH are used only without CREDENTIALS_FILE (tests).
         SECRET_KEY=secrets.token_urlsafe(48),

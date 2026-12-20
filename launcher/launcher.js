@@ -244,8 +244,9 @@
   }
 
   function actionError(code) {
+    const cap = view?.lobby?.max_players || 4;
     const words = {
-      match_full: 'The match is full (4 of 4).',
+      match_full: `The match is full (${cap} of ${cap}).`,
       unknown_map: 'That map isn’t in this release.',
       ballot_closed: 'Voting for that map has closed.',
       not_allowed: 'That isn’t possible right now.',
@@ -663,7 +664,7 @@
   // renames themselves in the engine could still imitate them; the lobby trusts
   // its members here.
   const STATS_LINE = /^\[STATS\] (\d{1,9}) (\d{1,9}) (\d{1,9}) (\d{1,9}) (\d{1,9}) (.{1,31})$/;
-  const STATS_COUNT_LINE = /^\[STATS COUNT\] ([0-8])$/;
+  const STATS_COUNT_LINE = /^\[STATS COUNT\] (1[0-6]|[0-9])$/;
   const GAME_OVER_LINE = /^\[INFO\]: (Game over|Escaped) at round (\d{1,5})\.$/;
 
   // The engine's sockets and sound are tracked so a Game Over can stop it
@@ -749,7 +750,7 @@
 
   function gameOver(kind, round) {
     if (me.game.over) return;
-    me.game.over = { kind, round, stats: me.game.stats.slice(0, 8), expected: me.game.statsCount };
+    me.game.over = { kind, round, stats: me.game.stats.slice(0, 16), expected: me.game.statsCount };
     pendingGameOver = { result: me.game.over, run: me.game.run, release: me.game.release, match: me.game.match, state: me.game.state };
     els.gameStatus.textContent = `${kind === 'escaped' ? 'Escaped' : 'Game over'} at round ${round}. Back to the lobby in a moment…`;
     els.gameStatus.dataset.kind = '';

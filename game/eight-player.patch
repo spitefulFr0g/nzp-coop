@@ -1,0 +1,413 @@
+diff --git a/source/client/chat.qc b/source/client/chat.qc
+index 64c270a..6dd1d2c 100644
+--- a/source/client/chat.qc
++++ b/source/client/chat.qc
+@@ -98,6 +98,10 @@ string Chat_GetHexCodeForPlayer(float player_id)
+         case 2: return "^x07E";
+         case 3: return "^xCA0";
+         case 4: return "^x5D0";
++        case 5: return "^xF9A";
++        case 6: return "^xC38";
++        case 7: return "^x6DD";
++        case 8: return "^xFD2";
+ 		case 255: return "^xF76";
+     }
+     return "^xFFF";
+diff --git a/source/client/hud.qc b/source/client/hud.qc
+index 86dfcc0..4556178 100644
+--- a/source/client/hud.qc
++++ b/source/client/hud.qc
+@@ -405,6 +405,8 @@ void() HUD_Points =
+ 	for (int i = 7; i >= 0; i = i - 1)
+ 	{
+ 		float player_number = getplayerkeyfloat(i, "client_index");
++		if (!player_number)
++			continue;
+ 		entity client = findfloat(world, playernum, player_number);
+ 
+ 		if ((client == world || !client.classname) && !client.is_spectator)
+@@ -1759,9 +1761,12 @@ void() HUD_Scores =
+ 		Draw_String([g_width/2 + (header_x_pos - getTextWidth("Headshots", scoreboard_text_size)/2), 180], "Headshots", [scoreboard_text_size, scoreboard_text_size], TEXTCOLOR, 1, 0); 
+ 		header_x_pos += header_x_increment;
+ 	
+-		for (int i = 0; i < 4; i = i + 1)
++		int row = 0;
++		for (int i = 0; i < 8; i = i + 1)
+ 		{
+ 			float player_number = getplayerkeyfloat(i, "client_index");
++			if (!player_number)
++				continue;
+ 			entity client = findfloat(world, playernum, player_number);
+ 
+ 			if ((client == world || !client.classname) && !client.is_spectator)
+@@ -1769,7 +1774,7 @@ void() HUD_Scores =
+ 			
+ 			TEXTCOLOR = HUD_ResolveTextColorForPlayer(i);
+ 
+-			float y_pos = (scoreboard_text_size + 5) * i;
++			float y_pos = (scoreboard_text_size + 5) * row;
+ 
+ 			// Fill
+ 			drawfill([g_width/2 - 270, 195 + y_pos], [270 * 2, scoreboard_text_size + 5], [0, 0, 0], 0.80, 0);
+@@ -1778,12 +1783,8 @@ void() HUD_Scores =
+ 			drawfill([g_width/2 + ((header_x_start + header_x_increment*4) - header_x_increment/2), 195 + y_pos], [header_x_increment, scoreboard_text_size + 5], [0.3, 0, 0], 0.15, 0);
+ 
+ 			// Top
+-			if (i == 0)
+-				drawfill([g_width/2 - 271, 194 + y_pos], [270 * 2 + 2, 1], [0.2, 0.2, 0.2], 1, 0); 
+-
+-			// Bottom
+-			if (player_count == i + 1)
+-				drawfill([g_width/2 - 271, 195 + y_pos + scoreboard_text_size + 4], [270 * 2 + 2, 1], [0.2, 0.2, 0.2], 1, 0);
++			if (row == 0)
++				drawfill([g_width/2 - 271, 194 + y_pos], [270 * 2 + 2, 1], [0.2, 0.2, 0.2], 1, 0);
+ 
+ 			// Left
+ 			drawfill([g_width/2 - 271, 194 + y_pos], [1, scoreboard_text_size + 6], [0.2, 0.2, 0.2], 1, 0);
+@@ -1850,6 +1851,11 @@ void() HUD_Scores =
+ 				ping_bar_height += ping_bar_height_increment;
+ 				header_x_pos += 3;
+ 			}
++			row = row + 1;
++		}
++		if (row > 0) {
++			float last_y = (scoreboard_text_size + 5) * (row - 1);
++			drawfill([g_width/2 - 271, 195 + last_y + scoreboard_text_size + 4], [270 * 2 + 2, 1], [0.2, 0.2, 0.2], 1, 0);
+ 		}
+ 	}
+ }
+@@ -2143,7 +2149,7 @@ void() HUD_PlayerNames =
+ 	for (float i = 7; i >= 0; i = i - 1) {
+ 		float player_number = getplayerkeyfloat(i, "client_index");
+ 
+-		if (player_number == getstatf(STAT_PLAYERNUM))
++		if (!player_number || player_number == getstatf(STAT_PLAYERNUM))
+ 			continue;
+ 
+ 		string text = getplayerkeyvalue(i, "name");
+@@ -2178,7 +2184,7 @@ void() HUD_PlayerNames =
+ 
+ void() HUD_ReviveIcons =
+ {
+-	for (float i = 3; i >= 0; i = i - 1) {
++	for (float i = 7; i >= 0; i = i - 1) {
+ 		float player_index = i;
+ 
+ 		// Don't render our own Icon.
+@@ -2194,17 +2200,13 @@ void() HUD_ReviveIcons =
+ 		if (revive_icons[player_index].state == 1)
+ 			revive_icons[player_index].timer += frametime;
+ 		
+-		float player_number = getplayerkeyfloat(i, "client_index");
+-
+-		//string text = getplayerkeyvalue(i, "name");
+-		entity client = findfloat(world, playernum, player_number);
++		entity client = findfloat(world, playernum, player_index + 1);
+ 
+ 		// Client does not exist.
+ 		if (client == world || !client.classname || client.is_spectator)
+ 			continue;
+ 
+-		entity plr = findfloat(world, playernum, player_number);
+-		vector player_origin = plr.origin + '0 0 32';
++		vector player_origin = client.origin + '0 0 32';
+ 		vector screen_position = project(player_origin);
+ 		screen_position_x -= (32)/2;
+ 
+diff --git a/source/client/main.qc b/source/client/main.qc
+index aa6f3dc..5e56a94 100644
+--- a/source/client/main.qc
++++ b/source/client/main.qc
+@@ -1350,20 +1350,22 @@ noref void() CSQC_Parse_Event =
+ 		case EVENT_REVIVECHANGE:
+ 			float revivechange_player_index = readbyte() - 1; // playernum starts at one.
+ 			float state = readbyte();
++			if (revivechange_player_index < 0 || revivechange_player_index >= MAX_REVIVE_ICONS)
++				break;
+ 			revive_icons[revivechange_player_index].state = state;
+ 			break;
+ 		case EVENT_REVIVEON:
+ 			float reviveon_player_index = readbyte() - 1; // playernum starts at one.
+-			if (reviveon_player_index < 0)
+-				return;
++			if (reviveon_player_index < 0 || reviveon_player_index >= MAX_REVIVE_ICONS)
++				break;
+ 
+ 			revive_icons[reviveon_player_index].state = 1;
+ 			revive_icons[reviveon_player_index].draw = true;
+ 			break;
+ 		case EVENT_REVIVEOFF:
+ 			float reviveoff_player_index = readbyte() - 1; // playernum starts at one.
+-			if (reviveoff_player_index < 0)
+-				return;
++			if (reviveoff_player_index < 0 || reviveoff_player_index >= MAX_REVIVE_ICONS)
++				break;
+ 
+ 			revive_icons[reviveoff_player_index].state = 0;
+ 			revive_icons[reviveoff_player_index].timer = 0;
+diff --git a/source/server/defs/custom.qc b/source/server/defs/custom.qc
+index 57025b4..38683ae 100644
+--- a/source/server/defs/custom.qc
++++ b/source/server/defs/custom.qc
+@@ -699,7 +699,7 @@ float G_PERKPOWER;
+ .float tpTimer;
+ .float isTimed;
+ .entity host;
+-.entity entities[4];
++.entity entities[8];
+ 
+ // GIBBING
+ .entity larm;
+diff --git a/source/server/entities/teleporter.qc b/source/server/entities/teleporter.qc
+index 60f626a..eda0c5e 100644
+--- a/source/server/entities/teleporter.qc
++++ b/source/server/entities/teleporter.qc
+@@ -59,6 +59,14 @@ vector(float slot) Teleporter_PlayerOffset =
+ 			return '20 -20 0';
+ 		case 3:
+ 			return '-20 -20 0';
++		case 4:
++			return '28 0 0';
++		case 5:
++			return '-28 0 0';
++		case 6:
++			return '0 28 0';
++		case 7:
++			return '0 -28 0';
+ 	}
+ 
+ 	return '0 0 0';
+@@ -91,10 +99,11 @@ void() teleport_entities_back =
+     SUB_UseTargets();
+     self.iszomb = 0;
+ 
+-	Sound_PlaySound(self.entities[0], "sounds/machines/elec_shock.wav", SOUND_TYPE_ENV_OBJECT, SOUND_PRIORITY_PLAYALWAYS);
++	if (self.entities[0] != world)
++		Sound_PlaySound(self.entities[0], "sounds/machines/elec_shock.wav", SOUND_TYPE_ENV_OBJECT, SOUND_PRIORITY_PLAYALWAYS);
+ 
+-    for(float i = 0; i < 4; i++) {
+-        if (self.entities[i].classname == "player") {
++    for(float i = 0; i < 8; i++) {
++        if (self.entities[i] != world && self.entities[i].classname == "player") {
+             player = self.entities[i];
+ 
+ 			destination = en.origin + Teleporter_PlayerOffset(self.iszomb);
+@@ -164,15 +173,15 @@ void() teleport_entities =
+     entity people = findradius(self.origin, self.stance);
+     float i = 0;
+ 
+-    self.entities[0] = world;
+-    self.entities[1] = world;
+-    self.entities[2] = world;
+-    self.entities[3] = world;
++    for (float c = 0; c < 8; c++)
++        self.entities[c] = world;
+ 
+     while(people != world) {
+         if (people.classname == "player") {
+-            self.entities[i] = people;
+-            i++;
++            if (i < 8) {
++                self.entities[i] = people;
++                i++;
++            }
+             teleport_entity(people);
+             self.iszomb++;
+         }
+diff --git a/source/server/player/player_core.qc b/source/server/player/player_core.qc
+index e971afd..dc0e0bb 100644
+--- a/source/server/player/player_core.qc
++++ b/source/server/player/player_core.qc
+@@ -893,9 +893,24 @@ void() ClientConnect =
+ // assigns any spawn-specific fields
+ // (e.g., starting weapon).
+ //
++string(float idx) Player_SpawnClassByIndex =
++{
++	switch(idx) {
++		case 0: return SPAWN_1_CLASS;
++		case 1: return SPAWN_2_CLASS;
++		case 2: return SPAWN_3_CLASS;
++		case 3: return SPAWN_4_CLASS;
++		case 4: return SPAWN_5_CLASS;
++		case 5: return SPAWN_6_CLASS;
++		case 6: return SPAWN_7_CLASS;
++		default: return SPAWN_8_CLASS;
++	}
++};
++
+ void() Player_PickSpawnPoint =
+ {
+ 	entity spawn_point = world;
++	entity fallback_spawn = world;
+ 	float found_viable_spawn = false;
+ 
+ #ifndef FTE
+@@ -908,46 +923,53 @@ void() Player_PickSpawnPoint =
+ 
+ #endif // FTE
+ 
+-	// Assign a location
+-	while(!found_viable_spawn) {
+-		float index = random();
++	// Co-op server: bounded spawn search across the player's preferred 4-spawn
++	// group first, then the remaining 4 spawns, falling back cleanly instead of
++	// looping forever when spawns share start_origin or all spots are occupied.
++	if (!found_viable_spawn) {
++		float group_base = (self.playernum < 5) ? 0 : 4;
++		float start_offset = floor(random() * 4);
++		if (start_offset > 3)
++			start_offset = 3;
++
++		for (float attempt = 0; attempt < 8; attempt++) {
++			float grp = (attempt < 4) ? group_base : (4 - group_base);
++			float off = start_offset + ((attempt < 4) ? attempt : (attempt - 4));
++			if (off >= 4)
++				off -= 4;
++
++			entity candidate = find(world, classname, Player_SpawnClassByIndex(grp + off));
++			if (candidate == world)
++				continue;
++
++			if (fallback_spawn == world)
++				fallback_spawn = candidate;
++
++			float found_player_here = false;
++			entity ents_in_spawn_range = findradius(candidate.origin, 32);
++
++			// check if there's another player in the way
++			while(ents_in_spawn_range != world) {
++				if (ents_in_spawn_range.classname == "player" && ents_in_spawn_range != self)
++					found_player_here = true;
++
++				ents_in_spawn_range = ents_in_spawn_range.chain;
++			}
+ 
+-		// assign one of the spawnpoints
+-		if (self.playernum < 5) {
+-			if (index < 0.25)
+-				spawn_point = find(world, classname, SPAWN_1_CLASS);
+-			else if (index < 0.50)
+-				spawn_point = find(world, classname, SPAWN_2_CLASS);
+-			else if (index < 0.75)
+-				spawn_point = find(world, classname, SPAWN_3_CLASS);
+-			else
+-				spawn_point = find(world, classname, SPAWN_4_CLASS);
+-		} else {
+-			if (index < 0.25)
+-				spawn_point = find(world, classname, SPAWN_5_CLASS);
+-			else if (index < 0.50)
+-				spawn_point = find(world, classname, SPAWN_6_CLASS);
+-			else if (index < 0.75)
+-				spawn_point = find(world, classname, SPAWN_7_CLASS);
+-			else
+-				spawn_point = find(world, classname, SPAWN_8_CLASS);
++			// no other player in the way, this spawn is good.
++			if (found_player_here == false) {
++				spawn_point = candidate;
++				found_viable_spawn = true;
++				break;
++			}
+ 		}
+ 
+-		float found_player_here = false;
+-
+-		entity ents_in_spawn_range = findradius(spawn_point.origin, 32);
+-
+-		// check if there's a player in the way
+-		while(ents_in_spawn_range != world) {
+-			if (ents_in_spawn_range.classname == "player")
+-				found_player_here = true;
+-
+-			ents_in_spawn_range = ents_in_spawn_range.chain;
++		if (!found_viable_spawn) {
++			if (fallback_spawn != world)
++				spawn_point = fallback_spawn;
++			else
++				spawn_point = find(world, classname, SPAWN_1_CLASS);
+ 		}
+-
+-		// no player in the way, this spawn is good.
+-		if (found_player_here == false)
+-			found_viable_spawn = true;
+ 	}
+ 
+ 	// Give them their name
+@@ -1169,19 +1191,22 @@ void() PutClientInServer =
+ 		bprint(PRINT_HIGH, " has joined the game.\n");
+ 	}
+ 	
+-	if (spawn_time > time || !rounds)
+-		PlayerSpawn();
+-
+ #ifdef FTE
+-
+-	else 
++	// Co-op server: allow staggered Round 1 Join Line arrivals (5-8 players
++	// take >8.5 s) to spawn active, while preserving Round 2+ late drop-in
++	// spectator mode and end-game spectator behavior.
++	if (!in_endgame_sequence && (spawn_time > time || !rounds || rounds == 1))
++		PlayerSpawn();
++	else
+ 		SpectatorSpawn();
+ 
+ 	// Force the client to always be networked to other clients, even when
+ 	// outside of the same PVS.
+ 	self.pvsflags |= PVSF_IGNOREPVS;
+ 	FTE_IncrementRound(rounds);
+-
++#else
++	if (spawn_time > time || !rounds)
++		PlayerSpawn();
+ #endif // FTE
+ 
+ 	Perk_ResetPerkaColas();
+diff --git a/source/server/player/spawn_points.qc b/source/server/player/spawn_points.qc
+index 541d10e..4865862 100644
+--- a/source/server/player/spawn_points.qc
++++ b/source/server/player/spawn_points.qc
+@@ -29,7 +29,7 @@
+ #define SPAWN_PLR_2         1
+ #define SPAWN_PLR_3         2
+ #define SPAWN_PLR_4         3
+-#define SPAWN_PLR_LEGACY    4
++#define SPAWN_PLR_LEGACY    8
+ 
+ #define SPAWN_START_WEAPON  W_COLT
+ #define SPAWN_START_MAG     8
+@@ -248,9 +248,26 @@ void(entity which) Spawns_FindViableSpawnSpot =
+         units += 64;
+     }
+ 
++    // Co-op server: try the remaining two diagonals if the primary 4 cycles
++    // could not place spawns 5-8 on tight maps (preserves spawns 1-4 layout).
++    units = 64;
++    for (float j = 0; j < 4; j++) {
++        if (Spawns_PerformCheck(which, start_origin, v_forward - v_right, units, trace_feet, trace_head)) {
++            Spawns_SetAllSolid(true);
++            return;
++        }
++        if (Spawns_PerformCheck(which, start_origin, v_right - v_forward, units, trace_feet, trace_head)) {
++            Spawns_SetAllSolid(true);
++            return;
++        }
++        Spawns_SetAllNonSolid(true);
++        units += 64;
++    }
++
+     // Every attempt failed, just put them in the same
+     // spot as player one.
+     setorigin(which, start_origin);
++    Spawns_SetAllSolid(true);
+     bprint(PRINT_HIGH, "WARN: Unable to find viable player start position\n");
+     bprint(PRINT_HIGH, strcat("      for entity: ", which.classname));
+     bprint(PRINT_HIGH, "\n");
+@@ -325,7 +342,7 @@ void() Spawns_FillMissing =
+     if (spawn_points[SPAWN_PLR_LEGACY] != world) {
+         player_spawns[SPAWN_PLR_LEGACY] = true;
+         Spawns_SetUpPoint(spawn_points[SPAWN_PLR_LEGACY]);
+-        Spawns_DropToFloor(spawn_points[i]);
++        Spawns_DropToFloor(spawn_points[SPAWN_PLR_LEGACY]);
+     }
+ 
+     // If there's no player 1 spawn or legacy spawn, crash.

@@ -93,7 +93,7 @@ All options are environment variables. Each `*_PASSWORD` also has a `*_FILE` for
 | `NZP_TRUSTED_PROXIES` | empty | IPs or networks of reverse proxies whose `X-Forwarded-For` header is trusted (for sign-in rate limits and logs). Nginx in the container takes the client address from that header only when the connection comes from one of these; it ignores any incoming `X-Real-IP` and sets its own for the web apps. Empty: the TCP peer is the client. |
 | `NZP_COOKIE_SECURE` | `auto` | `auto` marks session cookies Secure when every configured origin is `https://`; `true`/`false` force it. |
 | `NZP_SERVER_NAME` | `NZP Co-op` | Server name shown in game. |
-| `NZP_MAX_PLAYERS` | `4` | 1–4. |
+| `NZP_MAX_PLAYERS` | `4` | 1–8 active co-op players (default `4`; set `8` to opt in to eight-player co-op). |
 | `NZP_DEFAULT_MAP` | `ndu` | Map used until the owner chooses another. |
 | `NZP_AUTOSTART` | `false` | `true` starts the game with the container. By default the game stays stopped until the owner presses Start. |
 | `NZP_PLAYER_PORT`, `NZP_OWNER_PORT` | `8080`, `8081` | Ports inside the container (change the published ports instead, unless you need to). |

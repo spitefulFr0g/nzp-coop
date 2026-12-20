@@ -8,6 +8,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 PATCH = ROOT / "game/game-over.patch"
+EIGHT_PATCH = ROOT / "game/eight-player.patch"
 PINS = ROOT / "pins/artifacts.json"
 
 
@@ -70,10 +71,43 @@ class GamePatchTests(unittest.TestCase):
         self.assertIn("+\t\tAI_RevertEnemySolidState();", sec)
         self.assertIn("MOVE_HITMODEL | MOVE_LAGGED", sec)
 
-    def test_pins_name_game_over_patch_and_valid_sha256(self):
+    def test_pins_name_both_patches_and_valid_server_and_client_sha256s(self):
         pins = json.loads(PINS.read_text())["game_code"]
-        self.assertEqual(pins["patches"], ["game/game-over.patch"])
+        self.assertEqual(pins["patches"], ["game/game-over.patch", "game/eight-player.patch"])
         self.assertRegex(pins["patched_qwprogs_sha256"], re.compile(r"^[0-9a-f]{64}$"))
+        self.assertRegex(pins["stock_csprogs_sha256"], re.compile(r"^[0-9a-f]{64}$"))
+        self.assertRegex(pins["patched_csprogs_sha256"], re.compile(r"^[0-9a-f]{64}$"))
+
+    def test_eight_player_patch_fixes_spawns_join_line_teleporter_and_hud(self):
+        patch = EIGHT_PATCH.read_text()
+        spawns_sec = patch.split("diff --git a/source/server/player/spawn_points.qc b/source/server/player/spawn_points.qc", 1)[1].split("\ndiff --git ", 1)[0]
+        self.assertIn("+#define SPAWN_PLR_LEGACY    8", spawns_sec)
+        self.assertIn("+        Spawns_DropToFloor(spawn_points[SPAWN_PLR_LEGACY]);", spawns_sec)
+
+        player_sec = patch.split("diff --git a/source/server/player/player_core.qc b/source/server/player/player_core.qc", 1)[1].split("\ndiff --git ", 1)[0]
+        self.assertIn("-\twhile(!found_viable_spawn)", player_sec)
+        self.assertIn("ents_in_spawn_range != self", player_sec)
+        self.assertIn("rounds == 1", player_sec)
+
+        defs_sec = patch.split("diff --git a/source/server/defs/custom.qc b/source/server/defs/custom.qc", 1)[1].split("\ndiff --git ", 1)[0]
+        self.assertIn("+.entity entities[8];", defs_sec)
+
+        tp_sec = patch.split("diff --git a/source/server/entities/teleporter.qc b/source/server/entities/teleporter.qc", 1)[1].split("\ndiff --git ", 1)[0]
+        self.assertIn("i < 8", tp_sec)
+        self.assertIn("case 4:", tp_sec)
+        self.assertIn("case 7:", tp_sec)
+
+        hud_sec = patch.split("diff --git a/source/client/hud.qc b/source/client/hud.qc", 1)[1].split("\ndiff --git ", 1)[0]
+        self.assertIn("for (int i = 0; i < 8; i = i + 1)", hud_sec)
+        self.assertIn("for (float i = 7; i >= 0; i = i - 1)", hud_sec)
+        self.assertIn("findfloat(world, playernum, player_index + 1)", hud_sec)
+
+        cmain_sec = patch.split("diff --git a/source/client/main.qc b/source/client/main.qc", 1)[1].split("\ndiff --git ", 1)[0]
+        self.assertIn("MAX_REVIVE_ICONS", cmain_sec)
+
+        chat_sec = patch.split("diff --git a/source/client/chat.qc b/source/client/chat.qc", 1)[1].split("\ndiff --git ", 1)[0]
+        self.assertIn("case 5:", chat_sec)
+        self.assertIn("case 8:", chat_sec)
 
 
 if __name__ == "__main__":

@@ -84,10 +84,13 @@
     "compiler": "bin/fteqcc-cli-lin (fteqcc 6202)",
     "compiler_sha256": "4685330f4213d8f08cbc26f0e70c4f39b77604c4f6bbb5829ee6b75b089999d1",
     "stock_qwprogs_sha256": "e87d62a2763687a1b1cc1fd0f3969dcb8115da4d69cf99ec90ad315c45655908",
+    "stock_csprogs_sha256": "d72a590794fda961e774312c008be8b925880ab475026ffcf0f904850f1f0e45",
     "patches": [
-      "game/game-over.patch"
+      "game/game-over.patch",
+      "game/eight-player.patch"
     ],
-    "patched_qwprogs_sha256": "96fc95e28ce013498d729eb8f99f06d4e6aab7116edac7646a388a09aab0e43e",
+    "patched_qwprogs_sha256": "61cd32420ca4423cd549cb9073cba4871e980c47de05377ae6a5ed8e19b470a9",
+    "patched_csprogs_sha256": "1f15d8306e46dcc5a78e3c3e54c11fa5284e28178231229c1ba20bab1bf1197c",
     "python_requirements": "build/requirements-gamecode.txt"
   },
   "maps": [

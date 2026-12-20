@@ -81,10 +81,12 @@ class OtherOptionTests(unittest.TestCase):
     def test_server_name_and_players_and_map(self):
         config = load_config({"NZP_SERVER_NAME": "Friday Night  Zombies", "NZP_MAX_PLAYERS": "2", "NZP_DEFAULT_MAP": "nzp_xmas"})
         self.assertEqual((config.server_name, config.max_players, config.default_map), ("Friday Night Zombies", 2, "nzp_xmas"))
+        self.assertEqual(load_config({"NZP_MAX_PLAYERS": "8"}).max_players, 8)
+        self.assertEqual(load_config({"NZP_MAX_PLAYERS": "5"}).max_players, 5)
         self.assertEqual(load_config({"NZP_DEFAULT_MAP": "TR2_Manor"}).default_map, "TR2_Manor")
         for env in ({"NZP_SERVER_NAME": 'evil"; quit'}, {"NZP_SERVER_NAME": "a\\b"}, {"NZP_SERVER_NAME": "x" * 41},
                     {"NZP_SERVER_NAME": "line\nbreak"}, {"NZP_SERVER_NAME": "  "},
-                    {"NZP_MAX_PLAYERS": "0"}, {"NZP_MAX_PLAYERS": "5"}, {"NZP_DEFAULT_MAP": "../etc"}):
+                    {"NZP_MAX_PLAYERS": "0"}, {"NZP_MAX_PLAYERS": "9"}, {"NZP_DEFAULT_MAP": "../etc"}):
             with self.assertRaises(ConfigError, msg=env):
                 load_config(env)
 
