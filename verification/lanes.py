@@ -216,9 +216,9 @@ def parse_git_name_status(raw: bytes | str) -> list[Change]:
     if nul_mode:
         if not text:
             return []
-        tokens = text.split("\x00")
-        if tokens and tokens[-1] == "":
-            tokens.pop()
+        if not text.endswith("\x00"):
+            raise ValueError("truncated NUL-delimited git name-status output: missing trailing NUL")
+        tokens = text.split("\x00")[:-1]
         i = 0
         while i < len(tokens):
             code = tokens[i]

@@ -920,6 +920,7 @@ renames/copies, and conservative escalation on ambiguous statuses or traversal p
 | Change | RED | GREEN |
 |---|---|---|
 | Risk tiers, explainable decisions/dependencies, `--git-diff` parsing (deletions, both rename sides, ambiguous statuses), path-traversal safety, policy hardening, `fast` `complete` flag | `python3 -m unittest discover -s verification/tests -t .`: 91 tests, 16 errors (1.043 s) | 92 tests OK (1.070 s); all 4 unit suites (459 tests) + `py-compile` + 16 `node --check` files OK via `lanes.py fast --git-diff origin/main` |
+| Review finding: reject truncated NUL-delimited `git diff --name-status -z` missing trailing NUL | `test_malformed_git_name_status_raises_value_error`: 1 failure (`ValueError not raised` on `b"M\x00docs/a.md"`) | 92 tests OK; full `lanes.py fast --git-diff origin/main` OK (`complete: true`) |
 
 ### Measured checks on this branch
 

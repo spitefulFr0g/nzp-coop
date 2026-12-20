@@ -362,7 +362,8 @@ class GitChangeParsingTests(unittest.TestCase):
             self.assertEqual(sel["integration"], ALL_INTEGRATION, raw)
 
     def test_malformed_git_name_status_raises_value_error(self):
-        for bad in (b"R100\x00only-one-path\x00", b"M\x00", b"???\x00README.md\x00"):
+        for bad in (b"R100\x00only-one-path\x00", b"M\x00", b"???\x00README.md\x00",
+                    b"M\x00docs/a.md", b"R100\x00docs/a.md\x00docs/b.md"):
             with self.assertRaises(ValueError):
                 lanes.parse_git_name_status(bad)
 
