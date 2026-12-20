@@ -1,0 +1,47 @@
+name: Fast PR checks
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: pr-checks-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  fast-checks:
+    name: Fast PR checks
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout PR merge commit with history
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Select required fast checks
+        id: select
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          python3 -B verification/pr_checks.py plan \
+            --base-sha "$BASE_SHA" \
+            --github-output "$GITHUB_OUTPUT"
+
+      - name: Install Flask for web and supervisor unit suites
+        if: steps.select.outputs.needs_flask == 'true'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends python3-flask
+
+      - name: Run selected fast checks
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          python3 -B verification/pr_checks.py run \
+            --base-sha "$BASE_SHA" \
+            --summary-md "$GITHUB_STEP_SUMMARY"

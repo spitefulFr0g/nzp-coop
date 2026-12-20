@@ -951,6 +951,43 @@ renames/copies, and conservative escalation on ambiguous statuses or traversal p
   multiplayer wall-clock minutes are inferred from the step counts above and earlier
   per-scenario records rather than a fresh full-suite rerun on this commit.
 
+## Fast PR checks (GitHub Actions)
+
+`.github/workflows/pr-checks.yml` runs minimal fast pull-request checks on `ubuntu-latest`
+by reusing `verification/lanes.py` through `verification/pr_checks.py`:
+
+- **Trigger and permissions:** `on: pull_request` (`opened`, `synchronize`, `reopened`) —
+  never `pull_request_target` — with `permissions: { contents: read }`, `concurrency`
+  cancelling superseded runs, and `actions/checkout` pinned to a full 40-hex commit SHA
+  with `persist-credentials: false` and `fetch-depth: 0`.
+- **Safe changed-input parsing:** `github.event.pull_request.base.sha` is passed through
+  `env:` (never interpolated into `run:`), strictly validated as a 40-hex commit SHA by
+  `verification/pr_checks.py`, and diffed via `lanes.git_diff_changes("<base-sha>..HEAD")`
+  (`git diff --name-status -z -M`).
+- **Scope and honesty:** only selected fast checks run in PR CI — selected unit suites
+  (`web`, `supervisor`, `verification`, `build`, installing `python3-flask` via apt only
+  when `web` or `supervisor` is selected), static checks (`py-compile`, `node --check`),
+  and `docker compose config --quiet` (with and without `.env.example`) when selected.
+  `image` builds and `integration` browser/gameplay suites are **not run** in fast PR CI;
+  both JSON output and `$GITHUB_STEP_SUMMARY` explicitly report them as `NOT RUN`
+  (`complete: false`) rather than passing. Docs-only PRs run 0 checks and report
+  `docs_only: true`, `complete: true`. No secrets, self-hosted runners, or public artifact
+  uploads are used.
+- **Test-first record:** `verification/tests/test_pr_checks.py` (9 tests covering workflow
+  YAML security/pinning policy, SHA validation, `lanes.py` rule recognition, `plan`/`run`
+  behavior, failure propagation, and real-repo `base_sha..HEAD` diffing) failed first
+  (101 tests, 3 failures + 6 errors), then passed after implementation (101 tests OK).
+
+### `gh pr edit` `projectCards` deprecation note
+
+Debian's `gh` 2.46.0 fails on `gh pr edit` with a GraphQL error querying the sunset
+`projectCards` field (GitHub Projects classic sunset; fixed in newer `cli/cli` releases
+`>= v2.82.1`). Without upgrading packages, update PR metadata via the supported REST API:
+
+```sh
+gh api -X PATCH repos/{owner}/{repo}/pulls/<number> -f title="..." -F body=@path/to/body.md
+```
+
 ## Not verified
 
 - **Reverse proxies and HTTPS beyond an isolated test**: two isolated TLS proxy tests
