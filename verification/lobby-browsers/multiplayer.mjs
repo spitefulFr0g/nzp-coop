@@ -9,6 +9,17 @@ export function resolveMaxPlayers(readinessObj, fallback = DEFAULT_MAX_PLAYERS) 
   return fallback;
 }
 
+export function clientViewportForCapacity(index, maxPlayers, env = {}) {
+  const hasExplicit = Boolean(env?.VW || env?.VH);
+  if (hasExplicit) {
+    return { width: Number(env.VW || 640), height: Number(env.VH || 400) };
+  }
+  if (maxPlayers > 4 && index > 0) {
+    return { width: 320, height: 200 };
+  }
+  return { width: 640, height: 400 };
+}
+
 const stripTimestamp = (line) => line.replace(/^\d+(?:\.\d+)? /, '');
 
 export function parseEngineUsers(lines) {
