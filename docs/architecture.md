@@ -40,7 +40,7 @@ browser ──► :8080 nginx ─┬─ /auth/login, /auth/logout ────�
 owner   ──► :8081 nginx ─┬─ /login (rate limited), / and /api/* ► admin app (unix socket)
                          ├─ /favicon.ico ── the release's nzportable.ico (no session)
                          └─ /healthz ──────────────────────────► admin app
-admin app ─► /run/nzp/control.sock ─► supervisor (start, stop, restart, logs, rotate-password)
+admin app ─► /run/nzp/control.sock ─► supervisor (start, stop, restart, logs, rotate-password, set-player-limit)
 auth app  ─► /run/nzp/lobby.sock ───► supervisor (prepare: the Lobby's next map, nothing else)
 ```
 
@@ -67,8 +67,8 @@ auth app  ─► /run/nzp/lobby.sock ───► supervisor (prepare: the Lobby
 
 `/run/nzp/control.sock` (root:nzp-admin 0660) takes one JSON request per connection
 (at most 4096 bytes) and checks the caller with `SO_PEERCRED`: root and nzp-admin may
-use `ping`, `status`, `start`, `stop`, `restart`, `logs` and `rotate-password`; only
-root (that is, `docker exec … nzp-ctl`) may use `restart-app`. `nzp-ctl` is the
+use `ping`, `status`, `start`, `stop`, `restart`, `logs`, `rotate-password` and
+`set-player-limit`; only root (that is, `docker exec … nzp-ctl`) may use `restart-app`. `nzp-ctl` is the
 command-line client.
 
 `/run/nzp/lobby.sock` (root:nzp-auth 0660) is the player app's own socket, served the
@@ -84,8 +84,9 @@ left). The Lobby's own count is not proof the server is empty: the supervisor st
 for its own probe, below. The supervisor checks the arguments and the catalogue again,
 then answers at once:
 
-- `reused` when the running game is already on that map: no restart; the next probe of
-  this run (started after the request) publishes it ready for the selection and attempt.
+- `reused` when the running game is already on that map with the saved effective player
+  limit: no restart; the next probe of this run (started after the request) publishes it
+  ready for the selection and attempt.
 - `preparing`: the game is restarted on that map, and the new run's evidence carries the
   selection and attempt. A server that has been ready is restarted only once a probe
   started after the request finds nobody on it; until then the old game keeps running and
@@ -195,6 +196,7 @@ replaces a mismatched one.
 | `player/current/credentials.json` | root:nzp-auth 0640 | player hash and session key |
 | `player/current/password` | root:nzp-admin 0640 | plaintext player password |
 | `map/choice` | nzp-admin | chosen map |
+| `players/limit` | nzp-admin:root 0640 | owner's player-limit mode (`8` or classic `4`) |
 | `secrets/owner-password` | root 0600 | generated owner password (only if none was supplied) |
 | `secrets/player-variable.json` | root 0600 | hash of the last `NZP_PLAYER_PASSWORD` applied |
 | `game/{home,logs,tls}` | nzp-game 0700 | the only places the game can write |
@@ -208,11 +210,12 @@ replaces a mismatched one.
 | `/opt/nzp/runtime/nzp/qwprogs.dat` | the modified server game code |
 | `/opt/nzp/{release,manifest}.json` | release id, pins, and size + SHA-256 of every file above |
 | `/opt/nzp/app/` | `web/`, `nzp_supervisor/`, `launcher/` without tests |
-| `/usr/share/doc/nzp-coop/` | `LICENSE`, `NOTICE.md`, `game-over.patch` |
+| `/usr/share/doc/nzp-coop/` | `LICENSE`, `NOTICE.md`, `game-over.patch`, `eight-player.patch` |
 
 The release id names every pinned input, for example
-`webgl-7f04e065-fte-f68a2b5-maps-1a2b3c4d.qc-08751d54.r249529537` (client commit,
-engine source, the community map pk3s' hashes, game code hash, engine release).
+`webgl-7f04e065-fte-f68a2b5-csqc-1f15d830-maps-1a2b3c4d.qc-08751d54.r249529537` (client
+commit, engine source, patched client game code hash, the community map pk3s' hashes,
+server game code hash, engine release).
 
 The co-op map catalogue is every `maps/<name>.bsp` in `game.pk3`, then in each map
 pk3. A name that an earlier pk3 already offers, in any letter case, keeps the earlier
@@ -226,10 +229,12 @@ Eight stages in the `Dockerfile`:
 1. **fetch**: downloads every pinned file and checks size, SHA-256 and, for the GitHub
    files, the git blob SHA-1 and release asset identity.
 2. **gamecode**: as an unprivileged user, installs hash-pinned Python wheels, applies
-   `game/game-over.patch` to the pinned QuakeC source, compiles it, and requires the
-   result to match `patched_qwprogs_sha256`.
+   `game/game-over.patch` and `game/eight-player.patch` to the pinned QuakeC source,
+   compiles server (`qwprogs.dat`) and client (`csprogs.dat`) progs, and requires both
+   outputs to match `patched_qwprogs_sha256` and `patched_csprogs_sha256`.
 3. **shim**: compiles `game/nzp-reuseaddr.c`.
-4. **assemble**: lays out the release and runtime (`build/assemble_image.py`).
+4. **assemble**: lays out the release and runtime (`build/assemble_image.py`),
+   deterministically repacking `nzp/progs.pk3` with the patched `csprogs.dat`.
 5. **base**: Debian trixie-slim pinned by digest, Debian's `nginx`, `python3-flask`,
    `gunicorn` and `tini`, and the four accounts.
 6. **app**: our code without tests.

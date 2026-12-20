@@ -1,5 +1,5 @@
 // Scenario 2: 4 players + a 5th. Start now with a not-Ready player, a 3-player join line,
-// a Drop in queued behind the release, Match full at 4, a closed tab.
+// a Drop in queued behind the release, Match full at 4 (or Drop in at higher cap), a closed tab.
 import { Client, keepRunningMap, log, sleep, readiness, sockets, waitEmpty, deltaSeconds, withinBounds, OUT, t } from './lib.mjs';
 import fs from 'node:fs';
 
@@ -70,11 +70,17 @@ try {
   check('release order Alice, Bob, Cara, Dana; Bob only after Alice spawned; handshakes >= 1 s apart',
     ordered && withinBounds(bobWait, { min: -0.5, max: 4.999999 }) && gaps.every((g) => withinBounds(g, { min: 1 })), { bobWait, gaps, timeline });
   await c.A.shot('s2-04-alice-four-players');
-  // A 5th player sees Match full
+  // A 5th player sees Match full when the cap is 4, or Drop in when the cap is higher (default 8).
+  const cap = readiness()?.max_players || 8;
   await c.E.join('Eve');
-  s = await c.E.waitFor((x) => x.title === 'Match in progress' && x.actions.some((a) => /Match full/.test(a)), 'Eve sees Match full', 30000);
-  check('5th player sees Match full', /4\/4/.test(s.panel), s);
-  const fullShot = c.E.shot('s2-05-match-full').catch(() => {});   // runs alongside the timed part
+  if (cap <= 4) {
+    s = await c.E.waitFor((x) => x.title === 'Match in progress' && x.actions.some((a) => /Match full/.test(a)), 'Eve sees Match full', 30000);
+    check('5th player sees Match full', new RegExp(`4/${cap}`).test(s.panel), s);
+  } else {
+    s = await c.E.waitFor((x) => x.title === 'Match in progress' && x.actions.some((a) => /Drop in/.test(a)), 'Eve sees Drop in on 8-player server', 30000);
+    check(`5th player sees 4/${cap} playing and can Drop in`, new RegExp(`4/${cap}`).test(s.panel), s);
+  }
+  const fullShot = c.E.shot(cap <= 4 ? 's2-05-match-full' : 's2-05-fifth-player-open').catch(() => {});   // runs alongside the timed part
   // Readiness refreshes every 15 s; poll rather than sleep (idle players are downed within about a minute).
   let r = readiness();
   for (const end = Date.now() + 25000; Date.now() < end && !(r && r.player_count === 4); r = readiness()) await sleep(1000);
@@ -86,10 +92,17 @@ try {
   check('closed tab leaves the lobby after its check-ins stop', true, { seconds: (Date.now() - tClose) / 1000, roster: s.roster });
   // Stop waiting as soon as the match ends: a Game Over before the slot frees means this
   // step could not be observed, which is reported as a failure, not a pass.
-  s = await c.E.waitFor((x) => x.actions.includes('Drop in →') || x.title === 'Gathering', 'Eve can drop in, or the match ended', 90000);
-  check('a slot frees once the server drops the closed tab', s.actions.includes('Drop in →'),
-    { seconds: (Date.now() - tClose) / 1000, panel: s.panel, title: s.title,
-      ...(s.actions.includes('Drop in →') ? {} : { note: 'the match ended (Game Over) before the slot was seen free; not observed' }) });
+  if (cap <= 4) {
+    s = await c.E.waitFor((x) => x.actions.includes('Drop in →') || x.title === 'Gathering', 'Eve can drop in, or the match ended', 90000);
+    check('a slot frees once the server drops the closed tab', s.actions.includes('Drop in →'),
+      { seconds: (Date.now() - tClose) / 1000, panel: s.panel, title: s.title,
+        ...(s.actions.includes('Drop in →') ? {} : { note: 'the match ended (Game Over) before the slot was seen free; not observed' }) });
+  } else {
+    s = await c.E.waitFor((x) => new RegExp(`3/${cap}`).test(x.panel) || x.title === 'Gathering', 'server drops Dana (3 playing), or match ended', 90000);
+    check('a slot frees once the server drops the closed tab', new RegExp(`3/${cap}`).test(s.panel),
+      { seconds: (Date.now() - tClose) / 1000, panel: s.panel, title: s.title,
+        ...(new RegExp(`3/${cap}`).test(s.panel) ? {} : { note: 'the match ended (Game Over) before the slot was seen free; not observed' }) });
+  }
   await fullShot;
 } catch (error) {
   check('scenario error', false, String(error.message || error));
