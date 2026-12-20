@@ -4,7 +4,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { deltaSeconds, withinBounds, waitForCondition, clickAndWaitForReload, createCdpThrottle } from '../lobby-browsers/wait.mjs';
-import { parseEngineUsers, verifyActiveRoster, verifyFullRefusal, verifySlotReuse } from '../lobby-browsers/multiplayer.mjs';
+import { parseEngineUsers, resolveMaxPlayers, verifyActiveRoster, verifyFullRefusal, verifySlotReuse } from '../lobby-browsers/multiplayer.mjs';
 
 test('floating-point boundary tolerance handles IEEE-754 0.1s timestamp subtraction', () => {
   // Raw JS: 172.7 - 168.8 === 3.8999999999999773 (< 3.9)
@@ -164,4 +164,63 @@ test('multiplayer helpers parse engine users and judge full capacity, refusal, a
     maxPlayers: 4,
   });
   assert.equal(reuseOk.ok, true, JSON.stringify(reuseOk.detail));
+});
+
+test('multiplayer capacity helpers default to 8 players on main and validate 8+1 refusal and slot reuse', () => {
+  assert.equal(resolveMaxPlayers(null), 8);
+  assert.equal(resolveMaxPlayers({}), 8);
+  assert.equal(resolveMaxPlayers({ max_players: 0 }), 8);
+  assert.equal(resolveMaxPlayers({ max_players: 9 }), 8);
+  assert.equal(resolveMaxPlayers({ max_players: 8 }), 8);
+  assert.equal(resolveMaxPlayers({ max_players: 4 }), 4);
+  assert.equal(resolveMaxPlayers({ max_players: 2 }), 2);
+
+  const names8 = ['P1', 'P2', 'P3', 'P4', 'P5', 'P6', 'P7', 'P8'];
+  const lines8 = [
+    '25.0 userid frags name',
+    '25.0 ------ ----- ----',
+    ...names8.map((n, i) => `25.0      ${i + 1}     0 ${n}`),
+    '25.0 8 total users',
+    '25.1 "mapname" is "ndu"',
+    '25.2 s11-ammo:32',
+    '28.4 s11-ammo:29',
+  ];
+  const roster8 = verifyActiveRoster(
+    Object.fromEntries(names8.map((n) => [n, { lines: lines8 }])),
+    names8,
+    'ndu',
+    { inputClients: ['P1'] }
+  );
+  assert.equal(roster8.ok, true, JSON.stringify(roster8.detail));
+  assert.deepEqual(roster8.detail.uniqueUserIds, [1, 2, 3, 4, 5, 6, 7, 8]);
+
+  const refusal9 = verifyFullRefusal({
+    panel: 'Match full | Nacht der Untoten · 8/8 playing',
+    actions: ['Match full [disabled]'],
+    apiStatus: 200,
+    apiError: 'match_full',
+    maxPlayers: 8,
+  });
+  assert.equal(refusal9.ok, true, JSON.stringify(refusal9.detail));
+
+  const after8Names = ['P1', 'P2', 'P3', 'P4', 'P5', 'P6', 'P7', 'P9'];
+  const after8Lines = [
+    '52.0 [INFO]: P9 spawned.',
+    '53.0 userid frags name',
+    '53.0 ------ ----- ----',
+    ...after8Names.map((n, i) => `53.0      ${i === 7 ? 9 : i + 1}     0 ${n}`),
+    '53.0 8 total users',
+    '53.1 "mapname" is "ndu"',
+  ];
+  const reuse8 = verifySlotReuse({
+    beforeNames: names8,
+    departedName: 'P8',
+    replacementName: 'P9',
+    replacementLines: after8Lines,
+    replacementAllLines: after8Lines,
+    expectedMap: 'ndu',
+    departedLobbyState: { title: 'Match in progress', panel: 'Match full | Nacht der Untoten · 8/8 playing' },
+    maxPlayers: 8,
+  });
+  assert.equal(reuse8.ok, true, JSON.stringify(reuse8.detail));
 });

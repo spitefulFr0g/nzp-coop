@@ -1,5 +1,5 @@
 // Scenario 11 (reusable multiplayer capacity & slot reuse):
-// Proves on the running server's configured capacity N (default 4 on main, adapts to readiness().max_players):
+// Proves on the running server's configured capacity N (default 8 on main, adapts to readiness().max_players):
 //   1. N distinct real browser clients spawn into active play with distinct engine userids,
 //      full N-player engine `users` scoreboard visibility, weapon input on P1, and server-echoed chat from PN.
 //   2. An (N+1)th real browser client sees Match full (N/N) in the UI and its lobby drop-in is
@@ -9,7 +9,7 @@
 // Reads the supervisor's published files and the players' own consoles only: no game status queries.
 import fs from 'node:fs';
 import { Client, keepRunningMap, log, readiness, sleep, sockets, waitEmpty, waitForCondition, OUT, t } from './lib.mjs';
-import { parseAmmo, parseEngineUsers, verifyActiveRoster, verifyFullRefusal, verifySlotReuse } from './multiplayer.mjs';
+import { parseAmmo, parseEngineUsers, resolveMaxPlayers, verifyActiveRoster, verifyFullRefusal, verifySlotReuse } from './multiplayer.mjs';
 
 const results = [];
 const check = (name, ok, detail) => {
@@ -63,7 +63,7 @@ async function probeClient(c, { fire = false, sayToken = null } = {}) {
 }
 
 const initialReadiness = readiness();
-const maxPlayers = Number(initialReadiness?.max_players) || 4;
+const maxPlayers = resolveMaxPlayers(initialReadiness);
 const activeNames = Array.from({ length: maxPlayers }, (_, i) => `P${i + 1}`);
 const extraName = `P${maxPlayers + 1}`;
 const allNames = [...activeNames, extraName];
