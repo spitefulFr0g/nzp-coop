@@ -108,9 +108,9 @@ class NamingAndValidationTests(unittest.TestCase):
             with self.subTest(bad_pair=bad_pair):
                 with self.assertRaises(ValueError):
                     preview.validate_ports(*bad_pair)
-        for valid in (1, 2, 3, 4):
+        for valid in (1, 2, 3, 4, 5, 6, 7, 8):
             self.assertEqual(preview.validate_max_players(valid), valid)
-        for invalid in (0, -1, 5, 8):
+        for invalid in (0, -1, 9, 16, True):
             with self.subTest(invalid=invalid):
                 with self.assertRaises(ValueError):
                     preview.validate_max_players(invalid)
@@ -387,6 +387,8 @@ class OwnershipFencingAndRollbackTests(unittest.TestCase):
             )
             p2_owner = Path(m2["owner_password_file"]).read_text().strip()
             p2_player = Path(m2["player_password_file"]).read_text().strip()
+            self.assertEqual(m1["max_players"], 8)
+            self.assertEqual(m2["max_players"], 8)
             self.assertNotEqual(m1["preview_id"], m2["preview_id"])
             self.assertNotEqual(m1["project"], m2["project"])
             self.assertNotEqual(p1_owner, p2_owner)
@@ -442,6 +444,7 @@ class ComposeConfigOverrideTests(unittest.TestCase):
         svc = cfg["services"]["nzp"]
         self.assertEqual(svc["restart"], "no")
         self.assertEqual(svc["image"], "nzp-coop:test-provenance")
+        self.assertEqual(svc["environment"]["NZP_MAX_PLAYERS"], "8")
         self.assertEqual(svc["environment"]["NZP_OWNER_PASSWORD"], "")
         self.assertEqual(svc["environment"]["NZP_PLAYER_PASSWORD"], "")
         self.assertEqual(svc["environment"]["NZP_OWNER_PASSWORD_FILE"], "/run/nzp-preview/secrets/owner")
@@ -494,6 +497,42 @@ class ComposeConfigOverrideTests(unittest.TestCase):
                 code, _ = adapter.compose_up("nzp-prev-demo-1", Path("/tmp/preview.env"), labels={})
         self.assertEqual(code, 0)
         self.assertEqual(captured["env"], {"PATH": "/usr/bin", "DOCKER_HOST": "unix:///var/run/docker.sock"})
+
+        # Ambient NZP_MAX_PLAYERS=4 must also be stripped so default 8-player preview is isolated.
+        cleaned_4 = preview.compose_subprocess_env({"PATH": "/usr/bin", "NZP_MAX_PLAYERS": "4"})
+        self.assertEqual(cleaned_4, {"PATH": "/usr/bin"})
+
+    def test_start_defaults_to_eight_players_and_supports_explicit_smaller_caps(self):
+        docker = FakeDocker()
+        with tempfile.TemporaryDirectory() as tmp:
+            state_root = Path(tmp)
+            m_default = preview.start_preview(
+                name="cap-default", image="nzp-coop:test", state_root=state_root, docker=docker,
+                wait_ready=lambda *a, **k: None,
+                git_info=("sam/cap", "2222222222222222222222222222222222222222", False),
+            )
+            self.assertEqual(m_default["max_players"], 8)
+            env_default = (state_root / m_default["preview_id"] / "preview.env").read_text()
+            self.assertIn("NZP_MAX_PLAYERS=8\n", env_default)
+            preview.fenced_cleanup(m_default["preview_id"], state_root=state_root, docker=docker)
+
+            for cap in (4, 2):
+                m_cap = preview.start_preview(
+                    name=f"cap-{cap}", image="nzp-coop:test", max_players=cap,
+                    state_root=state_root, docker=docker,
+                    wait_ready=lambda *a, **k: None,
+                    git_info=("sam/cap", "2222222222222222222222222222222222222222", False),
+                )
+                self.assertEqual(m_cap["max_players"], cap)
+                env_cap = (state_root / m_cap["preview_id"] / "preview.env").read_text()
+                self.assertIn(f"NZP_MAX_PLAYERS={cap}\n", env_cap)
+                preview.fenced_cleanup(m_cap["preview_id"], state_root=state_root, docker=docker)
+
+        # CLI --max-players defaults to 8 and accepts 1..8 while refusing 9.
+        with mock.patch.object(preview, "start_preview", return_value={"preview_id": "x"}) as start_mock:
+            rc = preview.main(["start", "--json"])
+            self.assertEqual(rc, 0)
+            self.assertEqual(start_mock.call_args.kwargs["max_players"], 8)
 
     def test_inspect_failure_raises_and_cannot_certify_cleanup_or_purge_metadata(self):
         adapter = preview.SubprocessDocker(ROOT)

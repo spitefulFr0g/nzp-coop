@@ -178,8 +178,8 @@ def validate_ports(player_port: int, owner_port: int) -> tuple[int, int]:
 
 
 def validate_max_players(value: int) -> int:
-    if isinstance(value, bool) or not isinstance(value, int) or not (1 <= value <= 4):
-        raise ValueError(f"max_players: must be an integer in 1..4, got {value!r}")
+    if isinstance(value, bool) or not isinstance(value, int) or not (1 <= value <= 8):
+        raise ValueError(f"max_players: must be an integer in 1..8, got {value!r}")
     return value
 
 
@@ -873,7 +873,7 @@ def start_preview(
     public_origin: str | None = None,
     owner_origin: str | None = None,
     trusted_proxies: str = "",
-    max_players: int = 4,
+    max_players: int = 8,
     default_map: str = "ndu",
     autostart: bool = False,
     server_name: str = "NZP Preview",
@@ -1095,7 +1095,7 @@ def main(argv: list[str] | None = None) -> int:
     p_start.add_argument("--public-origin", help="configured NZP_PUBLIC_ORIGIN (defaults to loopback player URL)")
     p_start.add_argument("--owner-origin", help="configured NZP_OWNER_ORIGIN (defaults to loopback owner URL)")
     p_start.add_argument("--trusted-proxies", default="", help="optional NZP_TRUSTED_PROXIES CIDR/IP list")
-    p_start.add_argument("--max-players", type=int, default=4, help="1..4 (default 4)")
+    p_start.add_argument("--max-players", type=int, default=8, help="1..8 (default 8)")
     p_start.add_argument("--default-map", default="ndu", help="initial map (default ndu)")
     p_start.add_argument("--autostart", action="store_true", help="start the game process automatically")
     p_start.add_argument("--server-name", default="NZP Preview", help="in-game server name")

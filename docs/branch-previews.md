@@ -53,7 +53,9 @@ python3 verification/preview.py stop <preview_id>
    `supplied`) in both `metadata.json` and Docker labels. By default `start`
    builds or reuses the exact-input image tag (`nzp-coop:candidate-<12 hex>`)
    matching the current Dockerfile and allowlisted build context.
-6. **Capacity defaults:** `--max-players` accepts `1..4` and defaults to `4`.
+6. **Capacity defaults:** `--max-players` accepts `1..8` and defaults to `8`
+   (matching `compose.yaml`; the owner panel can toggle between 8-player and
+   classic 4-player without exceeding the configured ceiling).
 7. **Automatic rollback:** if `docker compose up` fails partway or container
    readiness (`nzp-ctl status` plus `/healthz` on both loopback ports) fails,
    `start` captures container logs to `startup-failure.log`, removes all owned
