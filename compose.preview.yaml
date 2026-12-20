@@ -1,0 +1,57 @@
+# Disposable branch preview Compose override.
+#
+# Layer onto compose.yaml via verification/preview.py (or directly with a unique
+# `-p nzp-prev-<id>` project name and a preview env file):
+#
+#   python3 verification/preview.py start
+#   python3 verification/preview.py list
+#   python3 verification/preview.py stop <preview_id>
+#
+# Guarantees:
+# - Loopback-only published ports (127.0.0.1), overriding any NZP_BIND_ADDRESS.
+# - Disposable lifecycle (restart: "no") and separate Compose-namespaced volume.
+# - Fresh test-only credentials supplied via read-only mounted files, never env.
+# - Explicit ownership-fencing labels on container, volume, and network.
+
+services:
+  nzp:
+    image: ${NZP_IMAGE:?set NZP_IMAGE to the exact preview image tag}
+    restart: "no"
+    ports: !override
+      - "127.0.0.1:${NZP_PLAYER_HOST_PORT:?set NZP_PLAYER_HOST_PORT}:8080"
+      - "127.0.0.1:${NZP_OWNER_HOST_PORT:?set NZP_OWNER_HOST_PORT}:8081"
+    environment:
+      NZP_OWNER_PASSWORD: ""
+      NZP_PLAYER_PASSWORD: ""
+      NZP_OWNER_PASSWORD_FILE: /run/nzp-preview/secrets/owner
+      NZP_PLAYER_PASSWORD_FILE: /run/nzp-preview/secrets/player
+    volumes:
+      - "${NZP_PREVIEW_SECRETS_DIR:?set NZP_PREVIEW_SECRETS_DIR}:/run/nzp-preview/secrets:ro"
+    labels:
+      nzp.preview.managed: "true"
+      nzp.preview.id: "${NZP_PREVIEW_ID:?set NZP_PREVIEW_ID}"
+      nzp.preview.project: "${NZP_PREVIEW_PROJECT:?set NZP_PREVIEW_PROJECT}"
+      nzp.preview.branch: "${NZP_PREVIEW_BRANCH:?set NZP_PREVIEW_BRANCH}"
+      nzp.preview.commit: "${NZP_PREVIEW_COMMIT:?set NZP_PREVIEW_COMMIT}"
+      nzp.preview.image: "${NZP_IMAGE:?set NZP_IMAGE}"
+      nzp.preview.owner: "${NZP_PREVIEW_OWNER:-local}"
+
+volumes:
+  nzp-data:
+    labels:
+      nzp.preview.managed: "true"
+      nzp.preview.id: "${NZP_PREVIEW_ID:?set NZP_PREVIEW_ID}"
+      nzp.preview.project: "${NZP_PREVIEW_PROJECT:?set NZP_PREVIEW_PROJECT}"
+      nzp.preview.branch: "${NZP_PREVIEW_BRANCH:?set NZP_PREVIEW_BRANCH}"
+      nzp.preview.commit: "${NZP_PREVIEW_COMMIT:?set NZP_PREVIEW_COMMIT}"
+      nzp.preview.owner: "${NZP_PREVIEW_OWNER:-local}"
+
+networks:
+  default:
+    labels:
+      nzp.preview.managed: "true"
+      nzp.preview.id: "${NZP_PREVIEW_ID:?set NZP_PREVIEW_ID}"
+      nzp.preview.project: "${NZP_PREVIEW_PROJECT:?set NZP_PREVIEW_PROJECT}"
+      nzp.preview.branch: "${NZP_PREVIEW_BRANCH:?set NZP_PREVIEW_BRANCH}"
+      nzp.preview.commit: "${NZP_PREVIEW_COMMIT:?set NZP_PREVIEW_COMMIT}"
+      nzp.preview.owner: "${NZP_PREVIEW_OWNER:-local}"
