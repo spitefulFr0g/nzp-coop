@@ -1,6 +1,6 @@
 // Scenario 4: a failed download clears Ready (Retry); a Ready player still downloading at
 // the end of the countdown joins automatically; a waiting player's "Don't join".
-import { Client, keepRunningMap, log, sleep, waitEmpty, OUT, t } from './lib.mjs';
+import { Client, keepRunningMap, log, sleep, waitEmpty, createCdpThrottle, OUT, t } from './lib.mjs';
 import fs from 'node:fs';
 
 const results = [];
@@ -10,6 +10,7 @@ const a = await new Client('A').open();
 const b = await new Client('B').open();
 const c = await new Client('C').open();
 const g = await new Client('G').open();
+let throttle = null;
 try {
   await waitEmpty(60000);
   await a.waitFor((x) => /· 0 HERE/.test(x.label), 'an empty lobby', 120000);
@@ -24,12 +25,10 @@ try {
   await g.shot('s4-01-download-failed');
   // 2. Retry, slowly
   await g.page.unroute('**/nzp/game.pk3');
-  const cdp = await g.ctx.newCDPSession(g.page);
-  await cdp.send('Network.enable');
   // Throttle Gus so he is still downloading through the countdown (~30 s for the
   // ~136 MB release with community maps, matching the original 94 MB at 3 MiB/s)
   // while still finishing in time to auto-join before idle round 1 ends.
-  await cdp.send('Network.emulateNetworkConditions', { offline: false, latency: 0, downloadThroughput: 4.5 * 1024 * 1024, uploadThroughput: -1 });
+  throttle = await createCdpThrottle(g.ctx, g.page, { downloadThroughput: 4.5 * 1024 * 1024 });
   await g.click('Retry download');
   s = await g.waitFor((x) => x.actions.includes('Ready') && /game files/.test(x.files) && x.roster.some((r) => /Gus.*\(you\)Not ready/.test(r)), 'retrying', 20000);
   check('Retry restarts the download; Ready must be pressed again', true, s.roster);
@@ -53,7 +52,7 @@ try {
   await g.shot('s4-03-autojoin-waiting');
   // Lift the artificial download throttle once auto-join is confirmed so Gus finishes
   // downloading and spawns before idle players are downed in round 1.
-  await cdp.send('Network.emulateNetworkConditions', { offline: false, latency: 0, downloadThroughput: -1, uploadThroughput: -1 });
+  await throttle.release();
   s = await g.waitFor((x) => /In the game/.test(x.game), 'Gus joins by himself', 180000);
   check('the download finishes and the player joins automatically', true, s.game);
   await c.waitFor((x) => /In the game/.test(x.game), 'Cara in', 60000);
@@ -62,6 +61,7 @@ try {
   check('scenario error', false, String(error.message || error));
   for (const [k, x] of Object.entries({ a, b, c, g })) await x.shot(`s4-error-${k}`, 'failure').catch(() => {});
 } finally {
+  await throttle?.release();
   fs.writeFileSync(`${OUT}/s4.json`, JSON.stringify({ results, elapsed_s: Number(t()), A: a.gameLines(), C: c.gameLines(), G: g.gameLines() }, null, 1));
   for (const x of [a, b, c, g]) await x.close();
   log(`${results.filter((r) => r.ok).length}/${results.length} passed`);

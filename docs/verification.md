@@ -951,6 +951,67 @@ renames/copies, and conservative escalation on ambiguous statuses or traversal p
   multiplayer wall-clock minutes are inferred from the step counts above and earlier
   per-scenario records rather than a fresh full-suite rerun on this commit.
 
+## Reusable multiplayer harness & defect fixes (`s11`, `wait.mjs`, `candidate.py`)
+
+Promotes full-capacity multiplayer verification into a reusable, deterministic scenario
+(`s11.mjs` + pure judgements in `multiplayer.mjs`) and fixes four demonstrated harness
+defects without changing production or game-balance code:
+
+- **Reusable capacity & slot-reuse scenario (`s11`):**
+  `python3 verification/lanes.py integration --candidate --steps s11`
+  Reads the server's configured `max_players` from `readiness.json` (4 on `main` + PR10),
+  launches `N + 1` real browser clients, proves all `N` concurrent clients spawn with
+  distinct engine `userid`s, full `N`-player `users` visibility on the active map, and
+  server-confirmed weapon input on `P1`, proves the `(N + 1)`th client is refused at full
+  capacity (`Match full` UI + `POST /api/lobby` `dropin` -> `match_full`), vacates slot
+  `PN`, waits for FTE socket teardown, Lobby slot release, and FTE's 2 s `sv_zombietime`
+  slot cooldown, and proves `P(N + 1)` drops in and spawns on the vacated slot while `PN`
+  sees `Match full` and supervisor `readiness.json` lists the updated `N` active players.
+  - **Scope limit on `main` + PR10 base:** dynamic owner player-limit toggle
+    (`/api/max-players`) and 8-player defaults exist only on unmerged PR #9
+    (`feat/eight-player-coop`) and are intentionally deferred from this branch.
+- **Harness defect fixes:**
+  - *State-based readiness/navigation waits:* `Client.back()` now waits for the actual
+    post-click `load` event (`clickAndWaitForReload` using `page.waitForEvent('load')`)
+    instead of `waitForLoadState('load')`, which resolves prematurely on already-loaded
+    pages; `s2.mjs` waits for each join in order instead of `sleep(400)`; `s5.mjs` waits
+    for Game Over + `[STATS]` lines and `#match-card-toggle` state changes instead of
+    fixed `1500 ms` / `300 ms` sleeps.
+  - *Floating-point boundary tolerance:* `deltaSeconds` and `withinBounds` in `wait.mjs`
+    eliminate IEEE-754 boundary flakes (e.g., `172.7 - 168.8 === 3.8999999999999773 < 3.9`
+    in `s5.mjs` and `172.6 - 168.8 < 3.8` in `s7.mjs`).
+  - *CDP throttle & session lifetime:* `createCdpThrottle` in `wait.mjs` guarantees
+    idempotent unthrottling and `cdp.detach()` in `finally` (`s4.mjs`), and `s10.mjs` /
+    `s11.mjs` detach all CDP sessions in `finally`.
+  - *Exit-code preservation, failure classification, and provenance:* `candidate.py`
+    preserves `lanes.py integration`'s exact `returncode` in `run_summary(..., lanes_exit=...)`
+    (never treating a non-zero runner exit as passing), records structured
+    `failure_classification` (`none` / `harness` / `app` / `unknown` with reasons), and
+    records `provenance` (`git_commit`, `git_dirty`, `image_tag`, `image_id`,
+    `playwright_version`, `node_version`, `python_version`, `host_cpus`, and
+    `container_resources` from `docker stats --no-stream`) in `summary.json`.
+
+### Test-first & live browser verification record (`sam/reusable-multiplayer-harness`)
+
+- **RED -> GREEN unit regressions:** added `verification/tests/test_harness_defects.mjs`
+  and `HarnessReliabilityTests` in `verification/tests/test_candidate.py`. Initial RED
+  failed with 2 failures + 3 errors (96 tests); after fixes, `verification/tests` passed
+  96/96 (1.07 s) and `lanes.py fast` passed all 4 unit suites (463 tests), `py-compile`,
+  and all 18 `node --check` files.
+- **Required integration lanes (candidate image `nzp-coop:candidate-bc158ca0f97b`, all 12 browser steps selected by `lanes.py select`):**
+  - `s9` (scripted `s9-fixtures.json`): 12/12 passed (30.59 s)
+  - Batch A (`s1`, `s2`, `s4`, `s5`, `s11`, `screenshots`): 16/16, 11/11, 7/7, 16/16, 5/5, 6/6 passed (453.37 s)
+  - Batch B (`s6`, `s7`, `s8`, `s10`): 11/11, 11/11, 13/13, 24/24 passed (319.51 s)
+  - Batch C (`s3`): 8/8 passed (63.82 s)
+- **Repeated flaky-scenario trials (initial failures retained in `verification/out/`):**
+  - Initial `s11` development trials (`20261220-011814-52063b`, `20261220-012347-ac8677`,
+    and `20261220-014539-20ce47` for `s11`) exposed host-poll ordering, round-1 sequential
+    probe timing, and FTE's 2 s `sv_zombietime` slot cooldown; all raw failure artifacts
+    are retained without relabeling.
+  - Final consecutive passes: `s2` 3/3 (75.9 s, 72.7 s, 72.8 s), `s4` 3/3 (78.1 s, 80.3 s,
+    75.4 s), `s5` 3/3 (123.9 s, 115.3 s, 118.9 s), and final `s11` 3/3 (88.2 s, 89.6 s,
+    76.6 s).
+
 ## Not verified
 
 - **Reverse proxies and HTTPS beyond an isolated test**: two isolated TLS proxy tests

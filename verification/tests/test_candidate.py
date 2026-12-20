@@ -328,5 +328,61 @@ class CheckResultTests(unittest.TestCase):
         self.assertEqual(candidate.step_result(self.out, "s5"), candidate.scenario_result(self.out, "s5"))
 
 
+class HarnessReliabilityTests(unittest.TestCase):
+    """Exit-code preservation, structured failure classification, provenance, and s11 registration."""
+
+    def test_run_summary_preserves_nonzero_lanes_exit_code(self):
+        steps = [{"step": "s5", "exit": 0, "elapsed_s": 10.0, "budget_wait_s": 0.0}]
+        scenarios = [{"scenario": "s5", "ok": True, "passed": 2, "total": 2, "failed": []}]
+        failed = candidate.run_summary(steps, scenarios, lanes_exit=1)
+        self.assertFalse(failed["ok"])
+        self.assertEqual(failed["lanes_exit"], 1)
+        passed = candidate.run_summary(steps, scenarios, lanes_exit=0)
+        self.assertTrue(passed["ok"])
+        self.assertEqual(passed["lanes_exit"], 0)
+
+    def test_classify_failure_distinguishes_harness_app_and_unknown(self):
+        self.assertEqual(candidate.classify_failure({"ok": True, "steps": [], "scenarios": []})["category"], "none")
+        harness_fail = candidate.classify_failure({
+            "ok": False,
+            "error": "browser runtime: installing the pinned headless Chromium failed",
+            "steps": [],
+            "scenarios": [],
+        })
+        self.assertEqual(harness_fail["category"], "harness")
+        app_fail = candidate.classify_failure({
+            "ok": False,
+            "steps": [{"step": "s11", "exit": 1}],
+            "scenarios": [{"scenario": "s11", "ok": False, "passed": 3, "total": 4, "failed": ["5th player sees Match full"]}],
+        })
+        self.assertEqual(app_fail["category"], "app")
+        unknown_fail = candidate.classify_failure({
+            "ok": False,
+            "lanes_exit": 137,
+            "steps": [],
+            "scenarios": [],
+        })
+        self.assertEqual(unknown_fail["category"], "unknown")
+
+    def test_collect_provenance_includes_commit_image_and_browser_pin(self):
+        prov = candidate.collect_provenance(ROOT, "nzp-coop:candidate-0123456789ab", "sha256:deadbeef")
+        self.assertRegex(prov["git_commit"], r"^[0-9a-f]{40}$")
+        self.assertIsInstance(prov["git_dirty"], bool)
+        self.assertEqual(prov["image_tag"], "nzp-coop:candidate-0123456789ab")
+        self.assertEqual(prov["image_id"], "sha256:deadbeef")
+        self.assertTrue(prov["playwright_version"])
+        self.assertTrue(prov["node_version"])
+        self.assertGreaterEqual(prov["host_cpus"], 1)
+
+    def test_s11_is_registered_in_lanes_and_candidate(self):
+        self.assertIn("s11", lanes.BROWSER)
+        self.assertIn("s11", lanes.ORDER)
+        self.assertIn("s11", lanes.STARTS)
+        self.assertEqual(candidate.check_steps(["s11"]), ["s11"])
+        sel = lanes.select(["verification/lobby-browsers/s11.mjs"])
+        self.assertEqual(sel["integration"], ["s11"])
+        self.assertEqual(sel["risk"], "standard")
+
+
 if __name__ == "__main__":
     unittest.main()

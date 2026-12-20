@@ -1,6 +1,6 @@
 // Scenario 5 (game-over map): two browsers stay connected until Game Over
 // sends both back to the lobby with the last-match card, and the next match starts.
-import { Client, keepRunningMap, log, sleep, readiness, t, OUT } from './lib.mjs';
+import { Client, keepRunningMap, log, sleep, readiness, deltaSeconds, withinBounds, waitForCondition, t, OUT } from './lib.mjs';
 import fs from 'node:fs';
 import { layoutProblems } from './geometry.mjs';
 
@@ -48,7 +48,17 @@ try {
   const end = Date.now() + 300000;
   const GO = /\[INFO\]: (Game over|Escaped) at round/;
   while (Date.now() < end && lineTime(a, GO) === null && lineTime(b, GO) === null) await sleep(250);
-  await sleep(1500);
+  await waitForCondition(
+    () => ({
+      seenA: lineTime(a, GO),
+      seenB: lineTime(b, GO),
+      statsA: a.lines.filter((l) => /\[STATS\]/.test(l)).length,
+      statsB: b.lines.filter((l) => /\[STATS\]/.test(l)).length,
+    }),
+    (x) => x.seenA !== null && x.seenB !== null && x.statsA >= 2 && x.statsB >= 2,
+    'both browsers Game Over and stats lines',
+    { timeout: 10000, pause: 100 }
+  ).catch(() => {});
   const seenA = lineTime(a, GO), seenB = lineTime(b, GO);
   // A tab that misses the line (or whose console is dropped) is sent back by the lobby (you.ended).
   const go = Math.min(...[seenA, seenB].filter((x) => x !== null));
@@ -76,13 +86,15 @@ try {
     throw new Error(`${c.label}: lobby not shown within 20 s of Game Over`);
   }));
   const leftA = lineTime(a, /\[launcher\] back to the lobby/), leftB = lineTime(b, /\[launcher\] back to the lobby/);
-  const leaveA = leftA - seenA, leaveB = leftB - seenB;
+  const leaveA = deltaSeconds(leftA, seenA), leaveB = deltaSeconds(leftB, seenB);
   check('each browser shows GAME OVER for about four seconds before leaving', seenA !== null && seenB !== null
-    && [leaveA, leaveB].every((seconds) => seconds >= 3.9 && seconds <= 5.5),
+    && [leaveA, leaveB].every((seconds) => withinBounds(seconds, { min: 3.9, max: 5.5 })),
     { aLeaves: +leaveA.toFixed(1), bLeaves: +leaveB.toFixed(1) });
   // The target: about 5 s from Game Over to the lobby screen.
-  check('lobby screen shown about 5 s after Game Over (same page, no reload)', backA - go <= 5.5 && backB - go <= 5.5,
-    { aSeconds: +(backA - go).toFixed(1), bSeconds: +(backB - go).toFixed(1) });
+  const backDeltaA = deltaSeconds(backA, go), backDeltaB = deltaSeconds(backB, go);
+  check('lobby screen shown about 5 s after Game Over (same page, no reload)',
+    withinBounds(backDeltaA, { max: 5.5 }) && withinBounds(backDeltaB, { max: 5.5 }),
+    { aSeconds: +backDeltaA.toFixed(1), bSeconds: +backDeltaB.toFixed(1) });
   // The lobby answers at once afterwards (no reload or engine teardown blocking it).
   let maxGap = 0;
   for (let i = 0, prev = Date.now(); i < 20; i++) { await b.state(); const now = Date.now(); maxGap = Math.max(maxGap, now - prev); prev = now; await sleep(100); }
@@ -91,11 +103,11 @@ try {
   const focus0 = await a.page.evaluate(() => document.activeElement?.id || document.activeElement?.tagName);
   await a.page.focus('#match-card-toggle');
   await a.page.keyboard.press('Enter');
-  await sleep(300);
-  const afterEnter = await card(a);
+  const afterEnter = await waitForCondition(() => card(a), (c) => c && c.toggle === 'Show', 'match card collapsed via Enter', { timeout: 5000, pause: 50 }).catch(() => card(a));
   check('keyboard works in the lobby after Game Over (focus on the title; Enter on Hide collapses the card)', focus0 === 'launch-title' && afterEnter && afterEnter.toggle === 'Show', { focus0, toggle: afterEnter?.toggle });
   await a.page.focus('#match-card-toggle');
   await a.page.keyboard.press('Enter');
+  await waitForCondition(() => card(a), (c) => c && c.toggle === 'Hide', 'match card restored via Enter', { timeout: 5000, pause: 50 }).catch(() => {});
   check('lobby page stays responsive (page.evaluate answers within 1 s) and is not reloaded after Game Over', maxGap < 1000 && navs[0] === 0 && navs[1] === 0, { slowestAnswerMs: maxGap, reloads: navs });
   const ca = await card(a);
   check('last-match card with both players, own row highlighted', ca && /AT ROUND \d+/.test(ca.head) && ca.rows.length === 2 && ca.rows.some((r) => r.me && r.cells[0] === NA), ca);
@@ -109,14 +121,13 @@ try {
   await b.shot('s5-03-lobby-card-phone', 'acceptance');
   await layout(b, '390x844 with the card shown');
   await b.page.locator('#match-card button').click();
-  await sleep(300);
-  const hidden = await card(b);
+  const hidden = await waitForCondition(() => card(b), (c) => c && c.toggle === 'Show', 'match card hidden', { timeout: 5000, pause: 50 }).catch(() => card(b));
   check('Hide collapses the card, Show brings it back', hidden && hidden.rows.length === 0 && hidden.toggle === 'Show', hidden);
   await b.shot('s5-04-card-hidden-phone', 'acceptance');
   await layout(b, '390x844 with the card hidden');
   await b.page.locator('#match-card button').click();
-  await sleep(300);
-  check('Show restores it', (await card(b))?.rows.length === 2);
+  const restored = await waitForCondition(() => card(b), (c) => c && c.rows.length === 2, 'match card shown again', { timeout: 5000, pause: 50 }).catch(() => card(b));
+  check('Show restores it', restored?.rows.length === 2);
   // Next match straight away.
   // Both players go into the next match: Bob Ready, then the host's Start now. Each Match
   // chooses its own map; the Host keeps the running one.

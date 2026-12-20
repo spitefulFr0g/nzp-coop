@@ -228,17 +228,121 @@ def step_result(out: Path, step: str) -> dict:
     return check_result(out, step) if step in CHECKS else scenario_result(out, step)
 
 
-def run_summary(steps: list[dict], scenarios: list[dict]) -> dict:
-    """Pass only when every step exited 0, every scenario ran and passed, and something ran."""
+def run_summary(steps: list[dict], scenarios: list[dict], *, lanes_exit: int = 0) -> dict:
+    """Pass only when the runner exited 0, every step exited 0, every scenario ran and passed, and something ran."""
     ran = {s.get("step") for s in steps}
-    ok = (bool(steps) and bool(scenarios) and all(s.get("exit") == 0 for s in steps)
+    ok = (lanes_exit == 0 and bool(steps) and bool(scenarios) and all(s.get("exit") == 0 for s in steps)
           and all(s["ok"] for s in scenarios) and all(s["scenario"] in ran for s in scenarios))
-    return {"ok": ok, "budget_wait_s": round(sum(float(s.get("budget_wait_s") or 0) for s in steps), 3),
+    return {"ok": ok, "lanes_exit": lanes_exit,
+            "budget_wait_s": round(sum(float(s.get("budget_wait_s") or 0) for s in steps), 3),
             "steps": steps, "scenarios": scenarios}
+
+
+_HARNESS_ERROR_PATTERNS = (
+    "browser runtime:",
+    "missing prerequisites",
+    "start budget:",
+    "docker build failed",
+    "docker run failed",
+    "docker cp of",
+    "nzp_container is",
+    "wrote no record",
+    "unreadable record",
+    "malformed record",
+    "recorded no checks",
+    "target page, context or browser has been closed",
+    "browsertype.launch",
+)
+_APP_ERROR_PATTERNS = (
+    "an assertion failed; see scenarios.log",
+    "stopped while starting",
+    "was not ready within",
+)
+
+
+def classify_failure(summary: dict, *, log_text: str = "") -> dict:
+    """Classify a candidate run outcome into none, harness, app, or unknown with explicit reasons."""
+    if summary.get("ok"):
+        return {"category": "none", "reasons": []}
+    harness_reasons: list[str] = []
+    app_reasons: list[str] = []
+
+    top_error = str(summary.get("error") or "")
+    low_error = top_error.lower()
+    if top_error:
+        if any(p in low_error for p in _APP_ERROR_PATTERNS):
+            app_reasons.append(top_error)
+        elif any(p in low_error for p in _HARNESS_ERROR_PATTERNS):
+            harness_reasons.append(top_error)
+
+    for scen in summary.get("scenarios", []):
+        if scen.get("ok"):
+            continue
+        name = scen.get("scenario", "?")
+        err = str(scen.get("error") or "")
+        low = err.lower()
+        failed_checks = [str(f) for f in scen.get("failed") or []]
+        if err:
+            if any(p in low for p in _APP_ERROR_PATTERNS):
+                app_reasons.append(f"{name}: {err}")
+            elif any(p in low for p in _HARNESS_ERROR_PATTERNS):
+                harness_reasons.append(f"{name}: {err}")
+        for check_name in failed_checks:
+            if check_name in ("scenario error", "scenario finished"):
+                low_log = log_text.lower()
+                if any(p in low_log for p in _HARNESS_ERROR_PATTERNS):
+                    harness_reasons.append(f"{name}: {check_name}")
+                else:
+                    app_reasons.append(f"{name}: {check_name}")
+            else:
+                app_reasons.append(f"{name}: {check_name}")
+
+    if app_reasons:
+        return {"category": "app", "reasons": app_reasons + harness_reasons}
+    if harness_reasons:
+        return {"category": "harness", "reasons": harness_reasons}
+    lanes_exit = summary.get("lanes_exit")
+    reasons = [f"lanes_exit={lanes_exit}"] if lanes_exit not in (0, None) else []
+    if top_error:
+        reasons.append(top_error)
+    return {"category": "unknown", "reasons": reasons or ["unclassified failure"]}
+
+
+def collect_provenance(root: Path, image_tag: str | None, image_id: str | None) -> dict:
+    """Record commit, dirty status, image identity, pinned browser runtime, and host CPU count."""
+    root = Path(root)
+    def cmd(*argv: str) -> str | None:
+        proc = subprocess.run(argv, cwd=root, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
+        return proc.stdout.strip() if proc.returncode == 0 else None
+
+    commit = cmd("git", "rev-parse", "HEAD")
+    dirty = bool(cmd("git", "status", "--porcelain"))
+    pw_version = None
+    lock_path = root / "verification" / "browser-runtime" / "package-lock.json"
+    if lock_path.exists():
+        try:
+            lock = json.loads(lock_path.read_text())
+            pw_version = (lock.get("packages", {}).get("node_modules/playwright-core", {}).get("version")
+                          or lock.get("dependencies", {}).get("playwright-core", {}).get("version"))
+        except (OSError, ValueError):
+            pw_version = None
+    return {
+        "git_commit": commit,
+        "git_dirty": dirty,
+        "image_tag": image_tag,
+        "image_id": image_id,
+        "playwright_version": pw_version,
+        "node_version": cmd("node", "--version"),
+        "python_version": sys.version.split()[0],
+        "host_cpus": os.cpu_count() or 1,
+    }
 
 
 def summary_text(summary: dict) -> str:
     lines = [f"candidate run: {'PASS' if summary['ok'] else 'FAIL'}"]
+    fc = summary.get("failure_classification")
+    if not summary.get("ok") and isinstance(fc, dict) and fc.get("category") not in (None, "none"):
+        lines.append(f"failure classification: {fc['category']}" + (f" ({'; '.join(fc['reasons'])})" if fc.get("reasons") else ""))
     if summary.get("budget_wait_s"):
         lines.append(f"waited {summary['budget_wait_s']:.0f} s for start budget (the game allows 6 starts per 300 s)")
     for step in summary["steps"]:
@@ -454,13 +558,16 @@ def wait_for_container(h: Harness, run: Run, timeout: float = 180.0) -> None:
 
 
 def keep_evidence(h: Harness, run: Run) -> None:
-    """The supervisor's published records and the container log, before teardown. These are
-    files the supervisor writes and its own status reply, never a query to the game."""
+    """The supervisor's published records, resource snapshot, and the container log, before teardown.
+    These are files the supervisor writes and its own status reply, never a query to the game."""
     folder = run.out / "supervisor"
     folder.mkdir(exist_ok=True)
     (folder / "status.json").write_text(h.capture(["docker", "exec", run.name, "nzp-ctl", "status"]).stdout)
     for name in ("readiness.json", "state.json", "map.json"):
         (folder / name).write_text(h.capture(["docker", "exec", run.name, "cat", f"/run/nzp/game/{name}"]).stdout)
+    stats = h.capture(["docker", "stats", "--no-stream", "--format", "{{.CPUPerc}} {{.MemUsage}} {{.PIDs}}", run.name])
+    if stats.returncode == 0 and stats.stdout.strip():
+        (folder / "resources.txt").write_text(stats.stdout)
     logs = h.capture(["docker", "logs", run.name])
     (run.out / "container.log").write_text(logs.stdout + logs.stderr)
 
@@ -511,10 +618,14 @@ def main(argv: list[str] | None = None) -> int:
     h.say(f"run {run_id}: output in {out.relative_to(ROOT)}")
     summary: dict = {"ok": False, "steps": [], "scenarios": []}
     run = None
+    image: str | None = None
+    image_id: str | None = None
     started = time.monotonic()
     try:
         provision_runtime(h)
         image, how = ensure_image(h)
+        insp = h.capture(["docker", "image", "inspect", "--format", "{{.Id}}", image])
+        image_id = insp.stdout.strip() if insp.returncode == 0 else None
         fixtures = None
         if fixture_body is not None:
             fixtures = out / "fixtures.json"
@@ -530,14 +641,14 @@ def main(argv: list[str] | None = None) -> int:
         if any(s in CHECKS for s in steps) and h.run(manifest_command(run)).returncode != 0:
             raise RuntimeError("docker cp of /opt/nzp/manifest.json failed; see harness.log")
         lanes_summary = out / "lanes.json"
-        h.run([sys.executable, "-B", "verification/lanes.py", "integration", "--container", run.name,
-               "--steps", *steps, "--summary", str(lanes_summary), "--budget-timeout", str(args.budget_timeout)],
-              log=out / "scenarios.log", env=scenario_environment(os.environ, run, RUNTIME_DIR), echo=True)
+        lanes_proc = h.run([sys.executable, "-B", "verification/lanes.py", "integration", "--container", run.name,
+                            "--steps", *steps, "--summary", str(lanes_summary), "--budget-timeout", str(args.budget_timeout)],
+                           log=out / "scenarios.log", env=scenario_environment(os.environ, run, RUNTIME_DIR), echo=True)
         records = json.loads(lanes_summary.read_text())["records"] if lanes_summary.exists() else []
         step_records = [{k: r.get(k) for k in ("step", "exit", "elapsed_s", "budget_wait_s", "note") if k in r}
                         for r in records]
-        summary = run_summary(step_records, [step_result(out, s) for s in steps])
-        summary["image"] = {"tag": image, "how": how}
+        summary = run_summary(step_records, [step_result(out, s) for s in steps], lanes_exit=lanes_proc.returncode)
+        summary["image"] = {"tag": image, "id": image_id, "how": how}
     except Exception as error:  # noqa: BLE001 - every failure ends in a summary and teardown
         h.say(f"ERROR: {error}", note=True)
         summary["error"] = str(error)
@@ -548,6 +659,12 @@ def main(argv: list[str] | None = None) -> int:
             except Exception as error:  # noqa: BLE001
                 h.say(f"evidence: {error}", note=True)
             teardown(h, run, args.keep_profiles)
+        scenarios_log = (out / "scenarios.log").read_text(errors="replace") if (out / "scenarios.log").exists() else ""
+        summary["failure_classification"] = classify_failure(summary, log_text=scenarios_log)
+        summary["provenance"] = collect_provenance(ROOT, image, image_id)
+        res_file = out / "supervisor" / "resources.txt"
+        if res_file.exists():
+            summary["provenance"]["container_resources"] = res_file.read_text().strip()
         summary.update(run_id=run_id, output=str(out.relative_to(ROOT)), elapsed_s=round(time.monotonic() - started, 1),
                        notes=h.notes)
         if run is not None:
