@@ -33,7 +33,10 @@ services:
       nzp.preview.project: "${NZP_PREVIEW_PROJECT:?set NZP_PREVIEW_PROJECT}"
       nzp.preview.branch: "${NZP_PREVIEW_BRANCH:?set NZP_PREVIEW_BRANCH}"
       nzp.preview.commit: "${NZP_PREVIEW_COMMIT:?set NZP_PREVIEW_COMMIT}"
+      nzp.preview.dirty: "${NZP_PREVIEW_DIRTY:-false}"
       nzp.preview.image: "${NZP_IMAGE:?set NZP_IMAGE}"
+      nzp.preview.image_id: "${NZP_PREVIEW_IMAGE_ID:-unknown}"
+      nzp.preview.image_how: "${NZP_PREVIEW_IMAGE_HOW:-unknown}"
       nzp.preview.owner: "${NZP_PREVIEW_OWNER:-local}"
 
 volumes:
@@ -44,6 +47,10 @@ volumes:
       nzp.preview.project: "${NZP_PREVIEW_PROJECT:?set NZP_PREVIEW_PROJECT}"
       nzp.preview.branch: "${NZP_PREVIEW_BRANCH:?set NZP_PREVIEW_BRANCH}"
       nzp.preview.commit: "${NZP_PREVIEW_COMMIT:?set NZP_PREVIEW_COMMIT}"
+      nzp.preview.dirty: "${NZP_PREVIEW_DIRTY:-false}"
+      nzp.preview.image: "${NZP_IMAGE:?set NZP_IMAGE}"
+      nzp.preview.image_id: "${NZP_PREVIEW_IMAGE_ID:-unknown}"
+      nzp.preview.image_how: "${NZP_PREVIEW_IMAGE_HOW:-unknown}"
       nzp.preview.owner: "${NZP_PREVIEW_OWNER:-local}"
 
 networks:
@@ -54,4 +61,8 @@ networks:
       nzp.preview.project: "${NZP_PREVIEW_PROJECT:?set NZP_PREVIEW_PROJECT}"
       nzp.preview.branch: "${NZP_PREVIEW_BRANCH:?set NZP_PREVIEW_BRANCH}"
       nzp.preview.commit: "${NZP_PREVIEW_COMMIT:?set NZP_PREVIEW_COMMIT}"
+      nzp.preview.dirty: "${NZP_PREVIEW_DIRTY:-false}"
+      nzp.preview.image: "${NZP_IMAGE:?set NZP_IMAGE}"
+      nzp.preview.image_id: "${NZP_PREVIEW_IMAGE_ID:-unknown}"
+      nzp.preview.image_how: "${NZP_PREVIEW_IMAGE_HOW:-unknown}"
       nzp.preview.owner: "${NZP_PREVIEW_OWNER:-local}"

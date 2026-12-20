@@ -61,7 +61,10 @@ ID_LABEL = "nzp.preview.id"
 PROJECT_LABEL = "nzp.preview.project"
 BRANCH_LABEL = "nzp.preview.branch"
 COMMIT_LABEL = "nzp.preview.commit"
+DIRTY_LABEL = "nzp.preview.dirty"
 IMAGE_LABEL = "nzp.preview.image"
+IMAGE_ID_LABEL = "nzp.preview.image_id"
+IMAGE_HOW_LABEL = "nzp.preview.image_how"
 OWNER_LABEL = "nzp.preview.owner"
 COMPOSE_PROJECT_LABEL = "com.docker.compose.project"
 
@@ -122,7 +125,10 @@ class PreviewSpec:
             PROJECT_LABEL: self.project,
             BRANCH_LABEL: self.git_branch,
             COMMIT_LABEL: self.git_commit,
+            DIRTY_LABEL: "true" if self.git_dirty else "false",
             IMAGE_LABEL: self.image_tag,
+            IMAGE_ID_LABEL: self.image_id or "unknown",
+            IMAGE_HOW_LABEL: self.image_how,
             OWNER_LABEL: self.owner,
         }
 
@@ -298,6 +304,9 @@ def render_preview_env(spec: PreviewSpec) -> str:
         ("NZP_PREVIEW_PROJECT", spec.project),
         ("NZP_PREVIEW_BRANCH", spec.git_branch),
         ("NZP_PREVIEW_COMMIT", spec.git_commit),
+        ("NZP_PREVIEW_DIRTY", "true" if spec.git_dirty else "false"),
+        ("NZP_PREVIEW_IMAGE_ID", spec.image_id or "unknown"),
+        ("NZP_PREVIEW_IMAGE_HOW", spec.image_how),
         ("NZP_PREVIEW_OWNER", spec.owner),
     ]
     for key, val in rows:
@@ -459,6 +468,27 @@ def _safe_state_dir(state_root: Path, preview_id: str) -> Path:
     return target
 
 
+def compose_subprocess_env(environ: Mapping[str, str]) -> dict[str, str]:
+    """Strip all ambient NZP_* and COMPOSE_* variables so preview.env and CLI flags are authoritative."""
+    return {
+        k: v for k, v in environ.items()
+        if not k.startswith("NZP_") and not k.startswith("COMPOSE_")
+    }
+
+
+def _is_not_found_inspect_error(stderr: str) -> bool:
+    low = stderr.lower()
+    return any(
+        needle in low
+        for needle in (
+            "no such object",
+            "no such container",
+            "no such network",
+            "no such volume",
+        )
+    )
+
+
 # ---- real Docker CLI adapter ---------------------------------------------------------
 class SubprocessDocker:
     """Real Docker CLI adapter. Never calls any `docker * prune` command."""
@@ -482,25 +512,39 @@ class SubprocessDocker:
             "--env-file", str(env_file),
             "up", "-d", "--no-build",
         ]
-        # Strip any ambient password/bind vars from parent env so compose.preview.yaml + env_file are authoritative.
-        clean_env = {
-            k: v for k, v in os.environ.items()
-            if k not in ("NZP_BIND_ADDRESS", "NZP_OWNER_PASSWORD", "NZP_PLAYER_PASSWORD")
-        }
-        proc = self._run(argv, env=clean_env)
+        proc = self._run(argv, env=compose_subprocess_env(os.environ))
         return proc.returncode, (proc.stdout + proc.stderr).strip()
+
+    def _parse_inspect_json(self, kind: str, stdout: str) -> list[dict]:
+        try:
+            data = json.loads(stdout)
+        except ValueError as exc:
+            raise RuntimeError(f"docker {kind} inspect returned invalid JSON: {exc}") from None
+        if not isinstance(data, list):
+            raise RuntimeError(f"docker {kind} inspect returned unexpected payload type")
+        return data
 
     def _inspect_ids(self, kind: str, ids: list[str]) -> list[dict]:
         if not ids:
             return []
         proc = self._run(["docker", kind, "inspect", *ids])
-        if proc.returncode != 0 or not proc.stdout.strip():
-            return []
-        try:
-            data = json.loads(proc.stdout)
-        except ValueError:
-            return []
-        return data if isinstance(data, list) else []
+        if proc.returncode == 0:
+            return self._parse_inspect_json(kind, proc.stdout)
+        if not _is_not_found_inspect_error(proc.stderr):
+            raise RuntimeError(f"docker {kind} inspect failed (exit {proc.returncode}): {proc.stderr.strip()}")
+        # One or more resources disappeared concurrently; inspect individually and fail on any real error.
+        items: list[dict] = []
+        for item_id in ids:
+            single = self._run(["docker", kind, "inspect", item_id])
+            if single.returncode == 0:
+                items.extend(self._parse_inspect_json(kind, single.stdout))
+            elif _is_not_found_inspect_error(single.stderr):
+                continue
+            else:
+                raise RuntimeError(
+                    f"docker {kind} inspect {item_id} failed (exit {single.returncode}): {single.stderr.strip()}"
+                )
+        return items
 
     def list_containers(self) -> list[dict]:
         proc = self._run(["docker", "ps", "-aq", "--no-trunc"])
@@ -990,7 +1034,10 @@ def list_previews(
                 "project": labels.get(PROJECT_LABEL, ""),
                 "git_branch": labels.get(BRANCH_LABEL, ""),
                 "git_commit": labels.get(COMMIT_LABEL, ""),
+                "git_dirty": labels.get(DIRTY_LABEL) == "true",
                 "image_tag": labels.get(IMAGE_LABEL, ""),
+                "image_id": labels.get(IMAGE_ID_LABEL, ""),
+                "image_how": labels.get(IMAGE_HOW_LABEL, ""),
                 "owner": labels.get(OWNER_LABEL, ""),
                 "status": "orphaned-no-metadata",
                 "live_containers": [],

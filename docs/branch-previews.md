@@ -66,7 +66,7 @@ python3 verification/preview.py stop <preview_id>
 - `nzp.preview.managed=true`
 - `nzp.preview.id=<preview_id>`
 - `nzp.preview.project=nzp-prev-<preview_id>`
-- `nzp.preview.branch`, `nzp.preview.commit`, `nzp.preview.image`, `nzp.preview.owner`
+- `nzp.preview.branch`, `nzp.preview.commit`, `nzp.preview.dirty`, `nzp.preview.image`, `nzp.preview.image_id`, `nzp.preview.image_how`, `nzp.preview.owner`
 
 `verification/preview.py stop`:
 

@@ -427,6 +427,9 @@ class ComposeConfigOverrideTests(unittest.TestCase):
             "NZP_PREVIEW_PROJECT": "nzp-prev-cfg-1",
             "NZP_PREVIEW_BRANCH": "sam/cfg",
             "NZP_PREVIEW_COMMIT": "abcdef0123456789",
+            "NZP_PREVIEW_DIRTY": "true",
+            "NZP_PREVIEW_IMAGE_ID": "sha256:deadbeef",
+            "NZP_PREVIEW_IMAGE_HOW": "reused",
             "NZP_PREVIEW_OWNER": "tester",
         }
         proc = subprocess.run(
@@ -450,10 +453,101 @@ class ComposeConfigOverrideTests(unittest.TestCase):
         self.assertEqual(svc["labels"]["nzp.preview.id"], "cfg-1")
         self.assertEqual(svc["labels"]["nzp.preview.project"], "nzp-prev-cfg-1")
         self.assertEqual(svc["labels"]["nzp.preview.commit"], "abcdef0123456789")
+        self.assertEqual(svc["labels"]["nzp.preview.dirty"], "true")
+        self.assertEqual(svc["labels"]["nzp.preview.image_id"], "sha256:deadbeef")
+        self.assertEqual(svc["labels"]["nzp.preview.image_how"], "reused")
         self.assertEqual(cfg["volumes"]["nzp-data"]["labels"]["nzp.preview.managed"], "true")
+        self.assertEqual(cfg["volumes"]["nzp-data"]["labels"]["nzp.preview.dirty"], "true")
+        self.assertEqual(cfg["volumes"]["nzp-data"]["labels"]["nzp.preview.image_id"], "sha256:deadbeef")
+        self.assertEqual(cfg["volumes"]["nzp-data"]["labels"]["nzp.preview.image_how"], "reused")
         self.assertEqual(cfg["networks"]["default"]["labels"]["nzp.preview.managed"], "true")
+        self.assertEqual(cfg["networks"]["default"]["labels"]["nzp.preview.dirty"], "true")
+        self.assertEqual(cfg["networks"]["default"]["labels"]["nzp.preview.image_id"], "sha256:deadbeef")
+        self.assertEqual(cfg["networks"]["default"]["labels"]["nzp.preview.image_how"], "reused")
         self.assertNotIn("must-not-appear-in-config", proc.stdout)
         self.assertNotIn("also-must-not-appear", proc.stdout)
+
+    def test_ambient_nzp_and_compose_vars_are_stripped_before_compose_up(self):
+        ambient = {
+            "PATH": "/usr/bin",
+            "DOCKER_HOST": "unix:///var/run/docker.sock",
+            "NZP_MAX_PLAYERS": "8",
+            "NZP_IMAGE": "evil:latest",
+            "NZP_PLAYER_HOST_PORT": "9999",
+            "NZP_PREVIEW_SECRETS_DIR": "/tmp/hijack",
+            "NZP_PREVIEW_ID": "hijack",
+            "NZP_PREVIEW_PROJECT": "nzp-personal",
+            "COMPOSE_PROJECT_NAME": "nzp-personal",
+            "COMPOSE_FILE": "other.yaml",
+        }
+        cleaned = preview.compose_subprocess_env(ambient)
+        self.assertEqual(cleaned, {"PATH": "/usr/bin", "DOCKER_HOST": "unix:///var/run/docker.sock"})
+
+        adapter = preview.SubprocessDocker(ROOT)
+        captured = {}
+        def fake_run(argv, *, env=None):
+            captured["argv"] = argv
+            captured["env"] = env
+            return subprocess.CompletedProcess(argv, 0, stdout="", stderr="")
+        with mock.patch.dict(os.environ, ambient, clear=True):
+            with mock.patch.object(adapter, "_run", side_effect=fake_run):
+                code, _ = adapter.compose_up("nzp-prev-demo-1", Path("/tmp/preview.env"), labels={})
+        self.assertEqual(code, 0)
+        self.assertEqual(captured["env"], {"PATH": "/usr/bin", "DOCKER_HOST": "unix:///var/run/docker.sock"})
+
+    def test_inspect_failure_raises_and_cannot_certify_cleanup_or_purge_metadata(self):
+        adapter = preview.SubprocessDocker(ROOT)
+
+        # Non-not-found daemon error must raise
+        with mock.patch.object(
+            adapter, "_run",
+            return_value=subprocess.CompletedProcess([], 1, stdout="", stderr="permission denied"),
+        ):
+            with self.assertRaises(RuntimeError):
+                adapter._inspect_ids("container", ["cid-1"])
+
+        # Invalid JSON must raise
+        with mock.patch.object(
+            adapter, "_run",
+            return_value=subprocess.CompletedProcess([], 0, stdout="{not-json", stderr=""),
+        ):
+            with self.assertRaises(RuntimeError):
+                adapter._inspect_ids("container", ["cid-1"])
+
+        # Concurrent disappearance of one ID still inspects remaining IDs cleanly
+        def vanish_run(argv, *, env=None):
+            if argv == ["docker", "container", "inspect", "cid-gone", "cid-live"]:
+                return subprocess.CompletedProcess(argv, 1, stdout="", stderr="Error: No such container: cid-gone")
+            if argv == ["docker", "container", "inspect", "cid-gone"]:
+                return subprocess.CompletedProcess(argv, 1, stdout="", stderr="Error: No such container: cid-gone")
+            if argv == ["docker", "container", "inspect", "cid-live"]:
+                return subprocess.CompletedProcess(argv, 0, stdout='[{"Id": "cid-live"}]', stderr="")
+            raise AssertionError(f"unexpected argv: {argv}")
+
+        with mock.patch.object(adapter, "_run", side_effect=vanish_run):
+            items = adapter._inspect_ids("container", ["cid-gone", "cid-live"])
+        self.assertEqual(items, [{"Id": "cid-live"}])
+
+        # Cleanup with failing inspect must raise and keep metadata intact (never purge)
+        failing_docker = FakeDocker()
+        failing_docker.list_containers = mock.Mock(side_effect=RuntimeError("docker container inspect failed"))
+        with tempfile.TemporaryDirectory() as tmp:
+            state_dir = Path(tmp) / "inspect-fail-1"
+            state_dir.mkdir(parents=True)
+            meta_path = state_dir / "metadata.json"
+            meta_path.write_text(json.dumps({
+                "preview_id": "inspect-fail-1",
+                "project": "nzp-prev-inspect-fail-1",
+                "bind_address": "127.0.0.1",
+                "labels": {
+                    "nzp.preview.managed": "true",
+                    "nzp.preview.id": "inspect-fail-1",
+                    "nzp.preview.project": "nzp-prev-inspect-fail-1",
+                },
+            }))
+            with self.assertRaises(RuntimeError):
+                preview.fenced_cleanup("inspect-fail-1", state_root=Path(tmp), docker=failing_docker, purge=True)
+            self.assertTrue(meta_path.exists())
 
 
 if __name__ == "__main__":
