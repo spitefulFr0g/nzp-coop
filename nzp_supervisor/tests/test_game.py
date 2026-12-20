@@ -229,7 +229,13 @@ class LogAndBudgetTests(ControllerTestCase):
 
     async def test_status_payload_is_the_documented_shape(self):
         status = self.controller.status()
-        self.assertEqual(set(status), {"active_state", "sub_state", "run_id", "result", "exit_status", "map", "starts_in_window"})
+        self.assertEqual(
+            set(status),
+            {
+                "active_state", "sub_state", "run_id", "result", "exit_status", "map", "starts_in_window",
+                "max_players", "next_max_players", "saved_player_limit", "max_players_ceiling",
+            },
+        )
 
 
 SEL_A, SEL_B, SEL_C, TRY_1, TRY_2 = "a" * 16, "b" * 16, "c" * 16, "1" * 16, "2" * 16
@@ -790,6 +796,101 @@ class StartupReadinessTests(ControllerTestCase):
         await self.controller.start(wait=False)
         await self.until(lambda: len(self.probes) == 1)
         self.assertFalse(limiter.try_acquire())
+
+
+class PlayerLimitControllerTests(ControllerTestCase):
+    """Owner player-limit toggles persist, never kick active matches, and apply at next match."""
+
+    async def test_toggle_defers_while_running_and_applies_on_next_match_even_same_map(self):
+        saved: list[int] = []
+        rendered: list[int] = []
+        self.controller = self.make(
+            max_players=8,
+            max_players_ceiling=8,
+            saved_player_limit=8,
+            save_player_limit=saved.append,
+            on_before_launch=rendered.append,
+        )
+        await self.controller.publish_initial()
+        self.assertEqual(self.readiness()["max_players"], 8)
+        self.assertEqual(self.readiness()["next_max_players"], 8)
+
+        # Start on ndu with 8 players; active player Alice is playing.
+        self.players = ["Alice"]
+        self.assertTrue((await self.controller.start(wait=True, timeout=5))["ok"])
+        first_run = self.controller.status()["run_id"]
+        self.assertEqual(rendered, [8])
+        self.assertEqual(self.readiness()["max_players"], 8)
+        self.assertEqual(self.readiness()["next_max_players"], 8)
+
+        # Owner toggles to classic 4 while Alice is playing: no restart, no kick, pending shown.
+        reply = await self.controller.set_player_limit(4)
+        self.assertTrue(reply["ok"])
+        self.assertEqual(saved, [4])
+        self.assertEqual(reply["max_players"], 8)
+        self.assertEqual(reply["running_max_players"], 8)
+        self.assertEqual(reply["next_max_players"], 4)
+        self.assertTrue(reply["pending"])
+        self.assertEqual(self.controller.status()["run_id"], first_run)
+        self.assertEqual(self.controller.status()["starts_in_window"], 1)
+        self.assertEqual(self.readiness()["max_players"], 8)
+        self.assertEqual(self.readiness()["next_max_players"], 4)
+        self.assertEqual(self.readiness()["saved_player_limit"], 4)
+
+        # Reversing back to 8 before next match clears pending with zero restarts.
+        reply = await self.controller.set_player_limit(8)
+        self.assertTrue(reply["ok"])
+        self.assertFalse(reply["pending"])
+        self.assertEqual(self.controller.status()["run_id"], first_run)
+        self.assertEqual(self.controller.status()["starts_in_window"], 1)
+
+        # Toggle to 4 again; Lobby prepares the SAME running map (ndu) for the next match.
+        reply = await self.controller.set_player_limit(4)
+        self.assertTrue(reply["pending"])
+        prep = await self.prepare("ndu", SEL_A, TRY_1)
+        self.assertEqual((prep["ok"], prep["outcome"]), (True, "preparing"))
+        await self.until(lambda: (self.readiness().get("preparation") or {}).get("state") == "waiting")
+        # Still running old 8-player server while Alice is on it!
+        self.assertEqual(self.controller.status()["run_id"], first_run)
+        self.assertEqual(self.readiness()["max_players"], 8)
+
+        # Alice leaves: server empties and restarts on ndu with 4 slots.
+        self.players = []
+        await self.until(lambda: self.readiness().get("max_players") == 4 and self.readiness().get("state") == "ready")
+        self.assertNotEqual(self.controller.status()["run_id"], first_run)
+        self.assertEqual(rendered, [8, 4])
+        self.assertEqual(self.readiness()["next_max_players"], 4)
+        self.assertEqual(self.readiness()["selection"], SEL_A)
+        self.assertEqual(self.readiness()["attempt"], TRY_1)
+
+    async def test_ceiling_constrains_toggle_and_stopped_toggle_applies_on_start(self):
+        saved: list[int] = []
+        rendered: list[int] = []
+        self.controller = self.make(
+            max_players=6,
+            max_players_ceiling=6,
+            saved_player_limit=8,
+            save_player_limit=saved.append,
+            on_before_launch=rendered.append,
+        )
+        await self.controller.publish_initial()
+        self.assertEqual(self.readiness()["max_players"], 6)
+        self.assertEqual(self.readiness()["next_max_players"], 6)
+        self.assertEqual(self.readiness()["max_players_ceiling"], 6)
+
+        reply = await self.controller.set_player_limit(4)
+        self.assertTrue(reply["ok"])
+        self.assertEqual((reply["max_players"], reply["next_max_players"], reply["pending"]), (4, 4, False))
+        self.assertEqual(rendered, [4])
+
+        # Re-enabling 8-player mode is still capped by NZP_MAX_PLAYERS=6.
+        reply = await self.controller.set_player_limit(8)
+        self.assertTrue(reply["ok"])
+        self.assertTrue(reply["constrained"])
+        self.assertEqual((reply["saved_limit"], reply["max_players"], reply["next_max_players"]), (8, 6, 6))
+        self.assertTrue((await self.controller.start(wait=True, timeout=5))["ok"])
+        self.assertEqual(rendered[-1], 6)
+        self.assertEqual(self.readiness()["max_players"], 6)
 
 
 if __name__ == "__main__":

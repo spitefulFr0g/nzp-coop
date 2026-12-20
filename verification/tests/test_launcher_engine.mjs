@@ -48,6 +48,7 @@ function startEnginePage(name = 'Alice', { lobbyAnswer = null, wasmResponse = nu
   const document = new Proxy(stub(), {
     get(target, key) {
       if (key === 'getElementById') return (id) => (elements[id] ||= stub());
+      if (key === 'createTextNode') return (text) => String(text);
       return target[key];
     },
   });
@@ -497,4 +498,53 @@ test('startGame requests high-performance WebGL context with safe fallback', asy
   assert.equal(fallbackThrow, nativeCtx);
   assert.deepEqual(clone(calls[5]), { type: 'webgl2', attrs: { antialias: true, powerPreference: 'high-performance' } });
   assert.deepEqual(clone(calls[6]), { type: 'webgl2', attrs: { antialias: true } });
+});
+
+test('match_full message uses the configured max_players capacity and Game Over stats accept up to 16 entries', async () => {
+  for (const cap of [2, 4, 8]) {
+    let shown = null;
+    const p = startEnginePage('Ninth', {
+      lobbyAnswer: () => ({
+        status: { state: 'ready', release_id: RELEASE, release_tag: '0123456789ab', map: 'ndu', map_title: 'Nacht der Untoten', players: [] },
+        map: { name: 'ndu', title: 'Nacht der Untoten', author: 'NZ:P Team', image: false },
+        lobby: {
+          members: [], outside: [], match_running: true, playing: cap, full: true, max_players: cap,
+          countdown: null, countdown_total: 3, waiting_for_server: false, selection: null, ballot: null,
+          notice: null, poll: 2, last_match: null,
+          you: { name: 'Ninth', phase: 'gathering', ready: false, autojoin: false, host: false,
+                 go: false, run: null, via: null, ended: false, release: null, match: null, vote: null },
+        },
+        error: 'match_full',
+      }),
+    });
+    p.elements['launch-message'].replaceChildren = (...nodes) => { shown = nodes.join(''); };
+    await p.settle();
+    assert.equal(shown, `The match is full (${cap} of ${cap}).`, `cap=${cap}`);
+  }
+
+  const p8 = startEnginePage('Player1', {
+    lobbyAnswer: (_body, done) => ({
+      status: { state: 'ready', release_id: RELEASE, release_tag: '0123456789ab', map: 'ndu', map_title: 'Nacht der Untoten', players: [] },
+      map: { name: 'ndu', title: 'Nacht der Untoten', author: 'NZ:P Team', image: false },
+      lobby: {
+        members: [], outside: [], match_running: true, playing: 8, full: true, max_players: 8,
+        countdown: null, countdown_total: 3, waiting_for_server: false, selection: null, ballot: null,
+        notice: null, poll: 2, last_match: null,
+        you: { name: 'Player1', phase: 'playing', ready: false, autojoin: false, host: true,
+               go: done, run: 'run-1', via: 'release', ended: false, release: '1111111111111111', match: '2222222222222222', vote: null },
+      },
+      error: null,
+    }),
+  });
+  await p8.settle();
+  p8.consoleObj.log('Connected to wss://example.com/socket?r=0123456789ab');
+  p8.consoleObj.log('[INFO]: Player1 spawned.');
+  for (let i = 1; i <= 10; i += 1) {
+    p8.consoleObj.log(`[STATS] 4 ${i * 5} 0 1 ${i * 500} Player${i}`);
+  }
+  p8.consoleObj.log('[STATS COUNT] 10');
+  p8.consoleObj.log('[INFO]: Game over at round 4.');
+  await p8.settle();
+  assert.equal(p8.reports.at(-1).game_over?.expected, 10);
+  assert.equal(p8.reports.at(-1).game_over?.stats?.length, 10);
 });
