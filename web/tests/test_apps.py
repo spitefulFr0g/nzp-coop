@@ -158,6 +158,55 @@ class PlayerAuthTests(unittest.TestCase):
         self.assertTrue(ready["ready"])
         self.assertEqual(ready["release_id"], "release-test")
 
+    def test_max_players_defaults_to_eight_and_respects_env_ceiling(self):
+        base_cfg = {
+            "TESTING": True,
+            "SECRET_KEY": "test-auth-secret-maxp",
+            "PLAYER_PASSWORD_HASH": fixture_hash("shared-passphrase"),
+            "PUBLIC_ORIGINS": (PLAYER_ORIGIN,),
+            "GAME_STATE": lambda: dict(self.properties),
+        }
+        with mock.patch.dict("os.environ", {}, clear=False) as env:
+            env.pop("NZP_MAX_PLAYERS", None)
+            app8 = create_auth_app(base_cfg)
+            self.assertEqual(app8.config["MAX_PLAYERS"], 8)
+            client = app8.test_client()
+            with client.session_transaction() as sess:
+                sess["authenticated"] = True
+                sess.permanent = True
+            reply = client.post("/api/lobby", json={"op": "peek"}, headers={"Origin": PLAYER_ORIGIN})
+            self.assertEqual(reply.status_code, 200)
+            self.assertEqual(reply.get_json()["lobby"]["max_players"], 8)
+        for fallback in ("", "invalid"):
+            with mock.patch.dict("os.environ", {"NZP_MAX_PLAYERS": fallback}):
+                self.assertEqual(create_auth_app(base_cfg).config["MAX_PLAYERS"], 8)
+        with mock.patch.dict("os.environ", {"NZP_MAX_PLAYERS": "4"}):
+            self.assertEqual(create_auth_app(base_cfg).config["MAX_PLAYERS"], 4)
+        with mock.patch.dict("os.environ", {"NZP_MAX_PLAYERS": "6"}):
+            self.assertEqual(create_auth_app(base_cfg).config["MAX_PLAYERS"], 6)
+        with mock.patch.dict("os.environ", {"NZP_MAX_PLAYERS": "99"}):
+            self.assertEqual(create_auth_app(base_cfg).config["MAX_PLAYERS"], 8)
+
+    def test_read_game_status_reads_readiness_once_when_active(self):
+        Path(self.readiness).write_text(json.dumps({
+            "state": "ready", "invocation_id": "invocation-current", "updated": 1000,
+            "map_loaded": True, "fteqw_upgrade": True, "map": "ndu", "map_title": "Nacht der Untoten",
+            "max_players": 4, "next_max_players": 4,
+        }))
+        opens = 0
+        real_open = open
+
+        def counting_open(path, *args, **kwargs):
+            nonlocal opens
+            if str(path) == self.readiness:
+                opens += 1
+            return real_open(path, *args, **kwargs)
+
+        with mock.patch("builtins.open", side_effect=counting_open):
+            status = read_game_status("r1", self.readiness, lambda: dict(self.properties), max_age=60, now=lambda: 1030)
+        self.assertEqual(opens, 1)
+        self.assertEqual((status["ready"], status["max_players"], status["next_max_players"]), (True, 4, 4))
+
     def test_status_carries_the_release_tag_for_browsers_without_webcrypto(self):
         # crypto.subtle only exists in secure contexts (HTTPS or localhost); a
         # player on http://<LAN address> needs the tag from the server.
@@ -906,6 +955,82 @@ class OwnerPanelTests(OwnerTestCase):
         self.assertEqual(self.post("/api/start", data={"csrf_token": csrf}).status_code, 503)
         page = self.client.get("/").get_data(as_text=True)
         self.assertIn("Logs are temporarily unavailable", page)
+
+    def test_player_limit_toggle_defaults_to_eight_and_protects_mutation(self):
+        page = self.client.get("/").get_data(as_text=True)
+        self.assertIn('id="eight-player-toggle"', page)
+        self.assertIn('role="switch"', page)
+        self.assertIn('aria-checked="true"', page)
+        self.assertIn("up to 8 players", page)
+        csrf = self.page_csrf()
+        self.assertEqual(self.client.get("/api/max-players").status_code, 405)
+        self.assertEqual(self.post("/api/max-players", origin=None, data={"csrf_token": csrf, "limit": "4"}).status_code, 403)
+        self.assertEqual(self.post("/api/max-players", origin=PLAYER_ORIGIN, data={"csrf_token": csrf, "limit": "4"}).status_code, 403)
+        self.assertEqual(self.post("/api/max-players", data={"csrf_token": "bad", "limit": "4"}).status_code, 403)
+        self.assertEqual(self.app.test_client().post("/api/max-players", data={"csrf_token": csrf, "limit": "4"}, headers={"Origin": OWNER_ORIGIN}).status_code, 401)
+        for bad in ("", "0", "2", "6", "9", "eight", "true"):
+            self.assertEqual(self.post("/api/max-players", data={"csrf_token": csrf, "limit": bad}).status_code, 400, bad)
+        self.assertEqual(self.control.commands(), [])
+
+        # Valid toggle to classic 4 calls set-player-limit without restart.
+        self.control.replies["set-player-limit"] = {
+            "ok": True, "saved_limit": 4, "ceiling": 8,
+            "max_players": 4, "running_max_players": None, "next_max_players": 4,
+            "pending": False, "constrained": False,
+        }
+        changed = self.post("/api/max-players", data={"csrf_token": csrf, "limit": "4"})
+        self.assertEqual(changed.status_code, 200)
+        non_logs = [c for c in self.control.calls if c["cmd"] != "logs"]
+        self.assertEqual(non_logs[-1], {"cmd": "set-player-limit", "limit": 4})
+        self.assertNotIn("restart", self.control.commands())
+        self.assertIn("classic 4-player", changed.get_data(as_text=True).lower())
+
+        # JSON response mode works for valid toggle too.
+        self.control.replies["set-player-limit"] = {
+            "ok": True, "saved_limit": 8, "ceiling": 8,
+            "max_players": 4, "running_max_players": 4, "next_max_players": 8,
+            "pending": True, "constrained": False,
+        }
+        as_json = self.post("/api/max-players", data={"csrf_token": csrf, "limit": "8"}, headers={"Accept": "application/json"})
+        self.assertEqual(as_json.status_code, 200)
+        body = as_json.get_json()
+        self.assertEqual((body["ok"], body["saved_limit"], body["max_players"], body["next_max_players"], body["pending"]),
+                         (True, 8, 4, 8, True))
+
+        # Supervisor failure returns 503 cleanly.
+        self.control.error = ControlError("unavailable")
+        self.assertEqual(self.post("/api/max-players", data={"csrf_token": csrf, "limit": "4"}).status_code, 503)
+
+    def test_player_limit_displays_actual_vs_pending_and_env_ceiling_constraint(self):
+        readiness_path = Path(self.temp.name) / "readiness.json"
+        self.state = {"ActiveState": "active", "InvocationID": "inv-1", "Result": "success"}
+        readiness_path.write_text(json.dumps({
+            "state": "ready", "invocation_id": "inv-1", "updated": int(time.time()),
+            "map_loaded": True, "fteqw_upgrade": True, "map": "ndu", "map_title": "Nacht der Untoten",
+            "max_players": 8, "next_max_players": 4, "saved_player_limit": 4, "max_players_ceiling": 8,
+        }))
+        app = create_admin_app({**self.config(Path(self.temp.name)), "READINESS_FILE": str(readiness_path)})
+        client = app.test_client()
+        self.assertEqual(self.sign_in(client).status_code, 303)
+        page = client.get("/").get_data(as_text=True)
+        self.assertIn('aria-checked="false"', page)
+        self.assertIn("Running now: up to 8 players", page)
+        self.assertIn("Next match (pending): up to 4 players", page)
+        self.assertNotIn("update", page.lower())
+        status = client.get("/api/status").get_json()
+        self.assertEqual((status["max_players"], status["next_max_players"], status["saved_player_limit"], status["max_players_ceiling"]),
+                         (8, 4, 4, 8))
+
+        # Constrained by explicit NZP_MAX_PLAYERS=4 ceiling.
+        readiness_path.write_text(json.dumps({
+            "state": "stopped", "invocation_id": None, "updated": int(time.time()),
+            "map_loaded": False, "fteqw_upgrade": False,
+            "max_players": 4, "next_max_players": 4, "saved_player_limit": 8, "max_players_ceiling": 4,
+        }))
+        self.state = {"ActiveState": "inactive", "InvocationID": "", "Result": "success"}
+        capped_page = client.get("/").get_data(as_text=True)
+        self.assertIn("NZP_MAX_PLAYERS=4", capped_page)
+        self.assertIn("up to 4 players", capped_page)
 
 
 if __name__ == "__main__":

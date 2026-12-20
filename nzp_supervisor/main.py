@@ -25,7 +25,14 @@ from pathlib import Path
 from typing import Any, Callable
 
 from . import credentials, readiness
-from .config import ConfigError, load_config
+from .config import (
+    ConfigError,
+    DEFAULT_MAX_PLAYERS,
+    effective_max_players,
+    load_config,
+    read_player_limit,
+    write_player_limit,
+)
 from .control import ControlServer
 from .game import GameController, GamePaths, Timing
 from .readiness import ProbeLimiter
@@ -221,6 +228,14 @@ class Supervisor:
         if not choice.exists():
             write_file(choice, self.config.default_map + "\n", 0o640)
         os.chown(choice, self.admin_user.uid, 0)
+        make_dir(DATA / "players", self.admin_user.uid, 0, 0o750)
+        limit_file = DATA / "players" / "limit"
+        if not limit_file.exists():
+            write_file(limit_file, f"{DEFAULT_MAX_PLAYERS}\n", 0o640)
+        os.chown(limit_file, self.admin_user.uid, 0)
+        self.player_limit_file = limit_file
+        self.saved_player_limit = read_player_limit(limit_file)
+        self.initial_max_players = effective_max_players(self.saved_player_limit, self.config.max_players)
 
         paths = credentials.Paths(DATA)
         self.paths, self.ids = paths, ids
@@ -244,9 +259,11 @@ class Supervisor:
         write_file(RUN / "nginx" / "nginx.conf", render_nginx(self.config, release_root="/opt/nzp/releases",
                                                               launcher_root=str(APP / "launcher"),
                                                               release_id=self.release["release_id"]))
-        write_file(RUN / "game" / "ftesrv.cfg", render_ftesrv_cfg(self.config))
+        write_file(RUN / "game" / "ftesrv.cfg", render_ftesrv_cfg(self.config, max_players=self.initial_max_players))
         say(f"player origins: {' '.join(self.config.public_origins)}; owner origins: {' '.join(self.config.owner_origins)}")
-        say(f"player port {self.config.player_port}, owner port {self.config.owner_port}; release {self.release['release_id']}")
+        say(f"player port {self.config.player_port}, owner port {self.config.owner_port}; "
+            f"max players {self.initial_max_players} (mode {self.saved_player_limit}, ceiling {self.config.max_players}); "
+            f"release {self.release['release_id']}")
 
     # ----- children ------------------------------------------------------------
     def game_paths(self) -> GamePaths:
@@ -293,6 +310,7 @@ class Supervisor:
             "NZP_OWNER_COOKIE_SECURE": "1" if config.owner_cookie_secure else "0",
             "NZP_PLAYER_PASSWORD_FILE": str(self.paths.player_password),
             "NZP_MAP_CHOICE_FILE": str(DATA / "map" / "choice"),
+            "NZP_PLAYER_LIMIT_FILE": str(self.player_limit_file),
             "NZP_CONTROL_SOCKET": str(RUN / "control.sock"),
         }), str(APP))
         self.services["nginx"] = Service("nginx", ["/usr/sbin/nginx", "-e", "stderr", "-c", str(RUN / "nginx" / "nginx.conf"), "-g", "daemon off;"],
@@ -352,6 +370,11 @@ class Supervisor:
             timing=Timing(restart_delay=10.0, stop_timeout=15.0),
             spawn_options={"user": user.uid, "group": user.gid, "extra_groups": [], "umask": 0o027, "cwd": str(RUNTIME)},
             log_sink=lambda line: print(f"[game] {line}", flush=True),
+            max_players=self.initial_max_players,
+            max_players_ceiling=self.config.max_players,
+            saved_player_limit=self.saved_player_limit,
+            on_before_launch=lambda cap: write_file(RUN / "game" / "ftesrv.cfg", render_ftesrv_cfg(self.config, max_players=cap)),
+            save_player_limit=lambda limit: write_player_limit(self.player_limit_file, limit, uid=self.admin_user.uid, gid=0),
         )
         await self.game.publish_initial()
         control = ControlServer(str(RUN / "control.sock"), game=self.game, rotate=self.rotate, restart_app=self.restart_app,

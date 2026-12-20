@@ -39,6 +39,10 @@ class FakeGame:
         self.calls.append(("prepare", name, selection, attempt, owner))
         return {"ok": True, "outcome": "preparing"}
 
+    async def set_player_limit(self, limit):
+        self.calls.append(("set-player-limit", limit))
+        return {"ok": True, "saved_limit": limit, "next_max_players": limit}
+
 
 class ControlTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
@@ -92,6 +96,17 @@ class ControlTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.rotations, 1)
         self.assertEqual((await self.call({"cmd": "restart-app", "name": "auth"}))["ok"], True)
         self.assertEqual(self.app_restarts, ["auth"])
+        reply = await self.call({"cmd": "set-player-limit", "limit": 4})
+        self.assertEqual((reply["ok"], reply["saved_limit"]), (True, 4))
+        reply = await self.call({"cmd": "set-player-limit", "limit": 8})
+        self.assertEqual((reply["ok"], reply["saved_limit"]), (True, 8))
+        self.assertEqual(self.game.calls[-2:], [("set-player-limit", 4), ("set-player-limit", 8)])
+
+    async def test_set_player_limit_validates_limit(self):
+        for bad in (None, 0, 2, 5, 6, 9, "4", "8", True, False, 4.0):
+            reply = await self.call({"cmd": "set-player-limit", "limit": bad})
+            self.assertEqual(reply["error"], "bad_request", repr(bad))
+        self.assertEqual(self.game.calls, [])
 
     async def test_unknown_malformed_or_oversized_requests_are_refused(self):
         self.assertEqual((await self.call({"cmd": "daemon-reload"}))["error"], "unknown_command")
@@ -153,8 +168,8 @@ class LobbySocketTests(ControlTests):
         self.assertEqual(self.game.calls, [("prepare", "TR2_Manor", SELECTION, ATTEMPT, 3)])
 
     async def test_the_player_app_may_use_only_prepare(self):
-        for cmd in ("ping", "status", "start", "stop", "restart", "logs", "rotate-password", "restart-app"):
-            self.assertEqual((await self.call({"cmd": cmd, "name": "auth"}))["error"], "forbidden", cmd)
+        for cmd in ("ping", "status", "start", "stop", "restart", "logs", "rotate-password", "set-player-limit", "restart-app"):
+            self.assertEqual((await self.call({"cmd": cmd, "name": "auth", "limit": 4}))["error"], "forbidden", cmd)
         self.assertEqual(self.game.calls, [])
 
     async def test_prepare_arguments_are_validated_before_any_process_work(self):
@@ -184,6 +199,7 @@ class LobbySocketTests(ControlTests):
     test_restart_app_is_root_only = None
     test_client_helper_round_trip_and_errors = None
     test_unknown_malformed_or_oversized_requests_are_refused = None
+    test_set_player_limit_validates_limit = None
 
 
 if __name__ == "__main__":

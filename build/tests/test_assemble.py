@@ -6,6 +6,7 @@ import hashlib
 import json
 import tempfile
 import unittest
+import zipfile
 from pathlib import Path
 
 from build import assemble_image as ai
@@ -146,6 +147,83 @@ class AssembleTests(unittest.TestCase):
         pins.write_text(json.dumps(self.pins))
         with self.assertRaisesRegex(ValueError, "pinned"):
             ai.main(["--pins", str(pins), "--cache", str(self.cache), "--game-code", str(self.game_code), "--root", str(self.root)])
+
+    def make_progs_pk3(self, members: dict[str, bytes]) -> bytes:
+        pk3_path = self.root.parent / "stock_progs.pk3"
+        with zipfile.ZipFile(pk3_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+            for name, data in members.items():
+                zf.writestr(name, data)
+        data = pk3_path.read_bytes()
+        commit = self.pins["client"]["commit"]
+        out = self.cache / "client" / commit / "nzp/progs.pk3"
+        out.write_bytes(data)
+        for item in self.pins["client"]["files"]:
+            if item["path"] == "nzp/progs.pk3":
+                item["bytes"] = len(data)
+                item["sha256"] = sha(data)
+        return data
+
+    def test_client_game_code_repacks_progs_pk3_deterministically_and_tags_release_id(self):
+        self.make_progs_pk3({
+            "qwprogs.dat": b"stock-ssqc",
+            "csprogs.dat": b"stock-csqc",
+            "csprogs.lno": b"stale-lno",
+            "menu.dat": b"stock-menu",
+        })
+        csqc = self.root.parent / "csprogs.dat"
+        csqc.write_bytes(b"patched-csqc")
+        self.pins["game_code"]["patched_csprogs_sha256"] = sha(b"patched-csqc")
+        pins = self.root.parent / "pins.json"
+        pins.write_text(json.dumps(self.pins))
+
+        self.assertEqual(ai.main([
+            "--pins", str(pins), "--cache", str(self.cache), "--game-code", str(self.game_code),
+            "--client-game-code", str(csqc), "--root", str(self.root),
+        ]), 0)
+        opt = self.root / "opt/nzp"
+        release = json.loads((opt / "release.json").read_text())
+        rid = release["release_id"]
+        self.assertIn(f"-csqc-{sha(b'patched-csqc')[:8]}", rid.split(".qc-")[0])
+        self.assertEqual(release["client_game_code_sha256"], sha(b"patched-csqc"))
+
+        pk3_out = opt / "releases" / rid / "client/nzp/progs.pk3"
+        with zipfile.ZipFile(pk3_out) as zf:
+            self.assertEqual(sorted(zf.namelist()), ["csprogs.dat", "menu.dat", "qwprogs.dat"])
+            self.assertEqual(zf.read("csprogs.dat"), b"patched-csqc")
+            self.assertEqual(zf.read("menu.dat"), b"stock-menu")
+        listing = json.loads((opt / "releases" / rid / "client/client.json").read_text())
+        progs_entry = [f for f in listing["files"] if f["path"] == "nzp/progs.pk3"][0]
+        self.assertEqual(progs_entry["sha256"], sha(pk3_out.read_bytes()))
+        manifest = json.loads((opt / "manifest.json").read_text())
+        self.assertEqual(manifest["files"][f"releases/{rid}/client/nzp/progs.pk3"]["sha256"], sha(pk3_out.read_bytes()))
+        self.assertEqual(manifest["links"]["nzp/progs.pk3"], f"/opt/nzp/releases/{rid}/client/nzp/progs.pk3")
+
+        # Re-assembling produces a byte-identical progs.pk3 and identical release_id.
+        root2 = self.root.with_name("root2")
+        self.assertEqual(ai.main([
+            "--pins", str(pins), "--cache", str(self.cache), "--game-code", str(self.game_code),
+            "--client-game-code", str(csqc), "--root", str(root2),
+        ]), 0)
+        self.assertEqual((root2 / "opt/nzp/releases" / rid / "client/nzp/progs.pk3").read_bytes(), pk3_out.read_bytes())
+
+    def test_mismatched_or_missing_client_game_code_stops_the_build(self):
+        self.make_progs_pk3({"csprogs.dat": b"stock-csqc"})
+        csqc = self.root.parent / "csprogs.dat"
+        csqc.write_bytes(b"wrong-csqc")
+        self.pins["game_code"]["patched_csprogs_sha256"] = sha(b"expected-csqc")
+        pins = self.root.parent / "pins.json"
+        pins.write_text(json.dumps(self.pins))
+        with self.assertRaisesRegex(ValueError, "csprogs"):
+            ai.main(["--pins", str(pins), "--cache", str(self.cache), "--game-code", str(self.game_code),
+                     "--client-game-code", str(csqc), "--root", str(self.root)])
+        with self.assertRaisesRegex(ValueError, "client-game-code"):
+            ai.main(["--pins", str(pins), "--cache", str(self.cache), "--game-code", str(self.game_code),
+                     "--root", str(self.root)])
+        del self.pins["game_code"]["patched_csprogs_sha256"]
+        pins.write_text(json.dumps(self.pins))
+        with self.assertRaisesRegex(ValueError, "patched_csprogs_sha256"):
+            ai.main(["--pins", str(pins), "--cache", str(self.cache), "--game-code", str(self.game_code),
+                     "--client-game-code", str(csqc), "--root", str(self.root)])
 
 
 if __name__ == "__main__":

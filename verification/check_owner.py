@@ -165,7 +165,7 @@ def main():
         status, headers, body = owner.get(path)
         assert status == 401 and b'<html' not in body.lower(), (path, status)
         record('signed-out GET denied', path=path, status=status)
-    for path in ('/api/start', '/api/stop', '/api/restart', '/api/map', '/api/password/reveal', '/api/password/rotate'):
+    for path in ('/api/start', '/api/stop', '/api/restart', '/api/map', '/api/max-players', '/api/password/reveal', '/api/password/rotate'):
         status, _, _ = owner.form(path, {})
         assert status == 401, (path, status)
         record('signed-out POST denied', path=path, status=status)
@@ -252,6 +252,35 @@ def main():
     logs = json.loads(body).get('logs', '')
     assert status == 200 and logs and len(logs.encode()) <= 32 * 1024, (status, len(logs))
     record('bounded logs', status=status, bytes=len(logs.encode()))
+
+    # --- player limit toggle ---
+    status, _, _ = owner.get('/api/max-players')
+    assert status == 405, status
+    status, _, _ = owner.form('/api/max-players', {'csrf_token': token, 'limit': '4'}, origin=None)
+    assert status == 403, status
+    status, _, _ = owner.form('/api/max-players', {'csrf_token': 'bad', 'limit': '4'}, accept='application/json')
+    assert status == 403, status
+    status, _, _ = owner.form('/api/max-players', {'csrf_token': token, 'limit': '9'}, accept='application/json')
+    assert status == 400, status
+    record('player limit guards reject GET, bad Origin/CSRF and invalid values')
+    status, _, body = owner.get('/api/status')
+    before_limit = json.loads(body)
+    orig_saved = before_limit.get('saved_player_limit', 8)
+    other_limit = 4 if orig_saved == 8 else 8
+    status, _, body = owner.form('/api/max-players', {'csrf_token': token, 'limit': str(other_limit)}, accept='application/json')
+    toggled = json.loads(body) if status == 200 else {}
+    assert status == 200 and toggled.get('ok') is True and toggled.get('saved_limit') == other_limit, (status, body)
+    # Toggling while running must not restart the server.
+    status, _, body = owner.get('/api/status')
+    after_toggle = json.loads(body)
+    assert after_toggle.get('state') == 'ready' and after_toggle.get('saved_player_limit') == other_limit, after_toggle
+    record('player limit toggle saves without restarting running game',
+           saved=other_limit, running=after_toggle.get('max_players'), next_match=after_toggle.get('next_max_players'),
+           pending=after_toggle.get('max_players_pending'))
+    status, _, body = owner.form('/api/max-players', {'csrf_token': token, 'limit': str(orig_saved)}, accept='application/json')
+    restored = json.loads(body) if status == 200 else {}
+    assert status == 200 and restored.get('ok') is True and restored.get('saved_limit') == orig_saved and not restored.get('pending'), (status, body)
+    record('player limit reversed cleanly with zero restarts', saved=orig_saved)
 
     # --- map ---
     if args.map:
