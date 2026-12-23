@@ -95,7 +95,7 @@ function startEnginePage(name = 'Alice', { lobbyAnswer = null, wasmResponse = nu
           },
           error: null,
         };
-        return { status: 200, ok: true, json: async () => payload };
+        return { status: payload.error === 'unknown_member' ? 409 : 200, ok: payload.error !== 'unknown_member', json: async () => payload };
       }
       if (url === `${ROOT}client.json`) {
         return { status: 200, ok: true, headers: new Map([['content-type', 'application/json']]), json: async () => ({ files: FILES, maps: {} }) };
@@ -651,3 +651,57 @@ test('Reconnect during a stall waits for its Drop in when an old poll is in flig
   await p.settle();
   assert.equal(p.reloads, 1, 'the targeted Drop in can reload the game');
 });
+
+for (const failure of ['token expiry', 'failed identity renewal', 'lost identity renewal response']) {
+  const tokenLostBeforeClick = failure !== 'token expiry';
+  test(`manual Reconnect uses the same match after ${failure}`, async () => {
+    let finishReplay;
+    let loseToken = false;
+    let recovery;
+    const p = startEnginePage('Alice', {
+      lobbyAnswer: async (body, done) => {
+        if (loseToken && body.op === 'checkin') return { error: 'unknown_member' };
+        if (loseToken && body.op === 'join') {
+          if (failure === 'lost identity renewal response') {
+            recovery = [body.report.run, body.report.game_release];
+          }
+          throw new Error('Temporary lobby outage');
+        }
+        if (body.op === 'join' && recovery &&
+            (body.report.run !== recovery[0] || body.report.game_release !== recovery[1])) {
+          return {
+            error: 'name_taken', status: { state: 'ready' }, lobby: { members: [], outside: [], poll: 2 }
+          };
+        }
+        if (body.op === 'dropin') {
+          if (body.token === 'synthetic-token') return { error: 'unknown_member' };
+          await new Promise((resolve) => { finishReplay = resolve; });
+        }
+        const joining = body.op === 'join';
+        return {
+          ...(joining ? { token: 'renewed-token' } : {}),
+          status: { state: 'ready', release_id: RELEASE, release_tag: '0123456789ab', map: 'ndu', players: [] },
+          lobby: {
+            members: [], outside: [], match_running: true, poll: 2,
+            you: { name: 'Alice', phase: done ? 'playing' : 'gathering', go: done,
+              run: 'run-1', match: '2222222222222222', release: '1111111111111111' }
+          },
+        };
+      },
+    });
+    await p.settle();
+    loseToken = tokenLostBeforeClick;
+    new p.win.WebSocket('wss://example.com/socket?r=0123456789ab').close();
+    await p.settle();
+    loseToken = false;
+    p.elements['reconnect-button'].listeners.click[0]();
+    await p.settle();
+    const expected = tokenLostBeforeClick ? [] : [['synthetic-token', '2222222222222222']];
+    expected.push(['renewed-token', '2222222222222222']);
+    assert.deepEqual(p.requests.filter((r) => r.op === 'dropin').map((r) => [r.token, r.match]), expected);
+    assert.equal(p.reloads, 0, 'an identity renewal cannot grant the old game release');
+    finishReplay();
+    await p.settle();
+    assert.equal(p.reloads, 1, 'resume only after the targeted Drop in succeeds');
+  });
+}

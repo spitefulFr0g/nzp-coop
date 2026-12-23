@@ -204,7 +204,7 @@
       try {
         let body;
         if (!me.token) {
-          body = me.name && (op === 'join' || op === 'checkin') ? joinRequest() : { op: 'peek' };
+          body = me.name && (op === 'join' || op === 'checkin' || reconnectRequest) ? joinRequest() : { op: 'peek' };
         } else {
           body = { op, token: me.token, report: report(), ...extra };
         }
@@ -221,6 +221,13 @@
           me.token = data.token;
           storage.set('sessionStorage', SESSION_KEY, JSON.stringify({ token: me.token, name: me.name }));
           if (pendingGameOver) send('checkin');
+        }
+        if (reconnectRequest && data.token && data.lobby.you && !data.error) {
+          // The join restored this tab's identity. Replay only the player's
+          // explicit same-match request, once, before applying any lobby view.
+          me.fresh = false;
+          data = await post({ op, token: me.token, report: report(), ...extra });
+          if (data.error === 'unknown_member') throw new Error('The lobby lost your place again. Try Drop in from the launcher.');
         }
         if (data.lobby.you) {
           if (data.game_over_ack && sentGameOver && pendingGameOver === sentGameOver) pendingGameOver = null;
@@ -852,7 +859,12 @@
     setFill(false);
     document.body.classList.remove('in-game');
     els.game.hidden = true;
-    me.game = { started: true, spent: true, state: 'gathering', connected: false, run: '', dashes: 0, disconnected: false, stats: [], over: null };
+    // A renewal whose response was lost can recover its member using the
+    // old run and release, even though the engine on this page has stopped.
+    const { run, release } = me.game;
+    me.game = { started: true, spent: true, state: 'gathering', connected: false,
+      run: reconnectMatch ? run : '', release: reconnectMatch ? release : undefined,
+      dashes: 0, disconnected: false, stats: [], over: null };
     stopEngine();
     me.fresh = true;
     // Show the lobby from the last answer while the pending check-in or Drop in refreshes it.

@@ -373,8 +373,16 @@ class Lobby:
         elif choice != self.owner_map:
             self.owner_map = None          # (one not taken up yet, by a failed start say, is kept)
 
+    def _retire_match(self) -> None:
+        if self.match_id is not None:
+            self.finished_matches.append(self.match_id)
+        self.match_start = None
+        self.match_id = None
+
     def _release(self, now: float) -> None:
         """The countdown ended: Ready players with their files go into the join line."""
+        if not self.match_running():
+            self._retire_match()
         self._cancel_start()
         self.restart_from = None
         self.selection = None              # used by this Match
@@ -570,9 +578,12 @@ class Lobby:
                 self.last_match = None
         elif self.countdown_end is not None and now >= self.countdown_end and confirmed:
             self._release(now)
-        if not self.match_running():
-            self.match_start = None
-            self.match_id = None
+        if not self.match_running() and run and status.get("player_count") == 0:
+            # A cached empty probe from before the first spawn cannot retire
+            # this match. Wait for the next published probe on this run.
+            probed = status.get("probed")
+            if self.match_start is None or probed is None or probed >= self.wall() - (now - self.match_start):
+                self._retire_match()
 
         if self.line and self._gate_open(now):
             self._release_next(now)

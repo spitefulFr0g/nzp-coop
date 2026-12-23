@@ -287,8 +287,9 @@ class LobbyRules(unittest.TestCase):
         self.assertFalse(bob.ended)
 
     def test_disconnected_client_learns_a_restarted_server_cannot_resume_its_match(self):
-        bob = self.join("Bob")
+        alice, bob = self.join("Alice"), self.join("Bob")
         match = "aaaaaaaaaaaaaaaa"
+        self.say(alice, state="playing", game_match=match)
         self.say(bob, state="playing", game_match=match)
         left = {"state": "gathering", "left": True, "game_match": match, "run": READY["run"]}
         self.say(bob, **left)
@@ -305,6 +306,33 @@ class LobbyRules(unittest.TestCase):
         self.assertIsNone(self.lobby.last_match)
         self.say(bob, **left)
         self.assertTrue(self.lobby.view(bob, self.clock.now)["you"]["ended"])
+
+    def test_disconnected_client_learns_same_run_match_ended_when_the_server_empties(self):
+        alice, bob = self.join("Alice"), self.join("Bob")
+        match = "aaaaaaaaaaaaaaaa"
+        self.say(alice, state="playing", game_match=match)
+        self.say(bob, state="playing", game_match=match)
+        left = {"state": "gathering", "left": True, "game_match": match}
+        self.say(bob, **left)
+        self.assertFalse(bob.ended)
+
+        self.tick(status={**READY, "players": ["Alice", "Bob"], "player_count": 2})
+        self.say(alice, state="gathering", left=True)
+        self.say(bob, **left)
+        self.assertFalse(bob.ended, "published server occupants may still be playing")
+        self.tick(status={"state": "failed", "reason": "status_unavailable"})
+        self.say(bob, **left)
+        self.assertFalse(bob.ended, "an unavailable status cannot confirm the server is empty")
+
+        self.tick(status={**READY, "probed": self.lobby.wall() - 1})
+        self.say(bob, **left)
+        self.assertFalse(bob.ended, "an empty probe from before the match cannot confirm its end")
+        self.tick(status={**READY, "probed": self.lobby.wall() + 1})
+        self.assertIsNone(self.lobby.match_id)
+        self.say(bob, **left)
+        self.assertTrue(bob.ended)
+        self.assertFalse(self.lobby.match_running())
+        self.assertIsNone(self.lobby.last_match, "an empty server does not produce a Game Over card")
 
     def test_drop_in_queues_behind_a_release_and_match_full_at_four(self):
         self.lobby = Lobby(self.clock, max_players=4)
