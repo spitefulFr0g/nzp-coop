@@ -21,6 +21,16 @@ const layout = async (c, name) => {
 };
 const lineTime = (c, re) => { const l = c.lines.find((x) => re.test(x)); return l ? Number(l.split(' ')[0]) : null; };
 
+const worldProgress = (clients) => Promise.all(clients.map(async (client) => {
+  const handle = await client.page.waitForFunction(() => {
+    const world = window.nzpConnectionTrace().current.filter((sample) => sample.worldMs > 0);
+    const first = world.at(0)?.worldMs;
+    const last = world.at(-1)?.worldMs;
+    return last - first >= 2000 ? { first, last } : null;
+  }, null, { timeout: 15000 });
+  return handle.jsonValue();
+}));
+
 // Names can be changed when a previous run's members are still in the lobby.
 const NA = process.env.NA || 'Alice', NB = process.env.NB || 'Bob';
 // 1200x800: these captures are kept as the gameplay and lobby-card evidence.
@@ -41,6 +51,7 @@ try {
   await b.click('Ready');
   await a.waitFor((x) => x.inGame && /In the game/.test(x.game), 'Alice playing', 120000);
   await b.waitFor((x) => x.inGame && /In the game/.test(x.game), 'Bob playing', 120000);
+  check('both browsers apply advancing world snapshots in the first match', true, await worldProgress([a, b]));
   log('both playing; waiting for zombies to down both (idle)');
   await sleep(3000);
   await a.shot('s5-01-gameplay-a', 'acceptance');
@@ -128,6 +139,7 @@ try {
   const [sNextA, sNextB] = await Promise.all([a, b].map((c) => c.waitFor((x) => x.inGame && /In the game/.test(x.game), `${c.label} in next match`, 120000).then((x) => [x, Number(t())])));
   check('next match: both players playing again after Start now (each page reloads for it)', sNextA[0].inGame && sNextB[0].inGame,
     { aSecondsFromStartNow: +(sNextA[1] - startAt).toFixed(1), bSecondsFromStartNow: +(sNextB[1] - startAt).toFixed(1), secondsFromGameOver: +(Math.max(sNextA[1], sNextB[1]) - go).toFixed(1) });
+  check('both browsers apply advancing world snapshots in the fresh match', true, await worldProgress([a, b]));
   check('card gone in the next match', (await card(b)) === null);
   const resumed = [a, b].map((c) => c.lines.filter((l) => /fresh page for the next match/.test(l)).length);
   check('each page reloaded once, only for the next match', resumed[0] === 1 && resumed[1] === 1, { resumed });
