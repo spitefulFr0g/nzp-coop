@@ -265,6 +265,47 @@ class LobbyRules(unittest.TestCase):
         self.assertFalse(bob.ready)
         self.assertEqual(self.lobby.view(cara, self.clock.now)["you"]["pos"], 2)
 
+    def test_disconnected_client_learns_its_match_ended_after_the_card_clears(self):
+        alice, bob = self.join("Alice"), self.join("Bob")
+        match = "aaaaaaaaaaaaaaaa"
+        release = "1111111111111111"
+        self.say(alice, state="playing", game_match=match, game_release=release)
+        self.say(bob, state="playing", game_match=match)
+        left = {"state": "gathering", "left": True, "game_match": match}
+        self.say(bob, **left)
+        self.assertFalse(bob.ended)
+        self.say(alice, state="playing", game_match=match, game_release=release,
+                 game_over=GAME_OVER, game_over_release=release)
+        self.assertEqual(self.lobby.last_match["id"], match)
+        self.say(alice, state="gathering", fresh=True)
+        self.say(alice, "start", state="gathering")
+        self.assertIsNotNone(self.lobby.countdown_end)
+        self.assertIsNone(self.lobby.last_match)
+        self.say(bob, **left)
+        self.assertTrue(self.lobby.view(bob, self.clock.now)["you"]["ended"])
+        self.say(bob, state="gathering", fresh=True)
+        self.assertFalse(bob.ended)
+
+    def test_disconnected_client_learns_a_restarted_server_cannot_resume_its_match(self):
+        bob = self.join("Bob")
+        match = "aaaaaaaaaaaaaaaa"
+        self.say(bob, state="playing", game_match=match)
+        left = {"state": "gathering", "left": True, "game_match": match, "run": READY["run"]}
+        self.say(bob, **left)
+        self.assertFalse(bob.ended)
+
+        self.tick(status={"state": "failed", "reason": "status_unavailable"})
+        self.say(bob, **left)
+        self.assertFalse(bob.ended, "a missing run does not confirm the match ended")
+        self.tick(status=READY)
+        self.say(bob, **left)
+        self.assertFalse(bob.ended)
+
+        self.tick(status={**READY, "run": "run-b"})
+        self.assertIsNone(self.lobby.last_match)
+        self.say(bob, **left)
+        self.assertTrue(self.lobby.view(bob, self.clock.now)["you"]["ended"])
+
     def test_drop_in_queues_behind_a_release_and_match_full_at_four(self):
         self.lobby = Lobby(self.clock, max_players=4)
         self.tick()
@@ -727,6 +768,55 @@ class LobbyEndpoint(unittest.TestCase):
         gone = self.post({"op": "checkin", "token": "nope"})
         self.assertEqual(gone.status_code, 409)
         self.assertEqual(gone.get_json()["error"], "unknown_member")
+
+    def test_targeted_drop_in_can_only_rejoin_the_same_match(self):
+        run = hashlib.sha256(b"inv-1").hexdigest()[:12]
+        match = "aaaaaaaaaaaaaaaa"
+        release = "1111111111111111"
+
+        def playing(name, match_id):
+            return self.post({"op": "join", "name": name, "report": {
+                "state": "playing", "run": run, "game_match": match_id,
+                "game_release": release, "files": "done",
+            }}).get_json()
+
+        host = playing("Alice", match)
+        remote = playing("Bob", match)
+
+        def reconnect(match_id):
+            return self.post({"op": "dropin", "token": remote["token"], "match": match_id,
+                              "report": {"state": "gathering", "fresh": True, "files": "done"}}).get_json()
+
+        rejoined = reconnect(match)
+        self.assertIsNone(rejoined["error"])
+        self.assertEqual(rejoined["lobby"]["you"]["match"], match)
+
+        ended = self.post({"op": "checkin", "token": host["token"], "report": {
+            "state": "playing", "run": run, "game_match": match, "game_release": release,
+            "game_over": GAME_OVER, "game_over_release": release,
+        }}).get_json()
+        self.assertTrue(ended["game_over_ack"])
+        self.assertEqual(reconnect(match)["error"], "match_ended")
+        playing("Cara", "bbbbbbbbbbbbbbbb")
+        stale = reconnect(match)
+        self.assertEqual(stale["error"], "match_ended")
+        self.assertEqual(stale["lobby"]["you"]["phase"], "gathering")
+        self.assertTrue(stale["lobby"]["match_running"])
+
+    def test_targeted_drop_in_does_not_count_its_own_stale_server_presence(self):
+        readiness = json.loads(self.readiness.read_text())
+        self.readiness.write_text(json.dumps({**readiness, "players": ["Bob"]}))
+        run = hashlib.sha256(b"inv-1").hexdigest()[:12]
+        match = "aaaaaaaaaaaaaaaa"
+        remote = self.post({"op": "join", "name": "Bob", "report": {
+            "state": "playing", "run": run, "game_match": match,
+            "game_release": "1111111111111111", "files": "done",
+        }}).get_json()
+        attempted = self.post({"op": "dropin", "token": remote["token"], "match": match,
+                               "report": {"state": "gathering", "fresh": True, "files": "done"}}).get_json()
+        self.assertEqual(attempted["error"], "match_ended")
+        self.assertEqual(attempted["lobby"]["you"]["phase"], "gathering")
+
 
     def test_status_endpoint_passes_players_through(self):
         status = self.client.get("/api/status").get_json()

@@ -76,9 +76,9 @@ class GamePatchTests(unittest.TestCase):
         self.assertIn("+\t\tAI_RevertEnemySolidState();", sec)
         self.assertIn("MOVE_HITMODEL | MOVE_LAGGED", sec)
 
-    def test_pins_name_both_patches_and_valid_server_and_client_sha256s(self):
+    def test_pins_name_patches_and_valid_server_and_client_sha256s(self):
         pins = json.loads(PINS.read_text())["game_code"]
-        self.assertEqual(pins["patches"], ["game/game-over.patch", "game/eight-player.patch"])
+        self.assertEqual(pins["patches"], ["game/game-over.patch", "game/eight-player.patch", "game/world-progress.patch"])
         self.assertRegex(pins["patched_qwprogs_sha256"], re.compile(r"^[0-9a-f]{64}$"))
         self.assertRegex(pins["stock_csprogs_sha256"], re.compile(r"^[0-9a-f]{64}$"))
         self.assertRegex(pins["patched_csprogs_sha256"], re.compile(r"^[0-9a-f]{64}$"))

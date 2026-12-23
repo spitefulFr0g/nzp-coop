@@ -785,9 +785,17 @@ class Lobby:
             # Host_EndGame). Without it the browser simply hasn't seen its
             # release yet, unless that has taken far too long.
             late = member.phase == CONNECTING and now - (member.released_at or now) > START_TIMEOUT
-            if member.phase in (CONNECTING, PLAYING) and (report.get("left") is True or late):
+            left = report.get("left") is True
+            if member.phase in (CONNECTING, PLAYING) and (left or late):
                 self._leave_match(member)
                 member.ready = False
+            # A disconnected tab may still show an old game after its card
+            # has cleared or the server has moved on to another run.
+            if left and member.phase == GATHERING:
+                match, run = report.get("game_match"), report.get("run")
+                if isinstance(match, str) and GAME_RELEASE.fullmatch(match):
+                    if match in self.finished_matches or (isinstance(run, str) and run and self.run() and stale):
+                        member.ended = True
             return
         if stale:
             # Still showing a game from before the server restarted.
@@ -831,7 +839,7 @@ class Lobby:
             if self.match_start is None:
                 self.match_start = now
 
-    def act(self, member: Member, action: str, now: float) -> None:
+    def act(self, member: Member, action: str, now: float, *, expected_match: Any = None) -> None:
         if action == "ready":
             if member.phase == GATHERING and member.files != "failed":
                 member.ready = True
@@ -858,6 +866,10 @@ class Lobby:
                 raise LobbyError("not_allowed")
             chosen.attempt, chosen.dispatched, chosen.failure = secrets.token_hex(8), False, None
         elif action == "dropin":
+            # On Reconnect, the departing player's last published server presence
+            # can linger. Count the other lobby players and outsiders instead.
+            if expected_match is not None and (expected_match != self.match_id or self.taken_slots() == 0):
+                raise LobbyError("match_ended")
             if member.phase != GATHERING or member.files != "done" or not self.match_running():
                 raise LobbyError("not_allowed")
             if self.taken_slots() >= self.max_players:
