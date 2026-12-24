@@ -137,6 +137,8 @@ RULES: list[Rule] = [
          "verification selection policy and lane runner; runs all unit suites and static checks"),
     Rule("verification/__init__.py", ("verification",), ("py-compile",), False, False, (), "standard", "verification-harness",
          "verification package initializer; runs verification unit suite and python syntax check"),
+    Rule("verification/artifact_*.py", ("verification",), ("py-compile",), False, False, (), "standard", "verification-harness",
+         "private artifact transfer utilities; runs verification unit suite and python syntax check"),
     Rule("verification/candidate.py", ("verification",), ("py-compile",), False, False, (), "high", "verification-policy",
          "candidate verification harness and isolation policy; runs verification unit suite and python syntax check"),
     # The pinned browser runtime every scenario runs on.

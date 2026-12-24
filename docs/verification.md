@@ -923,6 +923,40 @@ its 60 s read timeout. A later build fetched everything in 27 s. Two changes fol
   five maps and both engine archives from the cache in 8.3 s. `--no-cache` and
   `--no-cache-filter` give the step an empty cache mount, so they always download.
 
+## Private artifact export and receiver
+
+Verification screenshots live under ignored paths (`verification/out/`) and never enter
+Git or the Docker build context (`.dockerignore` allowlist). When a caller has no native
+private read-only binary download handle (only upload-only thread attachments, browser
+inspection tools, and read-only `t3_thread_read`), two non-runtime utilities transfer
+PNG or WebP captures fail-closed:
+
+- **`verification/artifact_export.py`** (read-only on source files):
+  - `manifest` emits one compact JSON object with strict allowlisted keys
+    (`type`, `version`, `name`, `source`, `media_type`, `width`, `height`, `size`,
+    `sha256`, `parts`, `max_part_b64_chars`).
+  - `part --part K` emits one compact JSON object per 1-indexed part, each bounded to at
+    most `6800` base64 characters (`MAX_PART_B64_CHARS = 6800`).
+  - `export-json` writes a portable `{"manifest", "parts"}` JSON bundle (`0600`) for
+    offline tests.
+  - `derive-webp` derives a readable WebP from an existing PNG via the pinned Playwright
+    browser `<canvas>` (`toDataURL('image/webp', quality)`) and verifies the decoded
+    dimensions match the source without modifying the source PNG.
+- **`verification/artifact_receive.py`** (fail-closed):
+  - Live mode (`--thread-id ... --receipts-dir ... [--after-position N] [--expected-source S]`)
+    discovers only the exact read-only `t3_thread_read` tool via stock Hermes registry dispatch
+    (`tools.mcp.manager.discover_mcp_tools(allowed_mcp_names=[mcp_name])` and
+    `tools.registry.registry.dispatch`), saves exact unmodified raw responses to the private
+    receipts directory (`0700` dir, `0600` files), unwraps stock `{"result": "<json>"}`
+    dispatch envelopes (failing closed on error or unknown wrappers), validates `threadId`/
+    `sourceThreadId`/`runId`/`itemId`/completed `command_execution` exit-0 framing, reassembles
+    strictly contiguous `textOffset`/`nextTextOffset` slices ending with a terminal `null`, and
+    rejects upstream `[Earlier output truncated]` markers even when `textTruncated` is `false`.
+  - Portable mode (`--from-json`) validates the same manifest allowlist, optional pinned
+    `--expected-source`, part count, base64 canonical encoding, byte size, SHA-256, PNG/WebP
+    header dimensions (and optional Pillow decode when installed), then writes atomically
+    (`0600`) with path traversal and symlink refusal, leaving no files on failure.
+
 ## Risk-based verification selection
 
 `verification/lanes.py` now emits explainable `low` / `standard` / `high` risk tiers,
