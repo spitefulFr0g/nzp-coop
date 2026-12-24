@@ -78,6 +78,9 @@ RULES: list[tuple[str, list[str], list[str], bool, bool, list[str]]] = [
     ("verification/lanes.py", ["verification"], [], False, False, []),
     ("verification/__init__.py", ["verification"], [], False, False, []),
     ("verification/candidate.py", ["verification"], ["py-compile"], False, False, []),
+    # In-game & network performance benchmarking harness (run on demand).
+    ("verification/perf/*.py", ["verification"], ["py-compile"], False, False, []),
+    ("verification/perf/*.mjs", ["verification"], ["node-check"], False, False, []),
     # The pinned browser runtime every scenario runs on.
     ("verification/browser-runtime/*", ["verification"], [], False, False, BROWSER),
     ("verification/check_gateway.py", [], ["py-compile"], False, False, ["gateway"]),
