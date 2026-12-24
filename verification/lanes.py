@@ -139,6 +139,8 @@ RULES: list[Rule] = [
          "verification package initializer; runs verification unit suite and python syntax check"),
     Rule("verification/candidate.py", ("verification",), ("py-compile",), False, False, (), "high", "verification-policy",
          "candidate verification harness and isolation policy; runs verification unit suite and python syntax check"),
+    Rule("verification/preview.py", ("verification",), ("py-compile",), False, False, (), "high", "verification-policy",
+         "disposable branch preview runner and container isolation; runs verification unit suite and python syntax check"),
     # The pinned browser runtime every scenario runs on.
     Rule("verification/browser-runtime/*", ("verification",), (), False, False, tuple(BROWSER), "high", "verification-policy",
          "pinned browser runtime; runs verification unit suite and all browser scenarios"),
@@ -666,7 +668,8 @@ def main(argv: list[str] | None = None) -> int:
             records.append(measure("static:py-compile", ["python3", "-B", "-c",
                                    "import ast,sys\nfor f in sys.argv[1:]: ast.parse(open(f).read(), f)",
                                    "verification/lanes.py", "verification/check_gateway.py",
-                                   "verification/check_owner.py", "verification/candidate.py"]))
+                                   "verification/check_owner.py", "verification/candidate.py",
+                                   "verification/preview.py"]))
         if "node-check" in sel["static"]:
             for f in sorted((ROOT / "verification/lobby-browsers").glob("*.mjs")):
                 records.append(measure(f"static:node-check:{f.name}", ["node", "--check", str(f.relative_to(ROOT))]))
