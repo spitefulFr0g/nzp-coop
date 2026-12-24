@@ -102,9 +102,9 @@ test('multiplayer helpers parse engine users and judge full capacity, refusal, a
     '12.0      4     0 P4',
     '12.0 4 total users',
     '12.1 "mapname" is "ndu"',
-    '12.2 s11-ammo:32',
-    '15.4 s11-ammo:29',
-    '15.6 P4: s11-active-P4',
+    '12.2 s12-ammo:32',
+    '15.4 s12-ammo:29',
+    '15.6 P4: s12-active-P4',
   ];
   const parsed = parseEngineUsers(lines);
   assert.deepEqual(parsed.names, ['P1', 'P2', 'P3', 'P4']);
@@ -190,8 +190,8 @@ test('multiplayer capacity helpers default to 8 players on main and validate 8+1
     ...names8.map((n, i) => `25.0      ${i + 1}     0 ${n}`),
     '25.0 8 total users',
     '25.1 "mapname" is "ndu"',
-    '25.2 s11-ammo:32',
-    '28.4 s11-ammo:29',
+    '25.2 s12-ammo:32',
+    '28.4 s12-ammo:29',
   ];
   const roster8 = verifyActiveRoster(
     Object.fromEntries(names8.map((n) => [n, { lines: lines8 }])),

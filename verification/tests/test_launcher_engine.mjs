@@ -37,6 +37,8 @@ function binary(bytes) {
 
 function startEnginePage(name = 'Alice', { lobbyAnswer = null, wasmResponse = null } = {}) {
   const reports = [];
+  const requests = [];
+  let now = 0;
   const timers = new Map();
   const logs = [];
   const wasmRequests = [];
@@ -52,14 +54,23 @@ function startEnginePage(name = 'Alice', { lobbyAnswer = null, wasmResponse = nu
       return target[key];
     },
   });
-  const win = { addEventListener() {}, sessionStorage: area(session), localStorage: area(new Map()), caches: null };
+  const win = { WebSocket: class extends EventTarget {
+    constructor(url) { super(); this.url = url; }
+    close() { this.dispatchEvent(Object.assign(new Event("close"), { code: 1000 })); }
+  }, addEventListener() {}, sessionStorage: area(session), localStorage: area(new Map()), caches: null };
   const consoleObj = { log() {}, warn() {}, error() {}, info(...a) { logs.push(a.join(' ')); } };
   const context = {
     document,
     window: win,
     location: { protocol: 'https:', host: 'example.com', reload() { reloads += 1; } },
+    // Keep the promise contract and use real WASM, without depending on when
+    // Node's background compiler is scheduled relative to the virtual timers.
+    WebAssembly: {
+      compile: async (bytes) => new WebAssembly.Module(bytes),
+      instantiate: async (module, imports) => new WebAssembly.Instance(module, imports),
+    },
     AbortSignal: { timeout: () => undefined },
-    performance: { now: () => Date.now() },
+    performance: { now: () => now },
     setTimeout: (fn, ms) => { const id = nextTimer++; timers.set(id, { fn, ms }); return id; },
     clearTimeout: (id) => { timers.delete(id); },
     setInterval: () => 0, clearInterval() {},
@@ -69,9 +80,10 @@ function startEnginePage(name = 'Alice', { lobbyAnswer = null, wasmResponse = nu
     fetch: async (url, options) => {
       if (url === '/api/lobby') {
         const body = JSON.parse(options.body);
+        requests.push(body);
         reports.push(body.report);
         const done = body.report?.files === 'done';
-        const payload = lobbyAnswer ? lobbyAnswer(body, done) : {
+        const payload = lobbyAnswer ? await lobbyAnswer(body, done) : {
           status: { state: 'ready', release_id: RELEASE, release_tag: '0123456789ab', map: 'ndu', map_title: 'Nacht der Untoten', players: [] },
           map: { name: 'ndu', title: 'Nacht der Untoten', author: 'NZ:P Team', image: false },
           lobby: {
@@ -79,11 +91,11 @@ function startEnginePage(name = 'Alice', { lobbyAnswer = null, wasmResponse = nu
             countdown: null, countdown_total: 3, waiting_for_server: false, selection: null, ballot: null,
             notice: null, poll: 2, last_match: null,
             you: { name, phase: done ? 'connecting' : 'gathering', ready: true, autojoin: false, host: true,
-                   go: done, run: 'run-1', via: 'countdown', ended: null, release: 1, match: 1, vote: null },
+                   go: done, run: 'run-1', via: 'countdown', ended: null, release: "1111111111111111", match: "2222222222222222", vote: null },
           },
           error: null,
         };
-        return { status: 200, ok: true, json: async () => payload };
+        return { status: payload.error === 'unknown_member' ? 409 : 200, ok: payload.error !== 'unknown_member', json: async () => payload };
       }
       if (url === `${ROOT}client.json`) {
         return { status: 200, ok: true, headers: new Map([['content-type', 'application/json']]), json: async () => ({ files: FILES, maps: {} }) };
@@ -100,7 +112,8 @@ function startEnginePage(name = 'Alice', { lobbyAnswer = null, wasmResponse = nu
   };
   vm.runInNewContext(script, context);
   return {
-    win, consoleObj, reports, timers, elements, logs, session, wasmRequests,
+    win, consoleObj, reports, timers, elements, logs, session, wasmRequests, requests,
+    setTime(seconds) { now = seconds * 1000; },
     get reloads() { return reloads; },
     async settle() { for (let i = 0; i < 60; i += 1) await new Promise((resolve) => setImmediate(resolve)); },
     fireTimers(ms) { for (const [id, t] of [...timers]) if (t.ms === ms) { timers.delete(id); t.fn(); } },
@@ -525,3 +538,170 @@ test('match_full message uses the configured max_players capacity and Game Over 
   assert.equal(p8.reports.at(-1).game_over?.expected, 10);
   assert.equal(p8.reports.at(-1).game_over?.stats?.length, 10);
 });
+
+test('stale snapshots warn even while messages and applied server timestamps advance', async () => {
+  const p = startEnginePage();
+  await p.settle();
+  const socket = new p.win.WebSocket('wss://example.com/socket?r=0123456789ab');
+  const sample = (elapsed, serverTime) => {
+    p.setTime(elapsed);
+    socket.dispatchEvent(new Event('message'));
+    p.consoleObj.log(`[NZP WORLD] ${serverTime}`);
+    p.fireTimers(1000);
+  };
+  // Slow map startup should never show the warning.
+  sample(0, 1);
+  sample(20, 1);
+  assert.equal(p.elements['reconnect-button'].hidden, true);
+  p.consoleObj.log('[INFO]: Alice spawned.');
+  sample(21, 2);
+  for (let t = 22; t <= 25; t++) sample(t, t - 19);
+  assert.equal(p.elements['reconnect-button'].hidden, true);
+
+  for (let t = 26; t <= 39; t++) sample(t, 6 + (t - 25) * 0.25);
+  assert.match(p.elements['game-status'].textContent, /behind/i);
+  assert.equal(p.elements['reconnect-button'].hidden, false);
+  const stale = p.win.nzpConnectionTrace().current.at(-1);
+  assert.ok(stale.lagMs >= 8000);
+  assert.equal(stale.lastMessageMs, 39000);
+  assert.equal(stale.lastProgressMs, 39000);
+
+  sample(40, 21);
+  assert.equal(p.elements['reconnect-button'].hidden, true);
+  assert.match(p.elements['game-status'].textContent, /In the game/);
+
+  for (let t = 41; t <= 50; t++) sample(t, 21);
+  assert.match(p.elements['game-status'].textContent, /stopped/i);
+  assert.equal(p.win.nzpConnectionTrace().current.at(-1).lastProgressMs, 40000);
+
+  p.setTime(51);
+  p.consoleObj.log('[NZP WORLD] reset 1.5');
+  p.fireTimers(1000);
+  assert.equal(p.elements['reconnect-button'].hidden, true);
+  for (let t = 52; t <= 130; t++) sample(t, t - 49.5);
+  const trace = p.win.nzpConnectionTrace().current;
+  assert.ok(trace.length <= 60);
+  assert.equal(p.elements['reconnect-button'].hidden, true);
+});
+
+test('only the game socket close immediately warns and Reconnect uses the same-match Drop in', async () => {
+  const p = startEnginePage();
+  await p.settle();
+  const socket = new p.win.WebSocket('wss://example.com/socket?r=0123456789ab');
+  new p.win.WebSocket('wss://example.com/other').close();
+  assert.equal(p.elements['reconnect-button'].hidden, true);
+  socket.dispatchEvent(Object.assign(new Event('close'), { code: 1006, reason: 'private reason' }));
+  await p.settle();
+
+  assert.match(p.elements['game-status'].textContent, /connection closed/i);
+  assert.equal(p.elements['reconnect-button'].hidden, false);
+  assert.equal(p.reports.at(-1).state, 'gathering');
+  assert.equal(p.reports.at(-1).left, true);
+  assert.equal(p.requests.some((r) => r.op === 'dropin'), false);
+  const trace = p.win.nzpConnectionTrace().current;
+  assert.equal(trace.at(-1).closeCode, 1006);
+  assert.doesNotMatch(JSON.stringify(trace), /private reason|example.com|synthetic-token/);
+
+  p.elements['reconnect-button'].listeners.click[0]();
+  await p.settle();
+  const dropin = p.requests.find((r) => r.op === 'dropin');
+  assert.equal(dropin.token, 'synthetic-token');
+  assert.equal(dropin.match, '2222222222222222');
+  assert.equal(dropin.report.state, 'gathering');
+});
+
+test('Reconnect during a stall waits for its Drop in when an old poll is in flight', async () => {
+  let oldAnswer, reconnectAnswer;
+  let hold = false;
+  const p = startEnginePage('Alice', {
+    lobbyAnswer: async (body, done) => {
+      if (body.op === 'dropin') await new Promise((resolve) => { reconnectAnswer = resolve; });
+      else if (hold) await new Promise((resolve) => { oldAnswer = resolve; });
+      return {
+        status: { state: 'ready', release_id: RELEASE, release_tag: '0123456789ab', map: 'ndu', players: [] },
+        lobby: {
+          members: [], outside: [], match_running: true, poll: 2,
+          you: { name: 'Alice', phase: done ? 'playing' : 'gathering', go: done,
+            run: 'run-1', match: '2222222222222222', release: '1111111111111111' }
+        },
+      };
+    },
+  });
+  await p.settle();
+  new p.win.WebSocket('wss://example.com/socket?r=0123456789ab');
+  p.consoleObj.log('[INFO]: Alice spawned.');
+  await p.settle();
+  p.consoleObj.log('[NZP WORLD] reset 1');
+  p.setTime(4);
+  p.fireTimers(1000);
+  p.setTime(8);
+  p.fireTimers(1000);
+  assert.equal(p.elements['reconnect-button'].hidden, false);
+
+  hold = true;
+  p.fireTimers(2000);
+  assert.ok(oldAnswer);
+  p.elements['reconnect-button'].listeners.click[0]();
+  hold = false;
+  oldAnswer();
+  await p.settle();
+  assert.ok(reconnectAnswer, 'the targeted Drop in was sent');
+  assert.equal(p.reloads, 0, 'the old release cannot reload the game');
+  reconnectAnswer();
+  await p.settle();
+  assert.equal(p.reloads, 1, 'the targeted Drop in can reload the game');
+});
+
+for (const failure of ['token expiry', 'failed identity renewal', 'lost identity renewal response']) {
+  const tokenLostBeforeClick = failure !== 'token expiry';
+  test(`manual Reconnect uses the same match after ${failure}`, async () => {
+    let finishReplay;
+    let loseToken = false;
+    let recovery;
+    const p = startEnginePage('Alice', {
+      lobbyAnswer: async (body, done) => {
+        if (loseToken && body.op === 'checkin') return { error: 'unknown_member' };
+        if (loseToken && body.op === 'join') {
+          if (failure === 'lost identity renewal response') {
+            recovery = [body.report.run, body.report.game_release];
+          }
+          throw new Error('Temporary lobby outage');
+        }
+        if (body.op === 'join' && recovery &&
+            (body.report.run !== recovery[0] || body.report.game_release !== recovery[1])) {
+          return {
+            error: 'name_taken', status: { state: 'ready' }, lobby: { members: [], outside: [], poll: 2 }
+          };
+        }
+        if (body.op === 'dropin') {
+          if (body.token === 'synthetic-token') return { error: 'unknown_member' };
+          await new Promise((resolve) => { finishReplay = resolve; });
+        }
+        const joining = body.op === 'join';
+        return {
+          ...(joining ? { token: 'renewed-token' } : {}),
+          status: { state: 'ready', release_id: RELEASE, release_tag: '0123456789ab', map: 'ndu', players: [] },
+          lobby: {
+            members: [], outside: [], match_running: true, poll: 2,
+            you: { name: 'Alice', phase: done ? 'playing' : 'gathering', go: done,
+              run: 'run-1', match: '2222222222222222', release: '1111111111111111' }
+          },
+        };
+      },
+    });
+    await p.settle();
+    loseToken = tokenLostBeforeClick;
+    new p.win.WebSocket('wss://example.com/socket?r=0123456789ab').close();
+    await p.settle();
+    loseToken = false;
+    p.elements['reconnect-button'].listeners.click[0]();
+    await p.settle();
+    const expected = tokenLostBeforeClick ? [] : [['synthetic-token', '2222222222222222']];
+    expected.push(['renewed-token', '2222222222222222']);
+    assert.deepEqual(p.requests.filter((r) => r.op === 'dropin').map((r) => [r.token, r.match]), expected);
+    assert.equal(p.reloads, 0, 'an identity renewal cannot grant the old game release');
+    finishReplay();
+    await p.settle();
+    assert.equal(p.reloads, 1, 'resume only after the targeted Drop in succeeds');
+  });
+}

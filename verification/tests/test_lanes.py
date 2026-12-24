@@ -12,7 +12,7 @@ from unittest import mock
 
 from verification import lanes
 
-ALL_BROWSER = ["s1", "s2", "s3", "s4", "s5", "s6", "s7", "s8", "s9", "s10", "s11", "screenshots"]
+ALL_BROWSER = ["s1", "s2", "s3", "s4", "s5", "s6", "s7", "s8", "s9", "s10", "s11", "s12", "screenshots"]
 ALL_INTEGRATION = ["gateway", "owner", *ALL_BROWSER]
 
 

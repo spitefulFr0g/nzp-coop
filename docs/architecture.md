@@ -210,7 +210,7 @@ replaces a mismatched one.
 | `/opt/nzp/runtime/nzp/qwprogs.dat` | the modified server game code |
 | `/opt/nzp/{release,manifest}.json` | release id, pins, and size + SHA-256 of every file above |
 | `/opt/nzp/app/` | `web/`, `nzp_supervisor/`, `launcher/` without tests |
-| `/usr/share/doc/nzp-coop/` | `LICENSE`, `NOTICE.md`, `game-over.patch`, `eight-player.patch` |
+| `/usr/share/doc/nzp-coop/` | `LICENSE`, `NOTICE.md`, `game-over.patch`, `eight-player.patch`, `world-progress.patch` |
 
 The release id names every pinned input, for example
 `webgl-7f04e065-fte-f68a2b5-csqc-1f15d830-maps-1a2b3c4d.qc-08751d54.r249529537` (client
@@ -229,7 +229,7 @@ Eight stages in the `Dockerfile`:
 1. **fetch**: downloads every pinned file and checks size, SHA-256 and, for the GitHub
    files, the git blob SHA-1 and release asset identity.
 2. **gamecode**: as an unprivileged user, installs hash-pinned Python wheels, applies
-   `game/game-over.patch` and `game/eight-player.patch` to the pinned QuakeC source,
+   the patches listed in `game_code.patches` to the pinned QuakeC source,
    compiles server (`qwprogs.dat`) and client (`csprogs.dat`) progs, and requires both
    outputs to match `patched_qwprogs_sha256` and `patched_csprogs_sha256`.
 3. **shim**: compiles `game/nzp-reuseaddr.c`.

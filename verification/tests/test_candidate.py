@@ -329,7 +329,7 @@ class CheckResultTests(unittest.TestCase):
 
 
 class HarnessReliabilityTests(unittest.TestCase):
-    """Exit-code preservation, structured failure classification, provenance, and s11 registration."""
+    """Exit-code preservation, provenance, and s12 registration."""
 
     def test_run_summary_preserves_nonzero_lanes_exit_code(self):
         steps = [{"step": "s5", "exit": 0, "elapsed_s": 10.0, "budget_wait_s": 0.0}]
@@ -341,60 +341,6 @@ class HarnessReliabilityTests(unittest.TestCase):
         self.assertTrue(passed["ok"])
         self.assertEqual(passed["lanes_exit"], 0)
 
-    def test_classify_failure_distinguishes_harness_app_and_unknown(self):
-        self.assertEqual(candidate.classify_failure({"ok": True, "steps": [], "scenarios": []})["category"], "none")
-        harness_fail = candidate.classify_failure({
-            "ok": False,
-            "error": "browser runtime: installing the pinned headless Chromium failed",
-            "steps": [],
-            "scenarios": [],
-        })
-        self.assertEqual(harness_fail["category"], "harness")
-        app_fail = candidate.classify_failure({
-            "ok": False,
-            "steps": [{"step": "s11", "exit": 1}],
-            "scenarios": [{"scenario": "s11", "ok": False, "passed": 3, "total": 4, "failed": ["5th player sees Match full"]}],
-        })
-        self.assertEqual(app_fail["category"], "app")
-        unknown_fail = candidate.classify_failure({
-            "ok": False,
-            "lanes_exit": 137,
-            "steps": [],
-            "scenarios": [],
-        })
-        self.assertEqual(unknown_fail["category"], "unknown")
-
-        # Ambiguous scenario error must not default to app; harness TypeError classifies as harness.
-        ambiguous_err = candidate.classify_failure({
-            "ok": False,
-            "steps": [{"step": "s11", "exit": 1}],
-            "scenarios": [{
-                "scenario": "s11",
-                "ok": False,
-                "passed": 1,
-                "total": 2,
-                "failed": ["scenario error"],
-                "failed_details": {"scenario error": "something unexpected happened"},
-            }],
-        })
-        self.assertEqual(ambiguous_err["category"], "unknown")
-        self.assertTrue(any("something unexpected happened" in r for r in ambiguous_err["reasons"]))
-
-        js_harness_err = candidate.classify_failure({
-            "ok": False,
-            "steps": [{"step": "s11", "exit": 1}],
-            "scenarios": [{
-                "scenario": "s11",
-                "ok": False,
-                "passed": 1,
-                "total": 2,
-                "failed": ["scenario error"],
-                "failed_details": {"scenario error": "TypeError: Cannot read properties of undefined"},
-            }],
-        })
-        self.assertEqual(js_harness_err["category"], "harness")
-        self.assertTrue(any("TypeError" in r for r in js_harness_err["reasons"]))
-
     def test_collect_provenance_includes_commit_image_and_browser_pin(self):
         prov = candidate.collect_provenance(ROOT, "nzp-coop:candidate-0123456789ab", "sha256:deadbeef")
         self.assertRegex(prov["git_commit"], r"^[0-9a-f]{40}$")
@@ -405,13 +351,13 @@ class HarnessReliabilityTests(unittest.TestCase):
         self.assertTrue(prov["node_version"])
         self.assertGreaterEqual(prov["host_cpus"], 1)
 
-    def test_s11_is_registered_in_lanes_and_candidate(self):
-        self.assertIn("s11", lanes.BROWSER)
-        self.assertIn("s11", lanes.ORDER)
-        self.assertIn("s11", lanes.STARTS)
-        self.assertEqual(candidate.check_steps(["s11"]), ["s11"])
-        sel = lanes.select(["verification/lobby-browsers/s11.mjs"])
-        self.assertEqual(sel["integration"], ["s11"])
+    def test_s12_is_registered_in_lanes_and_candidate(self):
+        self.assertIn("s12", lanes.BROWSER)
+        self.assertIn("s12", lanes.ORDER)
+        self.assertIn("s12", lanes.STARTS)
+        self.assertEqual(candidate.check_steps(["s12"]), ["s12"])
+        sel = lanes.select(["verification/lobby-browsers/s12.mjs"])
+        self.assertEqual(sel["integration"], ["s12"])
         self.assertEqual(sel["risk"], "standard")
 
 

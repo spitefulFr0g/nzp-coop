@@ -168,6 +168,13 @@ input[aria-invalid="true"] { border-color: var(--bad); }
 .game-view { padding: 25px 0 40px; }
 .game-view[hidden] { display: none; }
 .game-topline { display: flex; justify-content: space-between; align-items: center; padding-bottom: 12px; color: var(--muted); font-size: 12px; }
+#game-status[data-kind="error"] {
+  padding: 6px 10px;
+  background: var(--bg);
+  border-inline-start: 3px solid var(--bad);
+  color: var(--ink);
+  font-weight: 700;
+}
 .game-topline .text-button { padding: 0; }
 .canvas-wrap { width: 100%; aspect-ratio: 16 / 9; min-height: 300px; background: #050605; border: 1px solid #ffffff22; box-shadow: 0 20px 60px #0007; }
 #game-canvas { display: block; width: 100%; height: 100%; outline: none; }
