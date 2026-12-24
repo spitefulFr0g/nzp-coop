@@ -337,8 +337,8 @@ python3 verification/lanes.py summarize fast.json run.json build.json --bytes re
 - `integration --container NAME` runs the browser steps with `NZP_CONTAINER=NAME`. If
   `NZP_CONTAINER` is already set to another container, it stops before doing anything.
 - **Start budget:** the game refuses more than 6 starts in 300 s. `integration` runs
-  steps in a fixed order (start the game if stopped, gateway, s1, s2, s4, s5, s6, s7, s8,
-  s9, s10, s11, s12, s3, screenshots, owner) and, before a step that starts the game (s6, s7, s8 and s3
+  steps in a fixed order (start the game if stopped, gateway, s1, s2, s4, s5, s11, s12,
+  s6, s7, s8, s9, s10, s3, screenshots, owner) and, before a step that starts the game (s6, s7, s8 and s3
   one start each, s10 two, `check_owner.py` six), waits until the supervisor's own count
   (`nzp-ctl status`: `starts_in_window`) leaves room. s3 does the same itself. Neither
   queries the game. A wait is reported (`lanes: start budget: ... waiting`) and recorded

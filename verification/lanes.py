@@ -62,7 +62,8 @@ START_BURST, START_WINDOW = 6, 300.0
 # Supervisor starts each integration step makes (start, restart, map switch, rotation).
 STARTS = {"ensure-running": 1, "gateway": 0, "s1": 0, "s2": 0, "s4": 0, "s5": 0, "screenshots": 0,
           "s3": 1, "s6": 1, "s7": 1, "s8": 1, "s9": 0, "s10": 2, "s11": 0, "s12": 0, "owner": START_BURST}
-ORDER = ["ensure-running", "gateway", "s1", "s2", "s4", "s5", "s6", "s7", "s8", "s9", "s10", "s11", "s12", "s3", "screenshots",
+# s11 and s12 need a long idle match, so they run before s6-s10 leave a harsher map loaded.
+ORDER = ["ensure-running", "gateway", "s1", "s2", "s4", "s5", "s11", "s12", "s6", "s7", "s8", "s9", "s10", "s3", "screenshots",
          "owner"]
 # Scenarios whose map preparation is scripted (web/fixtures.py): each runs alone in a
 # candidate container started with its fixture file, never against a real preparation.
