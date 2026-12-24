@@ -59,9 +59,25 @@ function startEnginePage(name = 'Alice', { lobbyAnswer = null, wasmResponse = nu
     close() { this.dispatchEvent(Object.assign(new Event("close"), { code: 1000 })); }
   }, addEventListener() {}, sessionStorage: area(session), localStorage: area(new Map()), caches: null };
   const consoleObj = { log() {}, warn() {}, error() {}, info(...a) { logs.push(a.join(' ')); } };
+  const pendingWasm = new Set();
+  const trackWasm = (promise) => {
+    pendingWasm.add(promise);
+    promise.finally(() => pendingWasm.delete(promise)).catch(() => {});
+    return promise;
+  };
+  const trackedWebAssembly = {
+    compile: (...args) => trackWasm(WebAssembly.compile(...args)),
+    compileStreaming: WebAssembly.compileStreaming
+      ? (...args) => trackWasm(WebAssembly.compileStreaming(...args))
+      : undefined,
+    instantiate: (...args) => trackWasm(WebAssembly.instantiate(...args)),
+    Module: WebAssembly.Module,
+    Instance: WebAssembly.Instance,
+  };
   const context = {
     document,
     window: win,
+    WebAssembly: trackedWebAssembly,
     location: { protocol: 'https:', host: 'example.com', reload() { reloads += 1; } },
     // Keep the promise contract and use real WASM, without depending on when
     // Node's background compiler is scheduled relative to the virtual timers.
@@ -115,7 +131,14 @@ function startEnginePage(name = 'Alice', { lobbyAnswer = null, wasmResponse = nu
     win, consoleObj, reports, timers, elements, logs, session, wasmRequests, requests,
     setTime(seconds) { now = seconds * 1000; },
     get reloads() { return reloads; },
-    async settle() { for (let i = 0; i < 60; i += 1) await new Promise((resolve) => setImmediate(resolve)); },
+    async settle() {
+      for (let round = 0; round < 5; round += 1) {
+        for (let i = 0; i < 20; i += 1) await new Promise((resolve) => setImmediate(resolve));
+        if (pendingWasm.size === 0) break;
+        await Promise.allSettled([...pendingWasm]);
+      }
+      for (let i = 0; i < 20; i += 1) await new Promise((resolve) => setImmediate(resolve));
+    },
     fireTimers(ms) { for (const [id, t] of [...timers]) if (t.ms === ms) { timers.delete(id); t.fn(); } },
   };
 }
