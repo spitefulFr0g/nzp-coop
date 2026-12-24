@@ -53,9 +53,10 @@ try {
   // Lift the artificial download throttle once auto-join is confirmed so Gus finishes
   // downloading and spawns before idle players are downed in round 1.
   await throttle.release();
+  // Cara spawns well before Gus. Check her first: an idle round 1 can end while he loads.
+  await c.waitFor((x) => /In the game/.test(x.game), 'Cara in', 60000);
   s = await g.waitFor((x) => /In the game/.test(x.game), 'Gus joins by himself', 180000);
   check('the download finishes and the player joins automatically', true, s.game);
-  await c.waitFor((x) => /In the game/.test(x.game), 'Cara in', 60000);
   if (process.env.NZP_CAPTURE === 'all') { await sleep(1000); await g.shot('s4-04-gus-in-game'); }
 } catch (error) {
   check('scenario error', false, String(error.message || error));
