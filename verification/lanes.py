@@ -96,13 +96,6 @@ class Change:
 
 ALL_UNITS = tuple(sorted(UNIT_COMMANDS))
 ALL_STATIC = ("node-check", "py-compile")
-PY_COMPILE_TARGETS = (
-    "verification/lanes.py",
-    "verification/pr_checks.py",
-    "verification/check_gateway.py",
-    "verification/check_owner.py",
-    "verification/candidate.py",
-)
 
 # First match wins. Deliberate policy narrowings and hardenings are documented in docs/verification.md.
 RULES: list[Rule] = [
@@ -142,8 +135,6 @@ RULES: list[Rule] = [
          "verification unit tests only"),
     Rule("verification/lanes.py", ALL_UNITS, ALL_STATIC, False, False, (), "high", "verification-policy",
          "verification selection policy and lane runner; runs all unit suites and static checks"),
-    Rule("verification/pr_checks.py", ALL_UNITS, ALL_STATIC, False, True, (), "high", "ci-policy",
-         "PR fast-check runner; runs all unit suites, static checks, and compose config check"),
     Rule("verification/__init__.py", ("verification",), ("py-compile",), False, False, (), "standard", "verification-harness",
          "verification package initializer; runs verification unit suite and python syntax check"),
     Rule("verification/candidate.py", ("verification",), ("py-compile",), False, False, (), "high", "verification-policy",
@@ -671,7 +662,8 @@ def main(argv: list[str] | None = None) -> int:
         if "py-compile" in sel["static"]:
             records.append(measure("static:py-compile", ["python3", "-B", "-c",
                                    "import ast,sys\nfor f in sys.argv[1:]: ast.parse(open(f).read(), f)",
-                                   *PY_COMPILE_TARGETS]))
+                                   "verification/lanes.py", "verification/check_gateway.py",
+                                   "verification/check_owner.py", "verification/candidate.py"]))
         if "node-check" in sel["static"]:
             for f in sorted((ROOT / "verification/lobby-browsers").glob("*.mjs")):
                 records.append(measure(f"static:node-check:{f.name}", ["node", "--check", str(f.relative_to(ROOT))]))
