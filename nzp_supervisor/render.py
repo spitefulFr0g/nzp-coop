@@ -105,6 +105,8 @@ http {{
             if ($http_upgrade !~* "^websocket$") {{ return 400; }}
             proxy_pass http://nzp_game/socket;
             proxy_http_version 1.1;
+            tcp_nodelay on;
+            proxy_buffering off;
             proxy_set_header Upgrade $http_upgrade;
             proxy_set_header Connection $nzp_connection_upgrade;
             proxy_set_header Sec-WebSocket-Protocol $http_sec_websocket_protocol;
@@ -153,6 +155,7 @@ net_enable_rtcbroker "0"
 com_protocolname "NZP-REBOOT-WEB"
 hostname "{server_name}"
 sv_playerslots "{max_players}"
+maxclients "{max_players}"
 // Clients already load release-verified assets over HTTP (?r=<tag>); disable
 // throttled WebSocket re-downloads and tune network pacing and lag compensation.
 allow_download "0"
@@ -181,5 +184,6 @@ def render_nginx(config: Config, release_root: str = "/opt/nzp/releases",
     )
 
 
-def render_ftesrv_cfg(config: Config) -> str:
-    return _FTESRV.format(game_port=GAME_PORT, server_name=config.server_name, max_players=config.max_players)
+def render_ftesrv_cfg(config: Config, max_players: int | None = None) -> str:
+    effective = config.max_players if max_players is None else max(1, min(config.max_players, max_players))
+    return _FTESRV.format(game_port=GAME_PORT, server_name=config.server_name, max_players=effective)

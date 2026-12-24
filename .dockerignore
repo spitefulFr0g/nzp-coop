@@ -6,6 +6,8 @@
 !build/assemble_image.py
 !build/requirements-gamecode.txt
 !game/game-over.patch
+!game/eight-player.patch
+!game/world-progress.patch
 !game/nzp-reuseaddr.c
 !web/
 !nzp_supervisor/

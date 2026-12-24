@@ -19,6 +19,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import secrets
 import shutil
 import subprocess
@@ -46,9 +47,22 @@ def _write_secret(path: Path, value: str) -> None:
         handle.write(value + "\n")
 
 
+def container_name(value: str) -> str:
+    """Only names this harness owns: start and stop delete the container and its volume."""
+    if not re.fullmatch(r"nzp-perf-[A-Za-z0-9_.-]+", value):
+        raise argparse.ArgumentTypeError("must start with nzp-perf-")
+    return value
+
+
+def remove(name: str) -> None:
+    _capture(["docker", "rm", "--force", name], timeout=30.0)
+    _capture(["docker", "volume", "rm", "--force", name], timeout=30.0)
+
+
 def cmd_start(args: argparse.Namespace) -> int:
     out = Path(args.out).resolve()
     out.mkdir(parents=True, exist_ok=True)
+    remove(args.name)
     image = args.image or candidate.candidate_tag(lanes.ROOT, lanes.source_files(lanes.ROOT))
     if _capture(["docker", "image", "inspect", image]).returncode != 0:
         print(f"Building missing candidate image {image}...", file=sys.stderr)
@@ -61,9 +75,6 @@ def cmd_start(args: argparse.Namespace) -> int:
     sec_dir = out / "secrets"
     _write_secret(sec_dir / "player", player_pw)
     _write_secret(sec_dir / "owner", owner_pw)
-
-    _capture(["docker", "rm", "--force", args.name])
-    _capture(["docker", "volume", "rm", "--force", args.name])
 
     binds = list(dict.fromkeys(args.bind or ["127.0.0.1"]))
     origins = [f"http://{addr}:{args.player_port}" for addr in binds]
@@ -207,8 +218,7 @@ def cmd_stop(args: argparse.Namespace) -> int:
         logs = _capture(["docker", "logs", "-t", args.name], timeout=20.0)
         (out / "container.log").write_text(logs.stdout + logs.stderr)
         shutil.rmtree(out / "secrets", ignore_errors=True)
-    _capture(["docker", "rm", "--force", args.name])
-    _capture(["docker", "volume", "rm", "--force", args.name])
+    remove(args.name)
     print(f"Stopped and removed {args.name}")
     return 0
 
@@ -218,24 +228,24 @@ def main(argv: list[str] | None = None) -> int:
     sub = ap.add_subparsers(dest="cmd", required=True)
 
     p_start = sub.add_parser("start")
-    p_start.add_argument("--name", default="nzp-perf-bench")
+    p_start.add_argument("--name", type=container_name, default="nzp-perf-bench")
     p_start.add_argument("--image", default=None)
     p_start.add_argument("--bind", action="append", default=[])
     p_start.add_argument("--player-port", type=int, default=18680)
     p_start.add_argument("--owner-port", type=int, default=18681)
-    p_start.add_argument("--max-players", type=int, default=4)
+    p_start.add_argument("--max-players", type=int, default=8)
     p_start.add_argument("--player-password", default=None)
     p_start.add_argument("--out", required=True)
 
     p_mon = sub.add_parser("monitor")
-    p_mon.add_argument("--name", default="nzp-perf-bench")
+    p_mon.add_argument("--name", type=container_name, default="nzp-perf-bench")
     p_mon.add_argument("--player-port", type=int, default=18680)
     p_mon.add_argument("--duration", type=float, default=60.0)
     p_mon.add_argument("--interval", type=float, default=1.0)
     p_mon.add_argument("--out", required=True)
 
     p_stop = sub.add_parser("stop")
-    p_stop.add_argument("--name", default="nzp-perf-bench")
+    p_stop.add_argument("--name", type=container_name, default="nzp-perf-bench")
     p_stop.add_argument("--out", default=None)
 
     args = ap.parse_args(argv)

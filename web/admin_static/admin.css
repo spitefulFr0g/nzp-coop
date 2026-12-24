@@ -70,3 +70,18 @@ body:has(.map-picker[open]) { overflow: hidden; }
 .map-meta { color: var(--muted); font-size: 0.8rem; }
 .map-desc { font-size: 0.85rem; }
 .tag { font-style: normal; font-size: 0.75rem; font-weight: 600; text-transform: uppercase; letter-spacing: 0.04em; padding: 1px 6px; border-radius: 999px; background: var(--accent); color: var(--card); vertical-align: 2px; }
+.tag-pending { background: var(--muted); }
+
+/* Player limit toggle card. */
+.players-card { display: flex; flex-direction: column; gap: 10px; padding: 14px 16px; background: var(--card); border: 1px solid var(--line); border-radius: 8px; max-width: 680px; }
+.players-form { display: block; }
+.switch-button { display: inline-flex; align-items: center; gap: 10px; padding: 8px 14px; border-radius: 6px; border: 1px solid var(--line); background: var(--bg); color: var(--ink); cursor: pointer; font: inherit; }
+.switch-button:hover { border-color: var(--muted); }
+.switch-button:focus-visible { outline: 3px solid var(--ink); outline-offset: 2px; }
+.switch-track { position: relative; display: inline-block; width: 42px; height: 24px; border-radius: 999px; background: var(--muted); flex-shrink: 0; transition: background 0.15s ease; }
+.switch-thumb { position: absolute; top: 3px; left: 3px; width: 18px; height: 18px; border-radius: 50%; background: var(--card); transition: transform 0.15s ease; }
+.switch-button[aria-checked="true"] .switch-track { background: var(--accent); }
+.switch-button[aria-checked="true"] .switch-thumb { transform: translateX(18px); }
+.players-summary p { margin: 0 0 4px; }
+.players-summary p:last-child { margin-bottom: 0; }
+.players-constraint { color: var(--accent); font-size: 0.9rem; font-weight: 500; }

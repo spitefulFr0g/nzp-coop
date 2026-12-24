@@ -39,10 +39,13 @@ RUN python3 -m venv /home/builder/venv \
  && /home/builder/venv/bin/pip install --no-cache-dir --require-hashes --no-deps --only-binary=:all: -r build/requirements-gamecode.txt
 COPY --chown=builder pins/artifacts.json pins/artifacts.json
 COPY --chown=builder game/game-over.patch game/game-over.patch
+COPY --chown=builder game/eight-player.patch game/eight-player.patch
+COPY --chown=builder game/world-progress.patch game/world-progress.patch
 COPY --chown=builder build/build_game_code.py build/build_game_code.py
 COPY --from=fetch --chown=builder /cache/client /home/builder/cache/client
 RUN python3 -I build/build_game_code.py --progs-pk3 /home/builder/cache/client/*/nzp/progs.pk3 \
-      --output /home/builder/out/qwprogs.dat --python /home/builder/venv/bin/python --cache /home/builder/cache
+      --output /home/builder/out/qwprogs.dat --client-output /home/builder/out/csprogs.dat \
+      --python /home/builder/venv/bin/python --cache /home/builder/cache
 
 # ---- 3. The listener-rebind shim (always preloaded into the game) -----------
 FROM ${DEBIAN_IMAGE} AS shim
@@ -57,8 +60,9 @@ COPY pins/artifacts.json /src/pins/artifacts.json
 COPY build/assemble_image.py /src/build/assemble_image.py
 COPY --from=fetch /cache /cache
 COPY --from=gamecode /home/builder/out/qwprogs.dat /gamecode/qwprogs.dat
+COPY --from=gamecode /home/builder/out/csprogs.dat /gamecode/csprogs.dat
 RUN python3 -I /src/build/assemble_image.py --pins /src/pins/artifacts.json --cache /cache \
-      --game-code /gamecode/qwprogs.dat --root /stage
+      --game-code /gamecode/qwprogs.dat --client-game-code /gamecode/csprogs.dat --root /stage
 
 # ---- 5. Runtime base: Debian packages and the accounts -----------------------
 FROM ${DEBIAN_IMAGE} AS base
@@ -98,6 +102,8 @@ COPY container/bin/nzp-supervisor container/bin/nzp-ctl /usr/local/bin/
 COPY NOTICE.md /usr/share/doc/nzp-coop/NOTICE.md
 COPY LICENSE /usr/share/doc/nzp-coop/LICENSE
 COPY game/game-over.patch /usr/share/doc/nzp-coop/game-over.patch
+COPY game/eight-player.patch /usr/share/doc/nzp-coop/eight-player.patch
+COPY game/world-progress.patch /usr/share/doc/nzp-coop/world-progress.patch
 # Browser files and our code: root-owned, world-readable. The game runtime:
 # readable by the game only, and nothing in it is writable by the game (its
 # home, logs and engine TLS pair are symlinks into /data/game).

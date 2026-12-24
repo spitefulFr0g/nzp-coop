@@ -1,9 +1,10 @@
 """Unit tests for the in-game & network performance comparator (verification/perf/compare.py)."""
 from __future__ import annotations
 
+import argparse
 import unittest
 
-from verification.perf import compare
+from verification.perf import compare, server_harness
 
 
 class CompareMetricsTests(unittest.TestCase):
@@ -77,6 +78,14 @@ class CompareMetricsTests(unittest.TestCase):
         self.assertEqual(conn["mss"], 1228)
         self.assertTrue(conn["nodelay"])
         self.assertEqual(conn["cc"], "cubic")
+
+
+class ServerHarnessTests(unittest.TestCase):
+    def test_only_harness_owned_containers_can_be_replaced_or_stopped(self):
+        self.assertEqual(server_harness.container_name("nzp-perf-bench"), "nzp-perf-bench")
+        for name in ("nzp-coop", "nzp", "nzp-perf-", "nzp-perf-a;b", ""):
+            with self.assertRaises(argparse.ArgumentTypeError):
+                server_harness.container_name(name)
 
 
 if __name__ == "__main__":

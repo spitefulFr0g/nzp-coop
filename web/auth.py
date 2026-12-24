@@ -24,7 +24,7 @@ from werkzeug.security import check_password_hash
 from . import fixtures
 from .control import DEFAULT_LOBBY_SOCKET, DEFAULT_STATE_FILE, ControlError, read_state
 from .control import request as control_request
-from .lobby import BALLOT, COUNTDOWN, MAX_PLAYERS, Lobby, LobbyError
+from .lobby import BALLOT, COUNTDOWN, DEFAULT_MAX_PLAYERS, MAX_PLAYERS, Lobby, LobbyError
 from .maps import MAP_NAME as _MAP_NAME, available_maps, map_image
 
 _LOGIN_PAGE = """<!doctype html>
@@ -142,25 +142,33 @@ def read_game_status(
         "release_tag": release_tag(release_id),
         "reason": "status_unavailable",
     }
-    if not props:
+
+    def attach_limits(data: Any = None) -> dict[str, Any]:
+        limits = _player_limits_from(data) if data is not None else read_player_limit_state(readiness_file)
+        if limits is not None:
+            base["max_players"] = limits["max_players"]
+            base["next_max_players"] = limits["next_max_players"]
         return base
+
+    if not props:
+        return attach_limits()
     if include_run and invocation:
         base["run"] = hashlib.sha256(invocation.encode("utf-8")).hexdigest()[:12]
     if active == "failed":
         base.update(state="failed", reason="game_failed")
-        return base
+        return attach_limits()
     if active in {"inactive", "deactivating"}:
         base.update(state="stopped" if active == "inactive" else "stopping", reason=None)
-        return base
+        return attach_limits()
     if active == "activating":
         base.update(state="starting", reason=None)
-        return base
+        return attach_limits()
     if active != "active":
         base.update(state="failed", reason="service_not_active")
-        return base
+        return attach_limits()
     if result not in {"", "success"}:
         base.update(state="failed", reason="service_failed")
-        return base
+        return attach_limits()
     try:
         with open(readiness_file, "rb") as evidence_file:
             raw = evidence_file.read(_READINESS_MAX_BYTES + 1)
@@ -170,6 +178,7 @@ def read_game_status(
     except (OSError, ValueError, json.JSONDecodeError):
         base.update(state="starting", reason="readiness_evidence_missing_or_invalid")
         return base
+    attach_limits(evidence)
     if not isinstance(evidence, dict) or evidence.get("invocation_id") != invocation:
         base.update(state="starting", reason="readiness_evidence_stale")
         return base
@@ -225,6 +234,38 @@ def _readiness_entry(readiness_file: str, key: str) -> Any:
         return None
 
 
+def _player_limits_from(data: Any) -> dict[str, int] | None:
+    if not isinstance(data, dict):
+        return None
+    max_p = data.get("max_players")
+    next_p = data.get("next_max_players")
+    if type(max_p) is not int or not 1 <= max_p <= MAX_PLAYERS:
+        return None
+    if type(next_p) is not int or not 1 <= next_p <= MAX_PLAYERS:
+        next_p = max_p
+    result: dict[str, int] = {"max_players": max_p, "next_max_players": next_p}
+    saved = data.get("saved_player_limit")
+    if type(saved) is int and saved in (4, 8):
+        result["saved_player_limit"] = saved
+    ceiling = data.get("max_players_ceiling")
+    if type(ceiling) is int and 1 <= ceiling <= MAX_PLAYERS:
+        result["max_players_ceiling"] = ceiling
+    return result
+
+
+def read_player_limit_state(readiness_file: str) -> dict[str, int] | None:
+    """Published player-limit state from readiness.json, whatever state the game is in."""
+    try:
+        with open(readiness_file, "rb") as evidence_file:
+            raw = evidence_file.read(_READINESS_MAX_BYTES + 1)
+        if len(raw) > _READINESS_MAX_BYTES:
+            return None
+        data = json.loads(raw)
+    except (OSError, ValueError):
+        return None
+    return _player_limits_from(data)
+
+
 def read_owner(readiness_file: str) -> dict[str, Any] | None:
     """The supervisor's Owner fence ("owner" in readiness.json): an epoch every Owner start,
     restart and stop moves on, and the Owner's map choice then (None before the first). The
@@ -275,9 +316,10 @@ def create_app(config: dict[str, Any] | None = None) -> Flask:
     app = Flask(__name__)
     state_file = os.environ.get("NZP_STATE_FILE", DEFAULT_STATE_FILE)
     try:
-        max_players = min(MAX_PLAYERS, max(1, int(os.environ.get("NZP_MAX_PLAYERS", MAX_PLAYERS))))
+        raw_max_players = os.environ.get("NZP_MAX_PLAYERS", "")
+        max_players = min(MAX_PLAYERS, max(1, int(raw_max_players or DEFAULT_MAX_PLAYERS)))
     except ValueError:
-        max_players = MAX_PLAYERS
+        max_players = DEFAULT_MAX_PLAYERS
     app.config.from_mapping(
         # SECRET_KEY and PLAYER_PASSWORD_HASH are used only without CREDENTIALS_FILE (tests).
         SECRET_KEY=secrets.token_urlsafe(48),
@@ -622,7 +664,7 @@ def create_app(config: dict[str, Any] | None = None) -> Flask:
                         elif op == "vote":
                             lobby.vote(member, body.get("ballot"), body.get("map"))
                         else:
-                            lobby.act(member, op if isinstance(op, str) else "", now)
+                            lobby.act(member, op if isinstance(op, str) else "", now, expected_match=body.get("match"))
             except LobbyError as refused:
                 error = refused.code
             lobby.tick(status, now)   # may settle the upcoming map (a closed ballot, the only map)

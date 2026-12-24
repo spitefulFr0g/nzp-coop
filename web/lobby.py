@@ -69,7 +69,8 @@ FIRST_TIMEOUT = 30.0   # first player gave no spawn signal: release the rest any
 START_TIMEOUT = 10.0   # a released browser that never starts its game goes back to gathering
 RESUME_TIMEOUT = 30.0  # allow the spent page to unload and its replacement to start
 STEP_TIMEOUT = 30.0    # a later player never reported "Connected": move on
-MAX_PLAYERS = 4        # the most the game allows; NZP_MAX_PLAYERS (sv_playerslots) may be lower
+DEFAULT_MAX_PLAYERS = 8  # default session size (8-player co-op; classic 4 via owner toggle or NZP_MAX_PLAYERS)
+MAX_PLAYERS = 8          # maximum active players supported (sv_playerslots / maxclients)
 MAX_MEMBERS = 16
 LIST_QUIET = 8.0       # after Game Over, ignore server player lists probed earlier than this
 LIST_LEAVE = 2.0       # ... and earlier than this after the last returning page checked back in (fresh)
@@ -151,7 +152,7 @@ class Member:
 
 class Lobby:
     def __init__(self, clock: Callable[[], float] = time.monotonic, wall: Callable[[], float] = time.time,
-                 max_players: int = MAX_PLAYERS, countdown: float = COUNTDOWN, ballot: float = BALLOT,
+                 max_players: int = DEFAULT_MAX_PLAYERS, countdown: float = COUNTDOWN, ballot: float = BALLOT,
                  catalogue: Callable[[], Sequence[dict[str, Any]]] | None = None, rng: Any = None):
         self.clock = clock
         self.countdown = countdown         # COUNTDOWN except under verification fixtures (web/fixtures.py)
@@ -164,6 +165,7 @@ class Lobby:
         self.ballot: Ballot | None = None
         self.no_map = False                # the last start signal found no map to choose from
         self.max_players = max(1, min(MAX_PLAYERS, max_players))
+        self.next_max_players = self.max_players
         self.wall = wall
         self.lock = threading.Lock()
         self.members: dict[str, Member] = {}
@@ -207,10 +209,24 @@ class Lobby:
     def server_ready(self) -> bool:
         return self.status.get("state") == "ready" and self.status.get("ready") is True
 
+    def _capacity_pending(self) -> bool:
+        """The running server has a different player cap than the saved next-match cap."""
+        return self.server_ready() and self.next_max_players != self.max_players
+
+    def _confirmed_on_old_capacity(self, chosen: Selection) -> bool:
+        """Selection was already confirmed on the currently running server before a capacity toggle."""
+        return (
+            chosen.owner is not None
+            or (chosen.dispatched and chosen.failure is None
+                and (self.status.get("selection"), self.status.get("attempt")) == (chosen.id, chosen.attempt))
+        )
+
     def selection_confirmed(self) -> bool:
         """The supervisor's current run is ready on the selected map, prepared for this
         exact selection and attempt. Nothing else (a start acknowledgement, the map
         alone, a run prepared for another selection) counts."""
+        if self._capacity_pending():
+            return False
         chosen = self.selection
         if chosen is None:
             return self.catalogue is None    # with a catalogue, the upcoming map is settled first
@@ -357,9 +373,18 @@ class Lobby:
         elif choice != self.owner_map:
             self.owner_map = None          # (one not taken up yet, by a failed start say, is kept)
 
+    def _retire_match(self) -> None:
+        if self.match_id is not None:
+            self.finished_matches.append(self.match_id)
+        self.match_start = None
+        self.match_id = None
+
     def _release(self, now: float) -> None:
         """The countdown ended: Ready players with their files go into the join line."""
+        if not self.match_running():
+            self._retire_match()
         self._cancel_start()
+        self.restart_from = None
         self.selection = None              # used by this Match
         self.owner_map = None
         self.notice = None
@@ -411,6 +436,14 @@ class Lobby:
         was_ready = self.server_ready()
         was_confirmed = self.selection is not None and self.selection_confirmed()
         self.status = status
+        status_max = status.get("max_players")
+        if type(status_max) is int and 1 <= status_max <= MAX_PLAYERS:
+            self.max_players = status_max
+        status_next = status.get("next_max_players")
+        if type(status_next) is int and 1 <= status_next <= MAX_PLAYERS:
+            self.next_max_players = status_next
+        else:
+            self.next_max_players = self.max_players
         # A new Owner fence: the Owner started, restarted or stopped the game. That wins over
         # all of the Lobby's own map work, however far it got.
         owner = status.get("owner")
@@ -501,8 +534,8 @@ class Lobby:
                 return
         elif not was_ready:
             self.notice = None     # the server is back
-        if expected and run != self.restart_from:
-            self.restart_from = None   # the requested restart is up
+        if expected and (run != self.restart_from or (self.selection is not None and self.selection_confirmed())):
+            self.restart_from = None   # the requested restart is up (or reused on the same run)
         if (self.owner_map is not None and self.selection is None and self.status.get("map") == self.owner_map
                 and "selection" not in self.status):
             # The Owner's newly chosen map is running for the Owner: it is the Lobby's selection.
@@ -524,6 +557,17 @@ class Lobby:
             self.start_signal = READY_SIGNAL
         if self.start_signal is not None and self.selection is None and self.ballot is None:
             self._settle(now)
+        # If the owner changed the player limit while a selection was already confirmed on
+        # the old capacity, re-prepare it under a new attempt once a match is starting.
+        if (self.start_signal is not None and self.selection is not None and self.match_over()
+                and self._capacity_pending() and self._confirmed_on_old_capacity(self.selection)):
+            chosen = self.selection
+            chosen.owner = None
+            chosen.attempt = secrets.token_hex(8)
+            chosen.dispatched = False
+            chosen.sent = None
+            chosen.reask_at = None
+            chosen.failure = None
         # A failure the view shows holds the Join line here too, even should that attempt's
         # run turn up ready later: only the Host's retry (a new attempt) clears it.
         confirmed = self.selection_confirmed() and (self.selection is None or self.selection.failure is None)
@@ -534,9 +578,12 @@ class Lobby:
                 self.last_match = None
         elif self.countdown_end is not None and now >= self.countdown_end and confirmed:
             self._release(now)
-        if not self.match_running():
-            self.match_start = None
-            self.match_id = None
+        if not self.match_running() and run and status.get("player_count") == 0:
+            # A cached empty probe from before the first spawn cannot retire
+            # this match. Wait for the next published probe on this run.
+            probed = status.get("probed")
+            if self.match_start is None or probed is None or probed >= self.wall() - (now - self.match_start):
+                self._retire_match()
 
         if self.line and self._gate_open(now):
             self._release_next(now)
@@ -749,9 +796,17 @@ class Lobby:
             # Host_EndGame). Without it the browser simply hasn't seen its
             # release yet, unless that has taken far too long.
             late = member.phase == CONNECTING and now - (member.released_at or now) > START_TIMEOUT
-            if member.phase in (CONNECTING, PLAYING) and (report.get("left") is True or late):
+            left = report.get("left") is True
+            if member.phase in (CONNECTING, PLAYING) and (left or late):
                 self._leave_match(member)
                 member.ready = False
+            # A disconnected tab may still show an old game after its card
+            # has cleared or the server has moved on to another run.
+            if left and member.phase == GATHERING:
+                match, run = report.get("game_match"), report.get("run")
+                if isinstance(match, str) and GAME_RELEASE.fullmatch(match):
+                    if match in self.finished_matches or (isinstance(run, str) and run and self.run() and stale):
+                        member.ended = True
             return
         if stale:
             # Still showing a game from before the server restarted.
@@ -795,7 +850,7 @@ class Lobby:
             if self.match_start is None:
                 self.match_start = now
 
-    def act(self, member: Member, action: str, now: float) -> None:
+    def act(self, member: Member, action: str, now: float, *, expected_match: Any = None) -> None:
         if action == "ready":
             if member.phase == GATHERING and member.files != "failed":
                 member.ready = True
@@ -822,6 +877,10 @@ class Lobby:
                 raise LobbyError("not_allowed")
             chosen.attempt, chosen.dispatched, chosen.failure = secrets.token_hex(8), False, None
         elif action == "dropin":
+            # On Reconnect, the departing player's last published server presence
+            # can linger. Count the other lobby players and outsiders instead.
+            if expected_match is not None and (expected_match != self.match_id or self.taken_slots() == 0):
+                raise LobbyError("match_ended")
             if member.phase != GATHERING or member.files != "done" or not self.match_running():
                 raise LobbyError("not_allowed")
             if self.taken_slots() >= self.max_players:
@@ -859,6 +918,9 @@ class Lobby:
                 state, countdown = self.selection.failure, None   # the Join line is held
             elif self.selection_confirmed():
                 state = "ready"
+            elif self._capacity_pending() and self.start_signal is None and self._confirmed_on_old_capacity(self.selection):
+                # Re-preparation waits for a start signal so an idle toggle stays quiet and reversible.
+                state = "ready"
             elif not self.selection.dispatched:
                 state = "staged"           # for the next Match, once this one is over
             elif self.countdown_end is not None and now >= self.countdown_end:
@@ -877,13 +939,15 @@ class Lobby:
         busy = (countdown is not None or bool(self.line) or ballot is not None
                 or (selection is not None and selection["state"] not in ("ready", "staged", FAILED, START_LIMIT))
                 or any(m.phase == CONNECTING or m.autojoin for m in self.members.values()))
+        active_cap = self.max_players if running else self.next_max_players
         data: dict[str, Any] = {
             "members": roster,
             "outside": self.outsiders(),
             "match_running": running,
             "playing": self.taken_slots(),
-            "full": self.taken_slots() >= self.max_players,
-            "max_players": self.max_players,
+            "full": self.taken_slots() >= active_cap,
+            "max_players": active_cap,
+            "next_max_players": self.next_max_players,
             "countdown": countdown,
             "countdown_total": self.countdown,
             "waiting_for_server": (not self.server_ready() and not running and self.everyone_ready()

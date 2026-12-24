@@ -265,7 +265,78 @@ class LobbyRules(unittest.TestCase):
         self.assertFalse(bob.ready)
         self.assertEqual(self.lobby.view(cara, self.clock.now)["you"]["pos"], 2)
 
+    def test_disconnected_client_learns_its_match_ended_after_the_card_clears(self):
+        alice, bob = self.join("Alice"), self.join("Bob")
+        match = "aaaaaaaaaaaaaaaa"
+        release = "1111111111111111"
+        self.say(alice, state="playing", game_match=match, game_release=release)
+        self.say(bob, state="playing", game_match=match)
+        left = {"state": "gathering", "left": True, "game_match": match}
+        self.say(bob, **left)
+        self.assertFalse(bob.ended)
+        self.say(alice, state="playing", game_match=match, game_release=release,
+                 game_over=GAME_OVER, game_over_release=release)
+        self.assertEqual(self.lobby.last_match["id"], match)
+        self.say(alice, state="gathering", fresh=True)
+        self.say(alice, "start", state="gathering")
+        self.assertIsNotNone(self.lobby.countdown_end)
+        self.assertIsNone(self.lobby.last_match)
+        self.say(bob, **left)
+        self.assertTrue(self.lobby.view(bob, self.clock.now)["you"]["ended"])
+        self.say(bob, state="gathering", fresh=True)
+        self.assertFalse(bob.ended)
+
+    def test_disconnected_client_learns_a_restarted_server_cannot_resume_its_match(self):
+        alice, bob = self.join("Alice"), self.join("Bob")
+        match = "aaaaaaaaaaaaaaaa"
+        self.say(alice, state="playing", game_match=match)
+        self.say(bob, state="playing", game_match=match)
+        left = {"state": "gathering", "left": True, "game_match": match, "run": READY["run"]}
+        self.say(bob, **left)
+        self.assertFalse(bob.ended)
+
+        self.tick(status={"state": "failed", "reason": "status_unavailable"})
+        self.say(bob, **left)
+        self.assertFalse(bob.ended, "a missing run does not confirm the match ended")
+        self.tick(status=READY)
+        self.say(bob, **left)
+        self.assertFalse(bob.ended)
+
+        self.tick(status={**READY, "run": "run-b"})
+        self.assertIsNone(self.lobby.last_match)
+        self.say(bob, **left)
+        self.assertTrue(self.lobby.view(bob, self.clock.now)["you"]["ended"])
+
+    def test_disconnected_client_learns_same_run_match_ended_when_the_server_empties(self):
+        alice, bob = self.join("Alice"), self.join("Bob")
+        match = "aaaaaaaaaaaaaaaa"
+        self.say(alice, state="playing", game_match=match)
+        self.say(bob, state="playing", game_match=match)
+        left = {"state": "gathering", "left": True, "game_match": match}
+        self.say(bob, **left)
+        self.assertFalse(bob.ended)
+
+        self.tick(status={**READY, "players": ["Alice", "Bob"], "player_count": 2})
+        self.say(alice, state="gathering", left=True)
+        self.say(bob, **left)
+        self.assertFalse(bob.ended, "published server occupants may still be playing")
+        self.tick(status={"state": "failed", "reason": "status_unavailable"})
+        self.say(bob, **left)
+        self.assertFalse(bob.ended, "an unavailable status cannot confirm the server is empty")
+
+        self.tick(status={**READY, "probed": self.lobby.wall() - 1})
+        self.say(bob, **left)
+        self.assertFalse(bob.ended, "an empty probe from before the match cannot confirm its end")
+        self.tick(status={**READY, "probed": self.lobby.wall() + 1})
+        self.assertIsNone(self.lobby.match_id)
+        self.say(bob, **left)
+        self.assertTrue(bob.ended)
+        self.assertFalse(self.lobby.match_running())
+        self.assertIsNone(self.lobby.last_match, "an empty server does not produce a Game Over card")
+
     def test_drop_in_queues_behind_a_release_and_match_full_at_four(self):
+        self.lobby = Lobby(self.clock, max_players=4)
+        self.tick()
         players = [self.join(n) for n in ("Alice", "Bob", "Cara")]
         late, later = self.join("Dana"), self.join("Eve")
         for m in players:
@@ -294,6 +365,92 @@ class LobbyRules(unittest.TestCase):
         with self.assertRaises(LobbyError) as caught:
             self.say(cara, "dropin")
         self.assertEqual(caught.exception.code, "match_full")
+
+        self.lobby = Lobby(self.clock, max_players=1)
+        self.tick()
+        solo, other = self.join("Solo"), self.join("Other")
+        self.say(solo, "start"); self.say(solo, "start")
+        self.assertEqual(self.lobby.view(other, self.clock.now)["max_players"], 1)
+        self.assertTrue(self.lobby.view(other, self.clock.now)["full"])
+        with self.assertRaises(LobbyError) as caught:
+            self.say(other, "dropin")
+        self.assertEqual(caught.exception.code, "match_full")
+
+    def test_eight_player_lobby_default_and_dynamic_capacity_switch_at_next_match(self):
+        self.assertEqual(self.lobby.max_players, 8)
+        players = [self.join(f"P{i}") for i in range(1, 10)]
+        for member in players[:8]:
+            self.say(member, "ready")
+        self.say(players[0], "start")
+        self.say(players[0], "start")
+        # Owner toggles to 4 while match is running on an 8-player server: active match stays 8.
+        self.status = {**READY, "max_players": 8, "next_max_players": 4}
+        self.tick()
+        view_ninth = self.lobby.view(players[8], self.clock.now)
+        self.assertEqual(view_ninth["max_players"], 8)
+        self.assertEqual(view_ninth["next_max_players"], 4)
+        self.assertTrue(view_ninth["full"])
+        # Once everyone leaves, gathering shows the upcoming 4-player cap.
+        for member in players[:8]:
+            self.say(member, fresh=True, state="gathering")
+        view_idle = self.lobby.view(players[0], self.clock.now)
+        self.assertFalse(view_idle["match_running"])
+        self.assertEqual(view_idle["max_players"], 4)
+        self.assertEqual(view_idle["next_max_players"], 4)
+
+    def test_eight_player_lobby_admits_eight_refuses_ninth_and_reopens_on_disconnect(self):
+        self.lobby = Lobby(self.clock, max_players=8)
+        self.tick()
+        players = [self.join(f"Player{i}") for i in range(1, 10)]
+        for member in players[:8]:
+            self.say(member, "ready")
+        self.say(players[0], "start")
+        self.say(players[0], "start")
+        self.assertEqual(players[0].phase, "connecting")
+        self.assertEqual([m.phase for m in players[1:8]], ["line"] * 7)
+        view_ninth = self.lobby.view(players[8], self.clock.now)
+        self.assertEqual(view_ninth["max_players"], 8)
+        self.assertTrue(view_ninth["full"])
+        with self.assertRaises(LobbyError) as caught:
+            self.say(players[8], "dropin")
+        self.assertEqual(caught.exception.code, "match_full")
+        # Release all 8 into playing, then disconnect Player8 so Player9 can drop in.
+        for member in players[:8]:
+            self.say(member, state="playing", connected=True)
+            self.tick(1)
+            self.keep_alive(*players)
+        self.assertEqual(self.lobby.view(players[8], self.clock.now)["playing"], 8)
+        self.assertTrue(self.lobby.view(players[8], self.clock.now)["full"])
+        self.say(players[7], fresh=True, state="gathering")
+        self.assertFalse(self.lobby.view(players[8], self.clock.now)["full"])
+        self.say(players[8], "dropin")
+        self.assertEqual(players[8].phase, "connecting")
+
+    def test_eight_player_game_over_stats_card_accepts_all_eight_players(self):
+        self.lobby = Lobby(self.clock, max_players=8)
+        self.tick()
+        players = [self.join(f"P{i}") for i in range(1, 9)]
+        for member in players[1:]:
+            self.say(member, "ready")
+        self.say(players[0], "start")
+        self.say(players[0], "start")
+        for member in players:
+            self.keep_alive(*players)
+            self.wait(CHAIN_GAP + 0.5, *players)
+            if member.phase == "connecting":
+                self.say(member, state="playing", connected=True)
+        self.assertTrue(all(member.phase == "playing" for member in players))
+        stats = [
+            {"name": f"P{i}", "rounds": 3, "kills": 10 + i, "downs": i % 2, "revives": 1, "points": 1000 * i}
+            for i in range(1, 9)
+        ]
+        self.say(players[0], state="playing", connected=True,
+                 game_over={"kind": "over", "round": 3, "stats": stats, "expected": 8})
+        last = self.lobby.view(players[0], self.clock.now)["last_match"]
+        self.assertIsNotNone(last)
+        self.assertEqual(len(last["players"]), 8)
+        self.assertEqual(last["players"][0]["name"], "P8")
+        self.assertEqual(last["players"][-1]["name"], "P1")
 
     def test_drop_in_with_no_release_connects_straight_away(self):
         alice, bob = self.join("Alice"), self.join("Bob")
@@ -639,6 +796,55 @@ class LobbyEndpoint(unittest.TestCase):
         gone = self.post({"op": "checkin", "token": "nope"})
         self.assertEqual(gone.status_code, 409)
         self.assertEqual(gone.get_json()["error"], "unknown_member")
+
+    def test_targeted_drop_in_can_only_rejoin_the_same_match(self):
+        run = hashlib.sha256(b"inv-1").hexdigest()[:12]
+        match = "aaaaaaaaaaaaaaaa"
+        release = "1111111111111111"
+
+        def playing(name, match_id):
+            return self.post({"op": "join", "name": name, "report": {
+                "state": "playing", "run": run, "game_match": match_id,
+                "game_release": release, "files": "done",
+            }}).get_json()
+
+        host = playing("Alice", match)
+        remote = playing("Bob", match)
+
+        def reconnect(match_id):
+            return self.post({"op": "dropin", "token": remote["token"], "match": match_id,
+                              "report": {"state": "gathering", "fresh": True, "files": "done"}}).get_json()
+
+        rejoined = reconnect(match)
+        self.assertIsNone(rejoined["error"])
+        self.assertEqual(rejoined["lobby"]["you"]["match"], match)
+
+        ended = self.post({"op": "checkin", "token": host["token"], "report": {
+            "state": "playing", "run": run, "game_match": match, "game_release": release,
+            "game_over": GAME_OVER, "game_over_release": release,
+        }}).get_json()
+        self.assertTrue(ended["game_over_ack"])
+        self.assertEqual(reconnect(match)["error"], "match_ended")
+        playing("Cara", "bbbbbbbbbbbbbbbb")
+        stale = reconnect(match)
+        self.assertEqual(stale["error"], "match_ended")
+        self.assertEqual(stale["lobby"]["you"]["phase"], "gathering")
+        self.assertTrue(stale["lobby"]["match_running"])
+
+    def test_targeted_drop_in_does_not_count_its_own_stale_server_presence(self):
+        readiness = json.loads(self.readiness.read_text())
+        self.readiness.write_text(json.dumps({**readiness, "players": ["Bob"]}))
+        run = hashlib.sha256(b"inv-1").hexdigest()[:12]
+        match = "aaaaaaaaaaaaaaaa"
+        remote = self.post({"op": "join", "name": "Bob", "report": {
+            "state": "playing", "run": run, "game_match": match,
+            "game_release": "1111111111111111", "files": "done",
+        }}).get_json()
+        attempted = self.post({"op": "dropin", "token": remote["token"], "match": match,
+                               "report": {"state": "gathering", "fresh": True, "files": "done"}}).get_json()
+        self.assertEqual(attempted["error"], "match_ended")
+        self.assertEqual(attempted["lobby"]["you"]["phase"], "gathering")
+
 
     def test_status_endpoint_passes_players_through(self):
         status = self.client.get("/api/status").get_json()
@@ -1773,8 +1979,8 @@ class LobbyBallotEndpoint(MapLobbyFixture, unittest.TestCase):
         self.assertEqual(self.everyone_checks_in(1)["Alice"]["countdown"], COUNTDOWN)
         released = self.everyone_checks_in(COUNTDOWN)
         self.assertTrue(released["Alice"]["you"]["go"])
-        self.assertEqual([released[n]["you"]["phase"] for n in ("Bob", "Cara", "Eve")], ["line", "line", "line"])
-        self.assertEqual(released["Dan"]["you"]["phase"], "gathering")  # max_players == 4
+        self.assertEqual([released[n]["you"]["phase"] for n in ("Bob", "Cara", "Eve", "Dan")], ["line", "line", "line", "line"])
+        self.assertEqual(released["Dan"]["max_players"], 8)
         for view in released.values():                              # the next Match chooses afresh
             self.assertIsNone(view["selection"])
             self.assertIsNone(view["ballot"])
@@ -2318,6 +2524,57 @@ class LobbyStagedMapEndpoint(MapLobbyFixture, unittest.TestCase):
         self.finish_match("Alice", "Bob")
         self.assertEqual([r["map"] for r in self.requests], ["4all", "ndu"])
         self.assertNotEqual(self.requests[1]["selection"], first["selection"])
+
+    def test_pending_capacity_change_reprepares_confirmed_selection_on_next_match(self):
+        self.join("Alice"); self.join("Bob")
+        self.choose("Alice", "ndu")
+        first = self.requests[-1]
+        self.server("ready", self.invocation, "ndu", first["selection"], first["attempt"])
+        evidence = json.loads(self.readiness.read_text())
+        evidence.update(max_players=8, next_max_players=8)
+        self.readiness.write_text(json.dumps(evidence))
+        self.assertEqual(self.say("Alice")["lobby"]["selection"]["state"], "ready")
+        # Owner switches to classic 4 before match starts: no prepare sent while nobody starts yet,
+        # and idle browsers stay quiet (no "preparing" banner, steady idle poll interval).
+        evidence["next_max_players"] = 4
+        self.readiness.write_text(json.dumps(evidence))
+        self.clock.now += 2
+        idle_view = self.say("Alice")["lobby"]
+        self.assertEqual(len(self.requests), 1)
+        self.assertEqual(idle_view["selection"]["state"], "ready")
+        self.assertEqual(idle_view["poll"], 2)
+        # Players Ready up: confirmed selection on old capacity is re-prepared under a new attempt.
+        self.say("Alice", "ready"); self.say("Bob", "ready")
+        self.assertEqual(len(self.requests), 2)
+        second = self.requests[-1]
+        self.assertEqual(second["map"], "ndu")
+        self.assertNotEqual(second["attempt"], first["attempt"])
+        # Countdown waits until new 4-player run confirms.
+        self.assertIsNone(self.say("Alice")["lobby"]["countdown"])
+        # If the owner reverses back to 8 and the supervisor reuses the same run, restart_from clears.
+        evidence.update(selection=second["selection"], attempt=second["attempt"], max_players=8, next_max_players=8)
+        self.readiness.write_text(json.dumps(evidence))
+        self.clock.now += 2
+        reused_view = self.say("Alice")["lobby"]
+        self.assertEqual(reused_view["countdown"], COUNTDOWN)
+        self.assertIsNone(self.app.extensions["nzp_lobby"].restart_from)
+        # Switching back to 4 again after unready still re-prepares cleanly to a new 4-player run.
+        self.say("Alice", "unready")
+        evidence["next_max_players"] = 4
+        self.readiness.write_text(json.dumps(evidence))
+        self.clock.now += 2
+        self.say("Alice", "ready")
+        self.assertEqual(len(self.requests), 3)
+        third = self.requests[-1]
+        self.invocation = "inv-cap4"
+        self.server("ready", self.invocation, "ndu", third["selection"], third["attempt"])
+        evidence = json.loads(self.readiness.read_text())
+        evidence.update(max_players=4, next_max_players=4)
+        self.readiness.write_text(json.dumps(evidence))
+        self.clock.now += 2
+        view = self.say("Alice")["lobby"]
+        self.assertEqual(view["max_players"], 4)
+        self.assertEqual(view["countdown"], COUNTDOWN)
 
 
 if __name__ == "__main__":

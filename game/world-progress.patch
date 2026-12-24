@@ -1,0 +1,39 @@
+diff --git a/source/client/main.qc b/source/client/main.qc
+index 46459e9..5417122 100644
+--- a/source/client/main.qc
++++ b/source/client/main.qc
+@@ -888,6 +888,26 @@ void(vector client_view_angles) Camera_AimSnap =
+ };
+ 
+ 
++// FTE sets servertime to currentpackentities->servertime after
++// CL_TransitionEntities, before calling CSQC_UpdateView. Unlike "time",
++// this is the server timestamp of the selected entity snapshot.
++float nzp_next_world_sample;
++void() NZP_WorldProgress =
++{
++	if (!autocvar(nzp_world_progress, 0) || servertime <= 0)
++		return;
++
++	float now = gettime();
++	if (now < nzp_next_world_sample)
++		return;
++
++	if (!nzp_next_world_sample)
++		print("[NZP WORLD] reset ", ftos(servertime), "\n");
++	else
++		print("[NZP WORLD] ", ftos(servertime), "\n");
++	nzp_next_world_sample = now + 1;
++};
++
+ // CALLED EVERY CLIENT RENDER FRAME
+ float pap_flash_alternate;
+ noref void(float width, float height, float menushown) CSQC_UpdateView =
+@@ -950,6 +970,7 @@ noref void(float width, float height, float menushown) CSQC_UpdateView =
+ 
+ 	//autoadd entities received from servers for drawing	
+ 	addentities(MASK_ENGINE);
++	NZP_WorldProgress();
+ 
+ 	setproperty(VF_ORIGIN, playerOrigin + [ 0, 0, getstatf(STAT_VIEWHEIGHT)]);
+ 	//setproperty(VF_ANGLES, view_angles);

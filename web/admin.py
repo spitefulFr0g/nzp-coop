@@ -24,11 +24,13 @@ from flask import Flask, abort, jsonify, redirect, render_template_string, reque
 from werkzeug.security import check_password_hash
 
 from . import control
-from .auth import origins_from, read_game_status
+from .auth import origins_from, read_game_status, read_player_limit_state
+from .lobby import DEFAULT_MAX_PLAYERS, MAX_PLAYERS
 from .maps import MAP_NAME, available_maps, map_image, read_choice, write_choice
 
 _STATIC = Path(__file__).resolve().parent / "admin_static"
 _ACTIONS = frozenset({"start", "stop", "restart"})
+_PLAYER_LIMIT_MODES = (4, 8)
 _LOG_LIMIT = 24 * 1024
 _CONTROL_WAIT = 20      # the supervisor waits this long for the game to become ready
 _PUBLIC_PATHS = frozenset({"/login", "/admin.css", "/healthz"})
@@ -53,10 +55,34 @@ _ADMIN_PAGE = _HEAD + """<header class="panel-head"><h1>NZP owner controls</h1>
 <p>Game state: <strong>{{ status.state }}</strong>{% if status.reason %} ({{ status.reason }}){% endif %}</p>
 <p>Player site: {% for origin in player_sites %}<a href="{{ origin }}/">{{ origin }}/</a>{% if not loop.last %} · {% endif %}{% endfor %}</p>
 <p>Map: <strong>{{ status.map_title or "unknown until the game is ready" }}</strong></p>
+<p>Player limit: <strong>up to {{ players.max_players }} player{{ '' if players.max_players == 1 else 's' }}</strong>{% if players.pending %} <em class="tag tag-pending">next match: {{ players.next_max_players }}</em>{% endif %}</p>
 <p class="map-meta">Release: {{ status.release_id }}</p>
 <section aria-label="Game controls" class="controls">
 {% for action in actions %}<form method="post" action="/api/{{ action }}">
 <input type="hidden" name="csrf_token" value="{{ csrf_token }}"><button type="submit">{{ action|capitalize }}</button></form> {% endfor %}
+</section>
+<section aria-labelledby="players-title" class="players"><h2 id="players-title">Player limit</h2>
+{% if players_notice %}<p role="status" class="notice"><strong>{{ players_notice }}</strong></p>{% endif %}
+<div class="players-card">
+<form method="post" action="/api/max-players" class="players-form">
+<input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+<input type="hidden" name="limit" value="{{ 4 if players.eight_enabled else 8 }}">
+<button type="submit" id="eight-player-toggle" class="switch-button" role="switch" aria-checked="{{ 'true' if players.eight_enabled else 'false' }}" aria-describedby="players-timing">
+<span class="switch-track" aria-hidden="true"><span class="switch-thumb"></span></span>
+<span class="switch-label">8-player co-op: <strong>{{ 'On' if players.eight_enabled else 'Off (classic 4-player)' }}</strong></span>
+</button>
+</form>
+<div class="players-summary">
+{% if players.running_max_players is not none %}
+<p>Running now: up to {{ players.running_max_players }} player{{ '' if players.running_max_players == 1 else 's' }} <em class="tag">active</em></p>
+{% if players.pending %}<p>Next match (pending): up to {{ players.next_max_players }} player{{ '' if players.next_max_players == 1 else 's' }} <em class="tag tag-pending">pending</em></p>{% endif %}
+{% else %}
+<p>Effective limit: up to {{ players.next_max_players }} player{{ '' if players.next_max_players == 1 else 's' }}</p>
+{% endif %}
+<p id="players-timing" class="map-meta">{% if players.pending %}Takes effect automatically when the next match starts (after any current match ends), or immediately if you press Restart. Running matches are not interrupted.{% elif players.running_max_players is not none %}Changing this setting does not kick players or restart a running match; it takes effect on the next match or next Restart.{% else %}Takes effect the next time you press Start.{% endif %}</p>
+{% if players.ceiling < 8 %}<p class="players-constraint">Constrained by <code>NZP_MAX_PLAYERS={{ players.ceiling }}</code>: {% if players.ceiling <= 4 %}this server cannot exceed {{ players.ceiling }} player{{ '' if players.ceiling == 1 else 's' }} while that environment limit is set.{% else %}8-player co-op is capped at {{ players.ceiling }} players while that environment limit is set (classic 4-player uses 4).{% endif %}</p>{% endif %}
+</div>
+</div>
 </section>
 <section aria-label="Player password"><h2>Player password</h2>
 {% if notice %}<p role="status"><strong>{{ notice }}</strong></p>{% endif %}
@@ -139,6 +165,27 @@ def _owner_hash(path: str) -> str | None:
     return value if isinstance(value, str) and value else None
 
 
+def _read_player_limit(path: str) -> int:
+    try:
+        with open(path, encoding="ascii") as handle:
+            raw = handle.read(32).strip()
+    except (OSError, UnicodeDecodeError):
+        return DEFAULT_MAX_PLAYERS
+    if raw == "4":
+        return 4
+    if raw == "8":
+        return 8
+    return DEFAULT_MAX_PLAYERS
+
+
+def _ceiling_from_env() -> int:
+    try:
+        raw = os.environ.get("NZP_MAX_PLAYERS", "")
+        return min(MAX_PLAYERS, max(1, int(raw or DEFAULT_MAX_PLAYERS)))
+    except ValueError:
+        return DEFAULT_MAX_PLAYERS
+
+
 def create_app(config: dict[str, Any] | None = None) -> Flask:
     app = Flask(__name__)
     state_file = os.environ.get("NZP_STATE_FILE", control.DEFAULT_STATE_FILE)
@@ -169,6 +216,8 @@ def create_app(config: dict[str, Any] | None = None) -> Flask:
         MAPS_PK3=os.environ.get("NZP_MAPS_PK3", "/opt/nzp/runtime/nzp/game.pk3"),
         MAP_CHOICE_FILE=os.environ.get("NZP_MAP_CHOICE_FILE", "/data/map/choice"),
         MAP_WRITER=write_choice,
+        PLAYER_LIMIT_FILE=os.environ.get("NZP_PLAYER_LIMIT_FILE", "/data/players/limit"),
+        MAX_PLAYERS_CEILING=_ceiling_from_env(),
     )
     if config:
         app.config.update(config)
@@ -278,6 +327,34 @@ def create_app(config: dict[str, Any] | None = None) -> Flask:
     def game_status():
         return read_game_status(app.config["RELEASE_ID"], app.config["READINESS_FILE"], app.config["GAME_STATE"])
 
+    def player_limit_state(current_status: dict[str, Any], override: dict[str, Any] | None = None) -> dict[str, Any]:
+        if isinstance(override, dict) and type(override.get("saved_limit")) is int:
+            saved = override["saved_limit"]
+            ceiling = override.get("ceiling", app.config["MAX_PLAYERS_CEILING"])
+            running = override.get("running_max_players")
+            next_p = override.get("next_max_players", min(saved, ceiling))
+            max_p = override.get("max_players", running if running is not None else next_p)
+        else:
+            published = read_player_limit_state(app.config["READINESS_FILE"])
+            ceiling = (published["max_players_ceiling"] if published and "max_players_ceiling" in published
+                       else app.config["MAX_PLAYERS_CEILING"])
+            saved = (published["saved_player_limit"] if published and "saved_player_limit" in published
+                     else _read_player_limit(app.config["PLAYER_LIMIT_FILE"]))
+            next_p = published["next_max_players"] if published else min(saved, ceiling)
+            active = current_status.get("state") in {"starting", "ready", "stopping"}
+            running = (published["max_players"] if published else next_p) if active else None
+            max_p = running if running is not None else next_p
+        return {
+            "saved_limit": saved,
+            "ceiling": ceiling,
+            "max_players": max_p,
+            "running_max_players": running,
+            "next_max_players": next_p,
+            "pending": running is not None and running != next_p,
+            "constrained": ceiling < saved,
+            "eight_enabled": saved == MAX_PLAYERS,
+        }
+
     def bounded_logs() -> tuple[int, str]:
         try:
             reply = call({"cmd": "logs"})
@@ -290,16 +367,20 @@ def create_app(config: dict[str, Any] | None = None) -> Flask:
         return (200 if reply.get("ok") else 503), output
 
     def dashboard(password: str | None = None, notice: str | None = None, code: int = 200,
-                  map_notice: str | None = None, control_notice: str | None = None):
+                  map_notice: str | None = None, control_notice: str | None = None,
+                  players_notice: str | None = None, players_override: dict[str, Any] | None = None):
         session.permanent = True
         log_code, logs = bounded_logs()
         if log_code != 200:
             logs = logs or "Logs are temporarily unavailable."
         maps = available_maps(app.config["MAPS_PK3"])
         choice = read_choice(app.config["MAP_CHOICE_FILE"])
+        current_status = game_status()
+        players = player_limit_state(current_status, override=players_override)
         return render_template_string(
-            _ADMIN_PAGE, title="NZP owner controls", status=game_status(), logs=logs, actions=sorted(_ACTIONS),
+            _ADMIN_PAGE, title="NZP owner controls", status=current_status, logs=logs, actions=sorted(_ACTIONS),
             csrf_token=token(), password=password, notice=notice, map_notice=map_notice, control_notice=control_notice,
+            players_notice=players_notice, players=players,
             maps=maps, choice=choice, chosen=next((m for m in maps if m.name == choice), None),
             player_sites=app.config["PUBLIC_ORIGINS"],
         ), code
@@ -405,9 +486,67 @@ def create_app(config: dict[str, Any] | None = None) -> Flask:
             return dashboard(notice=f"{_ROTATION_MESSAGES['done-not-restarted']} {hint}")
         return dashboard(notice=_ROTATION_MESSAGES["done"])
 
+    @app.post("/api/max-players")
+    def set_max_players():
+        check_csrf()
+        wants_json = request.accept_mimetypes.best == "application/json"
+        raw = request.form.get("limit", "").strip()
+        if raw not in {"4", "8"}:
+            if wants_json:
+                return jsonify(error="invalid_limit"), 400
+            return dashboard(players_notice="Choose either 8-player co-op or classic 4-player.", code=400)
+        limit = int(raw)
+        try:
+            reply = call({"cmd": "set-player-limit", "limit": limit})
+        except control.ControlError:
+            if wants_json:
+                return jsonify(error="control_unavailable"), 503
+            return dashboard(players_notice="Could not save the player limit right now. Nothing changed.", code=503)
+        if reply.get("ok") is not True:
+            if wants_json:
+                return jsonify(error="save_failed"), 503
+            return dashboard(players_notice="The player limit could not be saved. Nothing changed.", code=503)
+        info = player_limit_state(game_status(), override=reply)
+        app.logger.warning("owner set player limit mode to %d (effective %d, ceiling %d, pending=%s)",
+                           info["saved_limit"], info["next_max_players"], info["ceiling"], info["pending"])
+        if wants_json:
+            return jsonify({
+                "ok": True,
+                "saved_limit": info["saved_limit"],
+                "ceiling": info["ceiling"],
+                "max_players": info["max_players"],
+                "running_max_players": info["running_max_players"],
+                "next_max_players": info["next_max_players"],
+                "pending": info["pending"],
+                "constrained": info["constrained"],
+            })
+        mode_name = "8-player co-op" if info["saved_limit"] == MAX_PLAYERS else "Classic 4-player"
+        plural = "" if info["next_max_players"] == 1 else "s"
+        if info["constrained"]:
+            suffix = f" (capped at {info['next_max_players']} player{plural} by NZP_MAX_PLAYERS={info['ceiling']})"
+        else:
+            suffix = f" (up to {info['next_max_players']} player{plural})"
+        if info["pending"]:
+            when = f"Running match stays at {info['running_max_players']}; takes effect on the next match or next Restart."
+        elif info["running_max_players"] is not None:
+            when = "Matches the running server."
+        else:
+            when = "Takes effect the next time you press Start."
+        return dashboard(players_notice=f"{mode_name} saved{suffix}. {when}", players_override=reply)
+
     @app.get("/api/status")
     def status():
-        return jsonify({**game_status(), "player_site": list(app.config["PUBLIC_ORIGINS"])})
+        current = game_status()
+        players = player_limit_state(current)
+        return jsonify({
+            **current,
+            "max_players": players["max_players"],
+            "next_max_players": players["next_max_players"],
+            "saved_player_limit": players["saved_limit"],
+            "max_players_ceiling": players["ceiling"],
+            "max_players_pending": players["pending"],
+            "player_site": list(app.config["PUBLIC_ORIGINS"]),
+        })
 
     @app.get("/api/logs")
     def logs():

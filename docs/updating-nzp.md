@@ -12,7 +12,7 @@ automatic update.
 | `client` | `commit`, `raw_base_url` (which must name the same commit), and per file `bytes`, `git_blob_sha1`, `sha256` | [nzp-team/nzp-team.github.io](https://github.com/nzp-team/nzp-team.github.io): the WebGL engine (`ftewebgl.js`, `ftewebgl.wasm`), `default.fmf`, `nzp/game.pk3`, `nzp/progs.pk3`, `nzportable.ico` |
 | `engine` | `source_reference` (fteqw commit), `release_id`, and for the server zip its GitHub `asset_id`, `bytes`, `sha256`, plus the `member_sha256` of `nzportable64` | [nzp-team/fteqw](https://github.com/nzp-team/fteqw) releases (`pc-nzp-linux64-nosdl.zip`) |
 | `maps` | per community map `name` (its BSP name, case-sensitive), `title`, `source` (its release post), `url` (HTTPS), `bytes`, `sha256` | The NZ:P [Map Releases](https://github.com/nzp-team/nzportable/discussions/categories/map-releases) board |
-| `game_code` | QuakeC `commit`, `compiler_sha256`, `stock_qwprogs_sha256`, `patches`, `patched_qwprogs_sha256` | [nzp-team/quakec](https://github.com/nzp-team/quakec) |
+| `game_code` | QuakeC `commit`, `compiler_sha256`, `stock_qwprogs_sha256`, `stock_csprogs_sha256`, `patches`, `patched_qwprogs_sha256`, `patched_csprogs_sha256` | [nzp-team/quakec](https://github.com/nzp-team/quakec) |
 | `build/requirements-gamecode.txt` | exact versions with `--hash` | PyPI wheels used by the QuakeC build scripts |
 | `Dockerfile` `DEBIAN_IMAGE` | image digest | Docker Hub `debian:trixie-slim` |
 
@@ -35,14 +35,16 @@ immutable asset id, never by tag.
    the zip, and the SHA-256 of `nzportable64` inside it. Check it is still an x86_64
    ELF needing only glibc ≤ the base image's (Debian trixie ships 2.41).
 4. **Game code.** Update `game_code.commit` and `compiler_sha256` for the new QuakeC
-   commit, and `stock_qwprogs_sha256` to the SHA-256 of `qwprogs.dat` inside the new
-   client `progs.pk3`. Check `game/game-over.patch` still
-   applies (`git apply --check` in a clone); refresh it if not, keeping its behaviour:
-   a short Game Over wait and one `[STATS]` line per player, which the launcher relies on.
-5. **Patched game code hash.** Build once with the old `patched_qwprogs_sha256`. The
-   gamecode stage first rebuilds the unpatched source and stops unless it reproduces
-   the release's `qwprogs.dat` (apart from the embedded build date); then it applies
-   the patch and stops with the new hash. Review the patch change, then pin that hash.
+   commit, and `stock_qwprogs_sha256` / `stock_csprogs_sha256` to the SHA-256s of
+   `qwprogs.dat` and `csprogs.dat` inside the new client `progs.pk3`. Check
+   each patch listed in `game_code.patches` with `git apply --check` in a clone. Preserve
+   the Game Over delay and stats lines, 5–8 player spawn, teleporter, HUD, scoreboard,
+   and revive support, and the browser's sample of the applied world snapshot clock.
+5. **Patched game code hashes.** Build once with the old `patched_qwprogs_sha256` and
+   `patched_csprogs_sha256`. The gamecode stage first rebuilds the unpatched source and
+   stops unless it reproduces the release's stock `qwprogs.dat` and `csprogs.dat` (apart
+   from the embedded build date); then it applies the patches and stops with any new
+   hash. Review the patch changes, then pin both hashes.
 6. **Build** with `docker build -t nzp-coop:<new tag> .` The release id, and so every
    browser's cache key and WebSocket release tag, changes automatically.
 7. **Verify** with the checks and browser scenarios in [verification.md](verification.md),

@@ -52,6 +52,8 @@ class NginxTests(unittest.TestCase):
         self.assertIn("auth_request /_socket_check;", socket)
         self.assertIn("if ($nzp_player_origin_ok = 0) { return 403; }", socket)
         self.assertIn("proxy_pass http://nzp_game/socket;", socket)
+        self.assertIn("tcp_nodelay on;", socket)
+        self.assertIn("proxy_buffering off;", socket)
         self.assertIn('proxy_set_header Cookie "";', socket)
         self.assertIn('proxy_set_header Authorization "";', socket)
 
@@ -176,7 +178,19 @@ class FteConfigTests(unittest.TestCase):
         self.assertIn('sv_public "0"', cfg)
         self.assertIn('hostname "Friday Zombies"', cfg)
         self.assertIn('sv_playerslots "3"', cfg)
+        self.assertIn('maxclients "3"', cfg)
         self.assertNotIn("0.0.0.0", cfg)
+
+    def test_eight_player_default_and_override_set_both_playerslots_and_maxclients(self):
+        default_cfg = render_ftesrv_cfg(load_config({}))
+        self.assertIn('sv_playerslots "8"', default_cfg)
+        self.assertIn('maxclients "8"', default_cfg)
+        classic_cfg = render_ftesrv_cfg(load_config({}), max_players=4)
+        self.assertIn('sv_playerslots "4"', classic_cfg)
+        self.assertIn('maxclients "4"', classic_cfg)
+        capped_cfg = render_ftesrv_cfg(load_config({"NZP_MAX_PLAYERS": "6"}))
+        self.assertIn('sv_playerslots "6"', capped_cfg)
+        self.assertIn('maxclients "6"', capped_cfg)
 
     def test_disables_ws_downloads_and_tunes_network_cvars(self):
         cfg = render_ftesrv_cfg(load_config({}))
