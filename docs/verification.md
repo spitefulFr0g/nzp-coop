@@ -337,8 +337,8 @@ python3 verification/lanes.py summarize fast.json run.json build.json --bytes re
 - `integration --container NAME` runs the browser steps with `NZP_CONTAINER=NAME`. If
   `NZP_CONTAINER` is already set to another container, it stops before doing anything.
 - **Start budget:** the game refuses more than 6 starts in 300 s. `integration` runs
-  steps in a fixed order (start the game if stopped, gateway, s1, s2, s4, s5, s6, s7, s8,
-  s9, s10, s11, s3, screenshots, owner) and, before a step that starts the game (s6, s7, s8 and s3
+  steps in a fixed order (start the game if stopped, gateway, s1, s2, s4, s5, s11, s12,
+  s6, s7, s8, s9, s10, s3, screenshots, owner) and, before a step that starts the game (s6, s7, s8 and s3
   one start each, s10 two, `check_owner.py` six), waits until the supervisor's own count
   (`nzp-ctl status`: `starts_in_window`) leaves room. s3 does the same itself. Neither
   queries the game. A wait is reported (`lanes: start budget: ... waiting`) and recorded
@@ -349,6 +349,20 @@ python3 verification/lanes.py summarize fast.json run.json build.json --bytes re
 - Runs of a step with another harness, viewport (`VW`/`VH`) or capture mode
   (`NZP_CAPTURE`) are separate variants in a summary, not retries of each other;
   `integration` records the viewport and capture mode it ran a browser step with.
+
+### Full-server scenario (`s12`)
+
+`python3 verification/lanes.py integration --candidate --steps s12` fills the server with
+real browser clients. It reads the player limit from `readiness.json` (8 by default), opens
+one client more than the limit, and checks that:
+
+- every client up to the limit spawns, with distinct engine user ids and a full roster;
+- the extra client sees `Match full` and the lobby refuses its drop-in;
+- when a player leaves, the extra client takes the free slot and the leaver sees `Match full`.
+
+At more than four players the other clients render at 320x200, because software WebGL
+cannot keep nine larger ones running. The judgements are pure functions in `multiplayer.mjs`,
+tested by `test_harness_defects.mjs`.
 
 ### Game connection and Reconnect
 

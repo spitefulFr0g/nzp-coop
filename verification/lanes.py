@@ -6,7 +6,7 @@ Lanes, cheapest first:
   image        docker build under a new tag; the build's test stage reruns both suites
   compose      docker compose config
   integration  checks against a running container: check_gateway.py, check_owner.py,
-               the browser scenarios s1-s11 and screenshots.mjs; minutes, and they use
+               the browser scenarios s1-s12 and screenshots.mjs; minutes, and they use
                the game's start limit (6 starts in 300 s). s9 is scripted: it runs alone,
                in its own candidate container, with its fixture file (SCRIPTED)
 
@@ -50,7 +50,7 @@ from pathlib import Path
 from typing import Callable, Iterable
 
 ROOT = Path(__file__).resolve().parents[1]
-BROWSER = ["s1", "s2", "s3", "s4", "s5", "s6", "s7", "s8", "s9", "s10", "s11", "screenshots"]
+BROWSER = ["s1", "s2", "s3", "s4", "s5", "s6", "s7", "s8", "s9", "s10", "s11", "s12", "screenshots"]
 INTEGRATION = ["gateway", "owner", *BROWSER]
 UNIT_COMMANDS = {
     "web": ["python3", "-B", "-m", "unittest", "discover", "-s", "web/tests", "-t", "."],
@@ -61,8 +61,9 @@ UNIT_COMMANDS = {
 START_BURST, START_WINDOW = 6, 300.0
 # Supervisor starts each integration step makes (start, restart, map switch, rotation).
 STARTS = {"ensure-running": 1, "gateway": 0, "s1": 0, "s2": 0, "s4": 0, "s5": 0, "screenshots": 0,
-          "s3": 1, "s6": 1, "s7": 1, "s8": 1, "s9": 0, "s10": 2, "s11": 0, "owner": START_BURST}
-ORDER = ["ensure-running", "gateway", "s1", "s2", "s4", "s5", "s6", "s7", "s8", "s9", "s10", "s11", "s3", "screenshots",
+          "s3": 1, "s6": 1, "s7": 1, "s8": 1, "s9": 0, "s10": 2, "s11": 0, "s12": 0, "owner": START_BURST}
+# s11 and s12 need a long idle match, so they run before s6-s10 leave a harsher map loaded.
+ORDER = ["ensure-running", "gateway", "s1", "s2", "s4", "s5", "s11", "s12", "s6", "s7", "s8", "s9", "s10", "s3", "screenshots",
          "owner"]
 # Scenarios whose map preparation is scripted (web/fixtures.py): each runs alone in a
 # candidate container started with its fixture file, never against a real preparation.
@@ -160,6 +161,9 @@ RULES: list[Rule] = [
     # The acceptance scenario's judgements, unit-tested in verification/tests/test_acceptance.mjs.
     Rule("verification/lobby-browsers/acceptance.mjs", ("verification",), ("node-check",), False, False, ("s10",), "standard", "verification-scenario",
          "acceptance judgement helper; runs verification suite, syntax check, and s10"),
+    # The multiplayer capacity/slot-reuse scenario's judgements, unit-tested in verification/tests/test_harness_defects.mjs.
+    Rule("verification/lobby-browsers/multiplayer.mjs", ("verification",), ("node-check",), False, False, ("s12",), "standard", "verification-scenario",
+         "multiplayer capacity and slot-reuse judgement helper; runs verification suite, syntax check, and s12"),
     Rule("verification/lobby-browsers/s[1-9].mjs", (), ("node-check",), False, False, None, "standard", "verification-scenario",
          "single browser scenario; runs syntax check and that scenario"),
     Rule("verification/lobby-browsers/s[1-9][0-9].mjs", (), ("node-check",), False, False, None, "standard", "verification-scenario",
