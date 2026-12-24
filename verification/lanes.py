@@ -135,12 +135,12 @@ RULES: list[Rule] = [
          "verification unit tests only"),
     Rule("verification/lanes.py", ALL_UNITS, ALL_STATIC, False, False, (), "high", "verification-policy",
          "verification selection policy and lane runner; runs all unit suites and static checks"),
+    Rule("verification/preview.py", ("verification",), ("py-compile",), False, False, (), "high", "verification-policy",
+         "disposable branch preview runner and container isolation; runs verification unit suite and python syntax check"),
     Rule("verification/__init__.py", ("verification",), ("py-compile",), False, False, (), "standard", "verification-harness",
          "verification package initializer; runs verification unit suite and python syntax check"),
     Rule("verification/candidate.py", ("verification",), ("py-compile",), False, False, (), "high", "verification-policy",
          "candidate verification harness and isolation policy; runs verification unit suite and python syntax check"),
-    Rule("verification/preview.py", ("verification",), ("py-compile",), False, False, (), "high", "verification-policy",
-         "disposable branch preview runner and container isolation; runs verification unit suite and python syntax check"),
     # The pinned browser runtime every scenario runs on.
     Rule("verification/browser-runtime/*", ("verification",), (), False, False, tuple(BROWSER), "high", "verification-policy",
          "pinned browser runtime; runs verification unit suite and all browser scenarios"),
@@ -664,15 +664,15 @@ def main(argv: list[str] | None = None) -> int:
         records = []
         for suite in sel["unit"]:
             records.append(measure(f"unit:{suite}", UNIT_COMMANDS[suite]))
+        scripts = [f for f in source_files(ROOT) if f.startswith("verification/") and (ROOT / f).exists()]
         if "py-compile" in sel["static"]:
             records.append(measure("static:py-compile", ["python3", "-B", "-c",
                                    "import ast,sys\nfor f in sys.argv[1:]: ast.parse(open(f).read(), f)",
-                                   "verification/lanes.py", "verification/check_gateway.py",
-                                   "verification/check_owner.py", "verification/candidate.py",
-                                   "verification/preview.py"]))
+                                   *(f for f in scripts if f.endswith(".py"))]))
         if "node-check" in sel["static"]:
-            for f in sorted((ROOT / "verification/lobby-browsers").glob("*.mjs")):
-                records.append(measure(f"static:node-check:{f.name}", ["node", "--check", str(f.relative_to(ROOT))]))
+            for f in scripts:
+                if f.endswith(".mjs") and "/tests/" not in f:
+                    records.append(measure(f"static:node-check:{Path(f).name}", ["node", "--check", f]))
         _write(records, args.summary)
         failed = any(r["exit"] for r in records)
         complete = not failed and not (sel["image"] or sel["compose"] or sel["integration"])

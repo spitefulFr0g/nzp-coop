@@ -350,6 +350,20 @@ python3 verification/lanes.py summarize fast.json run.json build.json --bytes re
   (`NZP_CAPTURE`) are separate variants in a summary, not retries of each other;
   `integration` records the viewport and capture mode it ran a browser step with.
 
+### Full-server scenario (`s12`)
+
+`python3 verification/lanes.py integration --candidate --steps s12` fills the server with
+real browser clients. It reads the player limit from `readiness.json` (8 by default), opens
+one client more than the limit, and checks that:
+
+- every client up to the limit spawns, with distinct engine user ids and a full roster;
+- the extra client sees `Match full` and the lobby refuses its drop-in;
+- when a player leaves, the extra client takes the free slot and the leaver sees `Match full`.
+
+At more than four players the other clients render at 320x200, because software WebGL
+cannot keep nine larger ones running. The judgements are pure functions in `multiplayer.mjs`,
+tested by `test_harness_defects.mjs`.
+
 ### Game connection and Reconnect
 
 Run `python3 verification/lanes.py integration --candidate --steps s11` for two
@@ -966,20 +980,6 @@ renames/copies, and conservative escalation on ambiguous statuses or traversal p
   `nzp-coop:candidate-bc158ca0f97b` is identical to `origin/main`), so savings in total
   multiplayer wall-clock minutes are inferred from the step counts above and earlier
   per-scenario records rather than a fresh full-suite rerun on this commit.
-
-## Full-server scenario (`s12`)
-
-`python3 verification/lanes.py integration --candidate --steps s12` fills the server with
-real browser clients. It reads the player limit from `readiness.json` (8 by default), opens
-one client more than the limit, and checks that:
-
-- every client up to the limit spawns, with distinct engine user ids and a full roster;
-- the extra client sees `Match full` and the lobby refuses its drop-in;
-- when a player leaves, the extra client takes the free slot and the leaver sees `Match full`.
-
-At more than four players the other clients render at 320x200, because software WebGL
-cannot keep nine larger ones running. The judgements are pure functions in `multiplayer.mjs`,
-tested by `test_harness_defects.mjs`.
 
 ## Not verified
 
