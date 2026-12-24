@@ -133,6 +133,14 @@ class SelectionTests(unittest.TestCase):
         self.assertEqual(sel["integration"], ALL_INTEGRATION)
         self.assertEqual(sel["static"], ["node-check", "py-compile"])
 
+    def test_perf_tooling_runs_verification_unit_and_syntax_checks_only(self):
+        sel = lanes.select(["verification/perf/compare.py", "verification/perf/server_harness.py"])
+        self.assertEqual((sel["unit"], sel["static"], sel["image"], sel["integration"], sel["unknown"]),
+                         (["verification"], ["py-compile"], False, [], []))
+        sel_js = lanes.select(["verification/perf/client_probe.mjs", "verification/perf/companion_bot.mjs"])
+        self.assertEqual((sel_js["unit"], sel_js["static"], sel_js["image"], sel_js["integration"], sel_js["unknown"]),
+                         (["verification"], ["node-check"], False, [], []))
+
     def test_changed_paths_come_from_a_baseline_listing(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)

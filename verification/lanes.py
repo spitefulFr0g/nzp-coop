@@ -139,6 +139,10 @@ RULES: list[Rule] = [
          "verification package initializer; runs verification unit suite and python syntax check"),
     Rule("verification/candidate.py", ("verification",), ("py-compile",), False, False, (), "high", "verification-policy",
          "candidate verification harness and isolation policy; runs verification unit suite and python syntax check"),
+    Rule("verification/perf/*.py", ("verification",), ("py-compile",), False, False, (), "standard", "verification-harness",
+         "on-demand performance harness; runs verification unit suite and python syntax check"),
+    Rule("verification/perf/*.mjs", ("verification",), ("node-check",), False, False, (), "standard", "verification-harness",
+         "on-demand performance probes; runs verification unit suite and javascript syntax check"),
     # The pinned browser runtime every scenario runs on.
     Rule("verification/browser-runtime/*", ("verification",), (), False, False, tuple(BROWSER), "high", "verification-policy",
          "pinned browser runtime; runs verification unit suite and all browser scenarios"),

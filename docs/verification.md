@@ -366,6 +366,19 @@ Browser timings are milliseconds from that page's time origin. `lagMs` measures
 the increase over the best snapshot offset observed for that world. The trace
 contains timing data and codes only.
 
+### Comparing in-game performance
+
+`verification/perf/` measures one build against another. It is run by hand; no lane starts it.
+
+1. `server_harness.py start --out DIR` starts a throwaway server named `nzp-perf-bench`.
+   Add `--bind 192.168.1.20` to let another computer on the LAN join.
+2. `companion_bot.mjs` plays as the host, and `client_probe.mjs` joins and records frame
+   times, packet timing and input delay. Their settings are listed at the top of each file.
+3. `server_harness.py monitor` records the server's CPU, memory and TCP figures. It never
+   queries the game's status.
+4. `server_harness.py stop --out DIR` keeps the log and removes the container, volume and passwords.
+5. `compare.py baseline.json candidate.json` prints the difference for each measurement.
+
 ### One-command candidate runs (`integration --candidate`)
 
 From a clean checkout, with Docker, Git, Node and npm on `PATH`:
