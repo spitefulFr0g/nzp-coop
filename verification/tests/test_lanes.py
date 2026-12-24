@@ -121,6 +121,9 @@ class SelectionTests(unittest.TestCase):
         sel = lanes.select(["verification/candidate.py"])
         self.assertEqual((sel["unit"], sel["static"], sel["image"], sel["integration"], sel["unknown"]),
                          (["verification"], ["py-compile"], False, [], []))
+        sel = lanes.select(["verification/preview.py"])
+        self.assertEqual((sel["unit"], sel["static"], sel["image"], sel["integration"], sel["unknown"]),
+                         (["verification"], ["py-compile"], False, [], []))
         sel = lanes.select(["verification/browser-runtime/package-lock.json"])
         self.assertEqual((sel["unit"], sel["image"], sel["integration"], sel["unknown"]),
                          (["verification"], False, ALL_BROWSER, []))

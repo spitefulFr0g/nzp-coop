@@ -109,11 +109,14 @@ class Run:
     owner_port: int
     out: Path
     fixtures: Path | None = None
+    prefix: str = "nzp-candidate"
+    label: str = "nzp.verification.run"
+    env: tuple[tuple[str, str], ...] = ()
 
     @property
     def name(self) -> str:
         """The container's and its volume's name."""
-        return f"nzp-candidate-{self.run_id}"
+        return f"{self.prefix}-{self.run_id}"
 
     @property
     def origin(self) -> str:
@@ -136,7 +139,7 @@ class Run:
 def container_command(run: Run) -> list[str]:
     """`docker run` for the candidate: its own name, loopback ports, volume and password files."""
     argv = ["docker", "run", "--detach", "--name", run.name, "--platform", "linux/amd64",
-            "--label", f"nzp.verification.run={run.run_id}",
+            "--label", f"{run.label}={run.run_id}",
             "--security-opt", "no-new-privileges:true", "--cap-drop", "ALL"]
     for capability in CAPABILITIES:
         argv += ["--cap-add", capability]
@@ -146,6 +149,8 @@ def container_command(run: Run) -> list[str]:
              "--env", f"NZP_PUBLIC_ORIGIN={run.origin}", "--env", f"NZP_OWNER_ORIGIN={run.owner_origin}",
              "--env", f"NZP_PLAYER_PASSWORD_FILE={IN_CONTAINER}/secrets/player",
              "--env", f"NZP_OWNER_PASSWORD_FILE={IN_CONTAINER}/secrets/owner"]
+    for key, value in run.env:
+        argv += ["--env", f"{key}={value}"]
     if run.fixtures is not None:
         argv += ["--volume", f"{run.fixtures}:{IN_CONTAINER}/fixtures.json:ro",
                  "--env", f"NZP_VERIFICATION_FIXTURES={IN_CONTAINER}/fixtures.json"]
