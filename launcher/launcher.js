@@ -18,7 +18,7 @@
     dispatchOpenSlots: $('dispatch-open-slots'), dispatchStart: $('dispatch-start'), dispatchCapacity: $('dispatch-capacity'), dispatchReady: $('dispatch-ready'),
     nightArt: $('night-art'), mapArt: $('map-art'), mapImage: $('map-image'), mapLabel: $('map-label'), mapTitle: $('map-title'), mapAuthor: $('map-author'),
     game: $('game-view'), gameStatus: $('game-status'), canvas: $('game-canvas'), back: $('back-button'),
-    fill: $('fill-button'), fullscreen: $('fullscreen-button'), matchCard: $('match-card'),
+    reconnect: $('reconnect-button'), fill: $('fill-button'), fullscreen: $('fullscreen-button'), matchCard: $('match-card'),
     mapChoice: $('map-choice'), mapSelect: $('map-select'), mapSet: $('map-set'), mapRetry: $('map-retry'),
     ballot: $('ballot'), ballotLeft: $('ballot-left'), ballotOptions: $('ballot-options')
   };
@@ -48,6 +48,14 @@
   // reloads only when this player's next match starts, and this marker tells
   // the reloaded page to carry on into that match (not a fresh arrival).
   const RESUME_KEY = 'nzp-resume';
+  const TRACE_KEY = 'nzp-last-connection';
+  const TRACE_LENGTH = 60;
+  const WORLD_SAMPLE_MS = 1000;
+  const WORLD_DELAY_MS = 4000;
+  const WORLD_RECOVER_MS = 1500;
+  const RECONNECT_DELAY_MS = 4000;
+  const WORLD_LINE = /^\[NZP WORLD\] (reset )?(\d+(?:\.\d+)?)$/;
+  const PLAYING_TEXT = 'In the game. Click it to play.';
   let view = null;          // the last /api/lobby response
   let pollTimer = null;
   let countdownTimer = null;
@@ -56,7 +64,8 @@
   let queued = [];          // requests waiting for the one in flight, in order
   let pendingGameOver = null;
   let leavingOnPurpose = false;
-  const engine = { sockets: [], audio: [] };   // the engine's connections and sound, to stop them after Game Over
+  let reconnecting = false;
+  const engine = { sockets: [], audio: [], connection: null };   // the engine's connections and sound, to stop them after Game Over
   let problemShown = false;
   let retrySent = false;    // the Host's Retry is on its way
   let mapPicked = false;    // the Host changed the map picker since it was last filled in
@@ -74,6 +83,15 @@
     get(area, key) { try { return window[area].getItem(key); } catch { return null; } },
     set(area, key, value) { try { window[area].setItem(key, value); } catch { /* private mode */ } },
     remove(area, key) { try { window[area].removeItem(key); } catch { /* private mode */ } }
+  };
+
+  // Read-only snapshots for a bug report. Keep the previous page's trace across
+  // an intentional reload using tab-local storage. Never capture WebSocket data.
+  const previousTrace = storage.get('sessionStorage', TRACE_KEY);
+  window.nzpConnectionTrace = () => {
+    let previous = null;
+    try { previous = JSON.parse(previousTrace); } catch { /* invalid tab storage */ }
+    return { current: engine.connection?.trace.map((sample) => ({ ...sample })) ?? [], previous };
   };
 
   function el(tag, className, text) {
@@ -180,12 +198,13 @@
       else if (!queued.length) queued.push({ op, extra });
       return inflight;
     }
+    const reconnectRequest = op === 'dropin' && Boolean(extra.match);
     inflight = (async () => {
       clearTimeout(pollTimer);
       try {
         let body;
         if (!me.token) {
-          body = me.name && (op === 'join' || op === 'checkin') ? joinRequest() : { op: 'peek' };
+          body = me.name && (op === 'join' || op === 'checkin' || reconnectRequest) ? joinRequest() : { op: 'peek' };
         } else {
           body = { op, token: me.token, report: report(), ...extra };
         }
@@ -203,6 +222,13 @@
           storage.set('sessionStorage', SESSION_KEY, JSON.stringify({ token: me.token, name: me.name }));
           if (pendingGameOver) send('checkin');
         }
+        if (reconnectRequest && data.token && data.lobby.you && !data.error) {
+          // The join restored this tab's identity. Replay only the player's
+          // explicit same-match request, once, before applying any lobby view.
+          me.fresh = false;
+          data = await post({ op, token: me.token, report: report(), ...extra });
+          if (data.error === 'unknown_member') throw new Error('The lobby lost your place again. Try Drop in from the launcher.');
+        }
         if (data.lobby.you) {
           if (data.game_over_ack && sentGameOver && pendingGameOver === sentGameOver) pendingGameOver = null;
           if (sentFresh || body.op === 'join') me.fresh = false;
@@ -218,11 +244,13 @@
           showNameError(data.error === 'lobby_full' ? 'The lobby is full.' : 'Use 2–20 letters, numbers, spaces, _ or -.');
         }
         view = data;
+        if (reconnectRequest) reconnecting = false;
         if (problemShown) { problemShown = false; clearMessage(); }
         if (data.error && data.error !== 'name_taken' && data.lobby.you) actionError(data.error);
         apply();
         schedule(data.lobby.poll);
       } catch (error) {
+        if (reconnectRequest) reconnecting = false;
         connectionProblem(error);
         schedule(error.loginRequired ? 15 : 3);
       } finally {
@@ -246,6 +274,7 @@
   function actionError(code) {
     const cap = view?.lobby?.max_players || 8;
     const words = {
+      match_ended: 'That match has ended.',
       match_full: `The match is full (${cap} of ${cap}).`,
       unknown_map: 'That map isn’t in this release.',
       ballot_closed: 'Voting for that map has closed.',
@@ -653,6 +682,7 @@
   function disconnected(text) {
     if (me.game.disconnected) return;
     me.game.disconnected = true;
+    clearTimeout(engine.connection?.timer);
     els.gameStatus.textContent = `Disconnected: ${text.replace(/\s+/g, ' ').trim().slice(0, 160)}. Use “Back to launcher” to rejoin.`;
     els.gameStatus.dataset.kind = 'error';
     setGameState('gathering', { connected: false });
@@ -667,14 +697,114 @@
   const STATS_COUNT_LINE = /^\[STATS COUNT\] (1[0-6]|[0-9])$/;
   const GAME_OVER_LINE = /^\[INFO\]: (Game over|Escaped) at round (\d{1,5})\.$/;
 
+  function traceConnection(connection, now) {
+    const { trace, lastMessage, lastProgress, messages, worldMs, lagMs, closeCode } = connection;
+    trace.push({
+      atMs: Math.round(now),
+      messages,
+      lastMessageMs: lastMessage === null ? null : Math.round(lastMessage),
+      lastProgressMs: lastProgress === null ? null : Math.round(lastProgress),
+      worldMs,
+      lagMs: lagMs === null ? null : Math.round(lagMs),
+      closeCode
+    });
+    if (trace.length > TRACE_LENGTH) trace.shift();
+  }
+
+  function saveConnectionTrace() {
+    const trace = engine.connection?.trace;
+    if (trace?.length) storage.set('sessionStorage', TRACE_KEY, JSON.stringify(trace));
+  }
+
+  function connectionWarning(text, reconnect = false) {
+    els.gameStatus.textContent = text;
+    els.gameStatus.dataset.kind = text === PLAYING_TEXT ? '' : 'error';
+    if (els.reconnect.hidden && reconnect && document.pointerLockElement === els.canvas) {
+      document.exitPointerLock();
+    }
+    els.reconnect.hidden = !reconnect;
+  }
+
+  function resetWorldClock(connection, now) {
+    connection.watchSince = now;
+    connection.bestOffset = null;
+    connection.lagMs = null;
+    connection.unhealthySince = null;
+  }
+
+  function worldProgress(worldMs, reset) {
+    const connection = engine.connection;
+    if (!connection || me.game.disconnected || me.game.over || me.game.spent || me.game.leaving || document.hidden === true) return;
+    const now = performance.now();
+    if (reset) resetWorldClock(connection, now);
+    else if (connection.worldMs !== null && worldMs < connection.worldMs) return;
+    if (reset || connection.worldMs !== worldMs) connection.lastProgress = now;
+    connection.worldMs = worldMs;
+    // Estimate added delay from the best offset seen in this world. The two
+    // clocks have different origins, and regular receipt of old packets can
+    // keep the snapshot clock moving even as it loses ground.
+    const offset = now - worldMs;
+    connection.bestOffset = Math.min(connection.bestOffset ?? offset, offset);
+    connection.lagMs = offset - connection.bestOffset;
+  }
+
+  function checkWorld(connection) {
+    if (engine.connection !== connection || me.game.spent || me.game.over || me.game.leaving || me.game.disconnected || leavingOnPurpose) return;
+    const now = performance.now();
+    if (document.hidden !== true && me.game.state === 'playing') {
+      const lastProgress = Math.max(connection.lastProgress ?? 0, connection.watchSince);
+      const stalled = now - lastProgress >= WORLD_DELAY_MS;
+      const lagThreshold = connection.unhealthySince === null ? WORLD_DELAY_MS : WORLD_RECOVER_MS;
+      const stale = connection.lagMs !== null && connection.lagMs >= lagThreshold;
+      if (stalled || stale) {
+        connection.unhealthySince ??= now;
+        const reconnect = Boolean(me.game.match) && now - connection.unhealthySince >= RECONNECT_DELAY_MS;
+        const text = stalled ? 'World updates have stopped.' : 'The game is behind the server.';
+        if (text !== els.gameStatus.textContent || reconnect !== !els.reconnect.hidden) connectionWarning(text, reconnect);
+      } else if (connection.lagMs !== null) {
+        if (els.gameStatus.dataset.kind === 'error') connectionWarning(PLAYING_TEXT);
+        connection.unhealthySince = null;
+      }
+    }
+    traceConnection(connection, now);
+    connection.timer = setTimeout(() => checkWorld(connection), WORLD_SAMPLE_MS);
+  }
+
+  function trackGameSocket(socket) {
+    const connection = {
+      trace: [], messages: 0, lastMessage: null, lastProgress: null, closeCode: null, worldMs: null
+    };
+    engine.connection = connection;
+    resetWorldClock(connection, performance.now());
+    socket.addEventListener('message', () => {
+      connection.messages += 1;
+      connection.lastMessage = performance.now();
+    });
+    socket.addEventListener('close', (event) => {
+      const active = engine.connection === connection && !me.game.spent && !me.game.over && !me.game.leaving && !leavingOnPurpose;
+      if (!active) return;
+      connection.closeCode = event.code;
+      traceConnection(connection, performance.now());
+      disconnected('Game connection closed');
+      connectionWarning('Game connection closed.', Boolean(me.game.match));
+    });
+    connection.timer = setTimeout(() => checkWorld(connection), WORLD_SAMPLE_MS);
+  }
+
   // The engine's sockets and sound are tracked so a Game Over can stop it
   // without unloading the page: unloading a page that ran the engine blocked
   // it for 4-10 s on the test host (verification/game-over-browser-test.md).
-  function trackEngine() {
+  function trackEngine(wsUrl) {
     try {
       const NativeSocket = window.WebSocket;
       if (typeof NativeSocket === 'function') {
-        window.WebSocket = class extends NativeSocket { constructor(...args) { super(...args); engine.sockets.push(this); } };
+        window.WebSocket = class extends NativeSocket {
+          constructor(...args) {
+            super(...args);
+            engine.sockets.push(this);
+            if (this.url === wsUrl) trackGameSocket(this);
+          }
+        };
       }
       for (const name of ['AudioContext', 'webkitAudioContext']) {
         const NativeAudio = window[name];
@@ -692,6 +822,8 @@
     'gamepadconnected', 'gamepaddisconnected', 'beforeunload', 'focus', 'blur'];
 
   function stopEngine() {
+    clearTimeout(engine.connection?.timer);
+    saveConnectionTrace();
     // FTE runs its own frame loop (FTEC.step), not Emscripten's main loop: its
     // "aborted" flag stops it. Its input handlers come off too, so they can't
     // swallow keys in the lobby.
@@ -718,24 +850,33 @@
   // check in as a reloaded page would (fresh: not Ready, out of the match). The
   // engine can't start twice in one page, so the page reloads when this
   // player's next match starts (resumeInFreshPage).
-  function leaveToLobby() {
+  function leaveToLobby(reconnectMatch = null) {
     if (me.game.spent) return;
     console.info('[launcher] back to the lobby');
-    stopEngine();
     clearTimeout(me.game.loadedTimer);
+    els.reconnect.hidden = true;
     try { if (document.pointerLockElement) document.exitPointerLock(); } catch { /* not locked */ }
     setFill(false);
     document.body.classList.remove('in-game');
     els.game.hidden = true;
-    me.game = { started: true, spent: true, state: 'gathering', connected: false, run: '', dashes: 0, disconnected: false, stats: [], over: null };
+    // A renewal whose response was lost can recover its member using the
+    // old run and release, even though the engine on this page has stopped.
+    const { run, release } = me.game;
+    me.game = { started: true, spent: true, state: 'gathering', connected: false,
+      run: reconnectMatch ? run : '', release: reconnectMatch ? release : undefined,
+      dashes: 0, disconnected: false, stats: [], over: null };
+    stopEngine();
     me.fresh = true;
-    // Show the lobby now from the last answer (the match has ended there); the check-in refreshes it.
+    // Show the lobby from the last answer while the pending check-in or Drop in refreshes it.
     if (view && view.lobby.you) Object.assign(view.lobby.you, { go: false, ended: false, ready: false, phase: 'gathering' });
     render();
     // Focus to the lobby's title (the action buttons are rebuilt on every answer, so they can't hold it).
     els.title.tabIndex = -1;
     try { els.title.focus({ preventScroll: true }); } catch { /* not focusable */ }
-    send('checkin');
+    if (reconnectMatch) {
+      reconnecting = true;
+      send('dropin', { match: reconnectMatch });
+    } else send('checkin');
   }
 
   function resumeInFreshPage() {
@@ -755,6 +896,7 @@
     els.gameStatus.textContent = `${kind === 'escaped' ? 'Escaped' : 'Game over'} at round ${round}. Back to the lobby in a moment…`;
     els.gameStatus.dataset.kind = '';
     send('checkin');
+    els.reconnect.hidden = true;
     setTimeout(leaveToLobby, GAME_OVER_SHOWN);
   }
 
@@ -819,7 +961,8 @@
   function markPlaying() {
     clearTimeout(me.game.loadedTimer);
     me.game.loadedTimer = null;
-    els.gameStatus.textContent = 'In the game. Click it to play.';
+    els.gameStatus.textContent = PLAYING_TEXT;
+    if (engine.connection) resetWorldClock(engine.connection, performance.now());
     els.gameStatus.dataset.kind = '';
     setGameState('playing');
   }
@@ -828,7 +971,17 @@
     // The engine writes its console straight to console.log (not
     // Module.print), so observe that to follow the connection.
     const original = console.log.bind(console);
-    console.log = (...args) => { original(...args); try { engineLine(args[0]); } catch { /* never break logging */ } };
+    console.log = (...args) => {
+      const text = args[0];
+      const sample = typeof text === 'string' && WORLD_LINE.exec(text.trim());
+      if (sample) {
+        const worldMs = Math.round(Number(sample[2]) * 1000);
+        if (Number.isFinite(worldMs)) worldProgress(worldMs, Boolean(sample[1]));
+        return;
+      }
+      original(...args);
+      try { engineLine(text); } catch { /* never break logging */ }
+    };
   }
 
   function gameError(text, loginRequired = false) {
@@ -920,6 +1073,7 @@
           '+set', 'vid_vsync', '1',
           '+set', 'rate', '60000',
           '+set', 'cl_netfps', '60',
+          '+set', 'nzp_world_progress', '1',
           '+name', me.name,
           '+connect', wsUrl
         ],
@@ -949,7 +1103,7 @@
       }
       window.Module = Module;
       watchEngineOutput();
-      trackEngine();
+      trackEngine(wsUrl);
       const script = document.createElement('script');
       script.src = `${root}ftewebgl.js`;
       script.async = true;
@@ -962,7 +1116,8 @@
 
   // ----- rendering -------------------------------------------------------------
   function apply() {
-    if (!view) return;
+    // A poll sent before Reconnect can still grant the old engine release.
+    if (!view || reconnecting) return;
     const you = view.lobby.you;
     if (view.status.release_id && me.token && me.files.state === 'idle') download(view.status.release_id);
     prefetchMapsForView();
@@ -999,12 +1154,14 @@
     // Game Over ended the match while this browser hadn't seen it (still loading).
     // An engine that is up is stopped in place; one still starting can't be, so that page reloads (a fresh arrival).
     if (you && you.ended && me.game.started && !me.game.over && !me.game.spent) {
+      if (me.game.disconnected) { leaveToLobby(); return; }
       if (me.game.connected || me.game.state === 'playing') {
         // Its own Game Over line hasn't come yet: still show the result for the usual time.
         if (!me.game.leaving) {
           me.game.leaving = true;
           els.gameStatus.textContent = 'Game over. Back to the lobby in a moment…';
           els.gameStatus.dataset.kind = '';
+          els.reconnect.hidden = true;
           setTimeout(leaveToLobby, GAME_OVER_SHOWN);
         }
         if (els.game.hidden !== false) render();
@@ -1421,7 +1578,22 @@
     clearMessage();
     send('retry');
   });
-  els.back.addEventListener('click', () => { leavingOnPurpose = true; location.reload(); });
+  els.back.addEventListener('click', () => {
+    leavingOnPurpose = true;
+    saveConnectionTrace();
+    location.reload();
+  });
+  els.reconnect.hidden = true;
+  els.reconnect.addEventListener('click', () => {
+    if (els.reconnect.hidden || me.game.over || me.game.leaving) return;
+    leaveToLobby(me.game.match);
+  });
+  document.addEventListener('visibilitychange', () => {
+    const connection = engine.connection;
+    if (connection && !document.hidden) {
+      connection.watchSince = performance.now();
+    }
+  });
 
   // ----- game window: fill the browser window, or real full screen -----------
   // The engine sizes its canvas only from window "resize" events, so announce

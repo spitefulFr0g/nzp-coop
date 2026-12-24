@@ -37,10 +37,9 @@ immutable asset id, never by tag.
 4. **Game code.** Update `game_code.commit` and `compiler_sha256` for the new QuakeC
    commit, and `stock_qwprogs_sha256` / `stock_csprogs_sha256` to the SHA-256s of
    `qwprogs.dat` and `csprogs.dat` inside the new client `progs.pk3`. Check
-   `game/game-over.patch` and `game/eight-player.patch` still apply (`git apply --check`
-   in a clone); refresh them if not, keeping their behaviour: a short Game Over wait and
-   one `[STATS]` line per player (which the launcher relies on), plus 5–8 player spawn,
-   teleporter, and HUD/scoreboard/revive support.
+   each patch listed in `game_code.patches` with `git apply --check` in a clone. Preserve
+   the Game Over delay and stats lines, 5–8 player spawn, teleporter, HUD, scoreboard,
+   and revive support, and the browser's sample of the applied world snapshot clock.
 5. **Patched game code hashes.** Build once with the old `patched_qwprogs_sha256` and
    `patched_csprogs_sha256`. The gamecode stage first rebuilds the unpatched source and
    stops unless it reproduces the release's stock `qwprogs.dat` and `csprogs.dat` (apart
