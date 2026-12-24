@@ -664,7 +664,7 @@ def create_app(config: dict[str, Any] | None = None) -> Flask:
                         elif op == "vote":
                             lobby.vote(member, body.get("ballot"), body.get("map"))
                         else:
-                            lobby.act(member, op if isinstance(op, str) else "", now)
+                            lobby.act(member, op if isinstance(op, str) else "", now, expected_match=body.get("match"))
             except LobbyError as refused:
                 error = refused.code
             lobby.tick(status, now)   # may settle the upcoming map (a closed ballot, the only map)

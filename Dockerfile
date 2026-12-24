@@ -40,6 +40,7 @@ RUN python3 -m venv /home/builder/venv \
 COPY --chown=builder pins/artifacts.json pins/artifacts.json
 COPY --chown=builder game/game-over.patch game/game-over.patch
 COPY --chown=builder game/eight-player.patch game/eight-player.patch
+COPY --chown=builder game/world-progress.patch game/world-progress.patch
 COPY --chown=builder build/build_game_code.py build/build_game_code.py
 COPY --from=fetch --chown=builder /cache/client /home/builder/cache/client
 RUN python3 -I build/build_game_code.py --progs-pk3 /home/builder/cache/client/*/nzp/progs.pk3 \
@@ -102,6 +103,7 @@ COPY NOTICE.md /usr/share/doc/nzp-coop/NOTICE.md
 COPY LICENSE /usr/share/doc/nzp-coop/LICENSE
 COPY game/game-over.patch /usr/share/doc/nzp-coop/game-over.patch
 COPY game/eight-player.patch /usr/share/doc/nzp-coop/eight-player.patch
+COPY game/world-progress.patch /usr/share/doc/nzp-coop/world-progress.patch
 # Browser files and our code: root-owned, world-readable. The game runtime:
 # readable by the game only, and nothing in it is writable by the game (its
 # home, logs and engine TLS pair are symlinks into /data/game).
