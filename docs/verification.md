@@ -255,8 +255,10 @@ browser harness's `wait.mjs` has `verification/tests/test_wait.mjs`, which the
 verification suite runs with `node --test`).
 
 ```
+python3 verification/lanes.py select --git-diff origin/main
 python3 verification/lanes.py select --paths web/lobby.py docs/architecture.md
 python3 verification/lanes.py select --baseline <candidate>/MANIFEST.json   # or a sha256sum listing
+python3 verification/lanes.py fast --git-diff origin/main --summary fast.json
 python3 verification/lanes.py fast --baseline <candidate>/MANIFEST.json --summary fast.json
 python3 verification/lanes.py integration --candidate --steps s5                  # one command, below
 python3 verification/lanes.py integration --container <name> --steps s1 s2 --summary run.json
@@ -264,25 +266,72 @@ python3 verification/lanes.py build --tag nzp-coop:<tag> --summary build.json --
 python3 verification/lanes.py summarize fast.json run.json build.json --bytes receipt=<file>
 ```
 
-- **Fast lane** (seconds): the unit suites the paths reach, `ast` parsing of the
-  checker scripts, `node --check` on the browser scenarios.
+- **Risk tiers (`low`, `standard`, `high`) and explainability:** `select` classifies every
+  changed path and status into a risk tier and emits `risk`, `reasons`, per-input
+  `decisions`, and explicit `dependencies` (`integration_order`, `scripted_fixtures`,
+  `separate_runs`, `manual_checks`, `requires_image_for_integration`). Mixed changes
+  escalate to the highest risk present and take the union of required checks.
+  - **`low`**: docs-only (`*.md`, `docs/`, `assets/`, `.gitignore` — no lanes), pure unit
+    test changes (`web/tests/`, `nzp_supervisor/tests/`, `verification/tests/`,
+    `build/tests/` — only that suite), shipped notice files (`NOTICE.md`, `LICENSE` —
+    image only), and isolated non-multiplayer harness helpers (`layout.mjs`,
+    `screenshots.mjs`, `geometry.mjs`).
+  - **`standard`**: targeted runtime, UI presentation, fixture, compose, or single-check
+    changes that avoid the full multiplayer suite when safe:
+    - Owner panel (`web/admin.py`, `web/admin_static/*`): `supervisor` + `web` unit
+      suites, `image`, and `owner` + `screenshots` (avoids `s1`–`s10`).
+    - Launcher presentation assets (`launcher/*.css`, `*.png`, `*.svg`, `*.webp`,
+      `*.ico`): `web` unit suite, `image`, and `gateway` + `s5` + `screenshots` (plus
+      manual `layout.mjs` reminder; avoids `s1`–`s4`, `s6`–`s10`).
+    - Verification fixtures (`web/fixtures.py`): `supervisor` + `web` unit suites,
+      `image`, and scripted `s9` with its explicit `s9-fixtures.json` dependency (off in
+      production; avoids the other 12 integration steps).
+    - `compose.yaml` / `.env.example` (`compose` check), `check_gateway.py` (`gateway`),
+      `check_owner.py` (`owner`), `s9-fixtures.json` (`verification` + `s9`),
+      `acceptance.mjs` (`verification` + `s10`), and single `s<n>.mjs` scenarios.
+  - **`high`**: auth/session/WebSocket (`web/auth.py`), player/lobby/supervisor runtime
+    (`web/*`, `nzp_supervisor/*`), launcher logic/markup (`launcher/launcher.js`,
+    `launcher/index.html`), engine/container/build/pins (`game/*`, `container/*`,
+    `build/*`, `pins/*`), policy files (`verification/lanes.py`,
+    `verification/candidate.py`, `verification/browser-runtime/*`, `Dockerfile`,
+    `.dockerignore`, `.github/workflows/*`), shared browser harness (`lib.mjs`,
+    `wait.mjs`), unknown or traversal/absolute paths, and ambiguous git statuses (`T`,
+    `U`, `X`, `B`, or unrecognized). All retain conservative safety coverage.
+- **Git diff input (`--git-diff REV`):** reads `git diff --name-status -z -M <rev> --`,
+  evaluating deletions (`D`) and **both** old and new paths of renames/copies (`R`, `C`)
+  so moving a high-risk file into `docs/` still retains high-risk coverage. Ambiguous
+  statuses (`T`, `U`, `X`, `B`) escalate to `high` with all lanes; malformed output or
+  flag-like revisions exit 2. Limitation: `--git-diff` sees tracked git diffs only; use
+  `--baseline` when untracked files must also be detected.
+- **Deliberate policy changes from the earlier flat selector:**
+  - *Narrowings*: `launcher/*.css|*.png|*.svg|*.webp|*.ico` previously matched
+    `launcher/*` (12 integration steps including all 10 multiplayer scenarios) and now
+    selects `gateway`, `s5`, and `screenshots` (3 steps). `web/fixtures.py` previously
+    matched `web/*` (all 13 integration steps) and now selects `s9` (1 scripted step) plus
+    both unit suites and `image`.
+  - *Hardenings*: `verification/lanes.py` previously ran only the `verification` unit
+    suite and now selects `high` risk with all 4 unit suites plus `node-check` and
+    `py-compile` (including `ast.parse` of `verification/lanes.py` itself). `Dockerfile`
+    and `.dockerignore` now also run all 4 unit suites. `.github/workflows/*` is now an
+    explicit `high`-risk `ci-policy` rule retaining full coverage. Path traversal
+    (`docs/../web/auth.py`), absolute paths, and empty paths fail conservatively to
+    `high` risk with all lanes instead of matching `DOCS`.
+- **Fast lane** (seconds): the unit suites the paths reach, `ast` parsing of
+  `lanes.py` and the checker/candidate scripts, `node --check` on the browser scenarios.
+  `fast` prints `complete: true` only when every fast step exited 0 **and** no `image`,
+  `compose`, or `integration` work remains in `still_required`; a passing fast run with
+  pending heavier lanes always reports `complete: false`.
 - **Image, compose, integration** (minutes): printed as still required; `build` and
   `integration` run them and record the time, exit code and, for builds, cached and
   executed steps.
-- **Docs-only rule:** Markdown files, `docs/`, `assets/` and `.gitignore` select
-  nothing: no tests, no build, no container. `NOTICE.md` and `LICENSE` are copied into
-  the image, so they select an image check only. A path no rule knows selects
-  everything.
+- **Docs-only rule:** Markdown files, `docs/`, `assets/` and `.gitignore` select `low`
+  risk and nothing else: no tests, no build, no container. `NOTICE.md` and `LICENSE` are
+  copied into the image, so they select an image check only. A path no rule knows selects
+  `high` risk and everything.
 - `build/` and `pins/` also select the build suite (`build/tests`: map pins, the map
   repack and the release layout); a change under `build/tests/` selects only that suite.
-- Runtime code under `web/` or `nzp_supervisor/` selects both unit suites (each imports
-  the other's modules), the image and every integration step; the owner panel only
-  `owner` and `screenshots`; one scenario file only that scenario; `lib.mjs` or
-  `wait.mjs` the verification suite and all of them; `geometry.mjs` only s5;
-  `candidate.py` the verification suite and a syntax check; the browser runtime pin
-  (`verification/browser-runtime/`) the verification suite and every scenario.
 - A change to `launcher/` should also run the container-free layout check by hand
-  (`layout.mjs`, below); no lane runs it.
+  (`layout.mjs`, below); no lane runs it (listed in `dependencies.manual_checks`).
 - A tracked file deleted from the working tree counts as changed. Any other error
   reading a file stops the selection.
 - `integration --container NAME` runs the browser steps with `NZP_CONTAINER=NAME`. If
@@ -873,6 +922,50 @@ its 60 s read timeout. A later build fetched everything in 27 s. Two changes fol
   all (`RUN --network=none`, release API check skipped) verified every client file, all
   five maps and both engine archives from the cache in 8.3 s. `--no-cache` and
   `--no-cache-filter` give the step an empty cache mount, so they always download.
+
+## Risk-based verification selection
+
+`verification/lanes.py` now emits explainable `low` / `standard` / `high` risk tiers,
+per-path `decisions`, top-level `reasons`, explicit `dependencies` (integration order,
+scripted fixtures, separate-run requirement for `s9`, and manual `layout.mjs` reminders),
+and `--git-diff <rev>` input parsing (covering deletions, both old and new paths of
+renames/copies, and conservative escalation on ambiguous statuses or traversal paths).
+
+### Test-first record (risk-based selection)
+
+| Change | RED | GREEN |
+|---|---|---|
+| Risk tiers, explainable decisions/dependencies, `--git-diff` parsing (deletions, both rename sides, ambiguous statuses), path-traversal safety, policy hardening, `fast` `complete` flag | `python3 -m unittest discover -s verification/tests -t .`: 91 tests, 16 errors (1.043 s) | 92 tests OK (1.070 s); all 4 unit suites (459 tests) + `py-compile` + 16 `node --check` files OK via `lanes.py fast --git-diff origin/main` |
+| Review finding: reject truncated NUL-delimited `git diff --name-status -z` missing trailing NUL | `test_malformed_git_name_status_raises_value_error`: 1 failure (`ValueError not raised` on `b"M\x00docs/a.md"`) | 92 tests OK; full `lanes.py fast --git-diff origin/main` OK (`complete: true`) |
+
+### Measured checks on this branch
+
+| Check | Command | Exit | Measured result |
+|---|---|---|---|
+| Baseline unit suites (before edits) | `web/tests`, `nzp_supervisor/tests`, `verification/tests`, `build/tests` | 0 | 201 OK (4.324 s), 129 OK (15.437 s), 76 OK (1.023 s), 37 OK (0.032 s) |
+| Fast lane on branch diff (`high` risk: `verification/lanes.py` policy) | `python3 verification/lanes.py fast --git-diff origin/main --summary verification/out/fast-risk-verification.json` | 0 | 459 unit tests OK (`build` 0.091 s, `supervisor` 15.820 s, `verification` 1.161 s, `web` 4.575 s), `py-compile` 0.032 s, 16 `node --check` files 0.020–0.028 s each; `still_required`: none; `complete: true` |
+| Candidate `gateway` check (`20261220-005728-9c46e9`) | `python3 verification/lanes.py integration --candidate --steps gateway --summary verification/out/gateway-candidate.json` | 0 | Reused `nzp-coop:candidate-bc158ca0f97b`; `ensure-running` 0.241 s, `gateway` 56/56 in 1.499 s (total steps 1.740 s; one-time Chromium runtime provisioning ~95 s cached in `verification/out/browser-runtime/`) |
+| Candidate scripted `s9` fixture check (`20261220-005922-e893c6`) | `python3 verification/lanes.py integration --candidate --steps s9 --summary verification/out/s9-candidate.json` | 0 | Reused `nzp-coop:candidate-bc158ca0f97b` and browser runtime; mounted `s9-fixtures.json`; `ensure-running` 5.182 s, `s9` 12/12 in 30.216 s (total steps 35.398 s, wall 40 s) |
+
+### Selector and verification cost comparison (measured vs limitations)
+
+- **Selector CLI overhead (measured):** 45.7–50.9 ms across 12 representative
+  `lanes.py select` scenarios (Python startup + rule evaluation).
+- **Avoided integration steps for deliberate `standard`-risk narrowings:**
+  - `launcher/style.css` / `launcher/*.png`: reduced from 12 integration steps
+    (`gateway` + `s1`–`s10` + `screenshots`) to 3 (`gateway`, `s5`, `screenshots`) plus
+    manual `layout.mjs` reminder — avoids 9 multiplayer browser scenarios.
+  - `web/fixtures.py`: reduced from 13 integration steps to 1 scripted step (`s9`,
+    measured 35.398 s steps / 40 s wall with cached image and browser runtime) — avoids
+    12 unrelated integration checks while preserving fixture coverage.
+- **Added fast-lane cost for deliberate policy hardening:**
+  - `verification/lanes.py`: previously ran only `verification/tests` (~1.1 s); now runs
+    all 4 unit suites + static checks (measured 22.0 s total in `lanes.py fast`).
+- **Limitations:** the full 13-step integration suite was not re-run on this branch
+  because no image-included runtime files changed (the candidate image tag
+  `nzp-coop:candidate-bc158ca0f97b` is identical to `origin/main`), so savings in total
+  multiplayer wall-clock minutes are inferred from the step counts above and earlier
+  per-scenario records rather than a fresh full-suite rerun on this commit.
 
 ## Not verified
 
