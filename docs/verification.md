@@ -338,7 +338,7 @@ python3 verification/lanes.py summarize fast.json run.json build.json --bytes re
   `NZP_CONTAINER` is already set to another container, it stops before doing anything.
 - **Start budget:** the game refuses more than 6 starts in 300 s. `integration` runs
   steps in a fixed order (start the game if stopped, gateway, s1, s2, s4, s5, s6, s7, s8,
-  s9, s10, s3, screenshots, owner) and, before a step that starts the game (s6, s7, s8 and s3
+  s9, s10, s11, s3, screenshots, owner) and, before a step that starts the game (s6, s7, s8 and s3
   one start each, s10 two, `check_owner.py` six), waits until the supervisor's own count
   (`nzp-ctl status`: `starts_in_window`) leaves room. s3 does the same itself. Neither
   queries the game. A wait is reported (`lanes: start budget: ... waiting`) and recorded
@@ -349,6 +349,22 @@ python3 verification/lanes.py summarize fast.json run.json build.json --bytes re
 - Runs of a step with another harness, viewport (`VW`/`VH`) or capture mode
   (`NZP_CAPTURE`) are separate variants in a summary, not retries of each other;
   `integration` records the viewport and capture mode it ran a browser step with.
+
+### Game connection and Reconnect
+
+Run `python3 verification/lanes.py integration --candidate --steps s11` for two
+real browser engines. It checks clean play, delayed downstream frames arriving in
+order, catch-up on the same connection, a closed socket, manual Reconnect into
+the same match, and a match that ends while the remote player is disconnected.
+
+For a connection report, evaluate `nzpConnectionTrace()` in the browser console.
+The trace holds the latest 60 samples from the current game and the previous
+game page in that tab, if available. Each sample includes the count and most
+recent timing of incoming WebSocket messages, the timestamp and progression of
+the world snapshot FTE selected to render, and any unexpected close code.
+Browser timings are milliseconds from that page's time origin. `lagMs` measures
+the increase over the best snapshot offset observed for that world. The trace
+contains timing data and codes only.
 
 ### One-command candidate runs (`integration --candidate`)
 
