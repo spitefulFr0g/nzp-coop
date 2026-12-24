@@ -967,6 +967,13 @@ renames/copies, and conservative escalation on ambiguous statuses or traversal p
   multiplayer wall-clock minutes are inferred from the step counts above and earlier
   per-scenario records rather than a fresh full-suite rerun on this commit.
 
+## Fast PR checks (GitHub Actions)
+
+`.github/workflows/pr-checks.yml` runs on every pull request. It validates the Compose
+file, then runs `lanes.py fast --git-diff <base>..HEAD`: the unit suites and syntax checks
+the diff needs. Image and browser checks do not run there; the output lists them under
+`still_required`, so run those locally before merging.
+
 ## Not verified
 
 - **Reverse proxies and HTTPS beyond an isolated test**: two isolated TLS proxy tests
