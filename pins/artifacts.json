@@ -87,10 +87,11 @@
     "stock_csprogs_sha256": "d72a590794fda961e774312c008be8b925880ab475026ffcf0f904850f1f0e45",
     "patches": [
       "game/game-over.patch",
-      "game/eight-player.patch"
+      "game/eight-player.patch",
+      "game/world-progress.patch"
     ],
     "patched_qwprogs_sha256": "4e6bb0ba29a2dee8425723fd0aaf4aa4add6073b47b3270f662ec8cec675a43b",
-    "patched_csprogs_sha256": "1f15d8306e46dcc5a78e3c3e54c11fa5284e28178231229c1ba20bab1bf1197c",
+    "patched_csprogs_sha256": "17399650f3c70675256314ef89fec60e980afb956d53d2cb6f52e2e874face57",
     "python_requirements": "build/requirements-gamecode.txt"
   },
   "maps": [

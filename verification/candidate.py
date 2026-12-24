@@ -241,88 +241,6 @@ def run_summary(steps: list[dict], scenarios: list[dict], *, lanes_exit: int = 0
             "steps": steps, "scenarios": scenarios}
 
 
-_HARNESS_ERROR_PATTERNS = (
-    "browser runtime:",
-    "missing prerequisites",
-    "start budget:",
-    "docker build failed",
-    "docker run failed",
-    "docker cp of",
-    "nzp_container is",
-    "wrote no record",
-    "unreadable record",
-    "malformed record",
-    "recorded no checks",
-    "target page, context or browser has been closed",
-    "browsertype.launch",
-    "typeerror:",
-    "referenceerror:",
-    "syntaxerror:",
-    "rangeerror:",
-)
-_APP_ERROR_PATTERNS = (
-    "an assertion failed; see scenarios.log",
-    "stopped while starting",
-    "was not ready within",
-)
-
-
-def classify_failure(summary: dict, *, log_text: str = "") -> dict:
-    """Classify a candidate run outcome into none, harness, app, or unknown with explicit reasons."""
-    if summary.get("ok"):
-        return {"category": "none", "reasons": []}
-    harness_reasons: list[str] = []
-    app_reasons: list[str] = []
-    unknown_reasons: list[str] = []
-
-    top_error = str(summary.get("error") or "")
-    low_error = top_error.lower()
-    if top_error:
-        if any(p in low_error for p in _APP_ERROR_PATTERNS):
-            app_reasons.append(top_error)
-        elif any(p in low_error for p in _HARNESS_ERROR_PATTERNS):
-            harness_reasons.append(top_error)
-
-    for scen in summary.get("scenarios", []):
-        if scen.get("ok"):
-            continue
-        name = scen.get("scenario", "?")
-        err = str(scen.get("error") or "")
-        low = err.lower()
-        failed_checks = [str(f) for f in scen.get("failed") or []]
-        failed_details = scen.get("failed_details") if isinstance(scen.get("failed_details"), dict) else {}
-        if err:
-            if any(p in low for p in _APP_ERROR_PATTERNS):
-                app_reasons.append(f"{name}: {err}")
-            elif any(p in low for p in _HARNESS_ERROR_PATTERNS):
-                harness_reasons.append(f"{name}: {err}")
-        for check_name in failed_checks:
-            detail = str(failed_details.get(check_name) or "")
-            label = f"{name}: {check_name}" + (f" ({detail})" if detail else "")
-            if check_name in ("scenario error", "scenario finished"):
-                combined = f"{detail}\n{log_text}".lower()
-                if any(p in combined for p in _HARNESS_ERROR_PATTERNS):
-                    harness_reasons.append(label)
-                elif any(p in combined for p in _APP_ERROR_PATTERNS):
-                    app_reasons.append(label)
-                else:
-                    unknown_reasons.append(label)
-            else:
-                app_reasons.append(label)
-
-    if app_reasons:
-        return {"category": "app", "reasons": app_reasons + harness_reasons + unknown_reasons}
-    if harness_reasons:
-        return {"category": "harness", "reasons": harness_reasons + unknown_reasons}
-    lanes_exit = summary.get("lanes_exit")
-    reasons = list(unknown_reasons)
-    if lanes_exit not in (0, None):
-        reasons.append(f"lanes_exit={lanes_exit}")
-    if top_error:
-        reasons.append(top_error)
-    return {"category": "unknown", "reasons": reasons or ["unclassified failure"]}
-
-
 def collect_provenance(root: Path, image_tag: str | None, image_id: str | None) -> dict:
     """Record commit, dirty status, image identity, pinned browser runtime, and host CPU count."""
     root = Path(root)
@@ -355,9 +273,6 @@ def collect_provenance(root: Path, image_tag: str | None, image_id: str | None) 
 
 def summary_text(summary: dict) -> str:
     lines = [f"candidate run: {'PASS' if summary['ok'] else 'FAIL'}"]
-    fc = summary.get("failure_classification")
-    if not summary.get("ok") and isinstance(fc, dict) and fc.get("category") not in (None, "none"):
-        lines.append(f"failure classification: {fc['category']}" + (f" ({'; '.join(fc['reasons'])})" if fc.get("reasons") else ""))
     if summary.get("budget_wait_s"):
         lines.append(f"waited {summary['budget_wait_s']:.0f} s for start budget (the game allows 6 starts per 300 s)")
     for step in summary["steps"]:
@@ -674,8 +589,6 @@ def main(argv: list[str] | None = None) -> int:
             except Exception as error:  # noqa: BLE001
                 h.say(f"evidence: {error}", note=True)
             teardown(h, run, args.keep_profiles)
-        scenarios_log = (out / "scenarios.log").read_text(errors="replace") if (out / "scenarios.log").exists() else ""
-        summary["failure_classification"] = classify_failure(summary, log_text=scenarios_log)
         summary["provenance"] = collect_provenance(ROOT, image, image_id)
         res_file = out / "supervisor" / "resources.txt"
         if res_file.exists():

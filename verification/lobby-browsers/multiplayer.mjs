@@ -1,4 +1,4 @@
-// Pure judgements for the reusable multiplayer capacity & slot-reuse scenario (s11).
+// Pure judgements for the reusable multiplayer capacity & slot-reuse scenario (s12).
 // No imports, no environment: unit-tested in verification/tests/test_harness_defects.mjs.
 
 export const DEFAULT_MAX_PLAYERS = 8;
@@ -41,7 +41,7 @@ export function parseMapName(lines) {
   return body.map((l) => /^"mapname" is "(.*)"$/.exec(l)?.[1]).filter((x) => x !== undefined).at(-1) ?? null;
 }
 
-export function parseAmmo(lines, prefix = 's11-ammo') {
+export function parseAmmo(lines, prefix = 's12-ammo') {
   const body = lines.map(stripTimestamp);
   const re = new RegExp(`^${prefix}:(\\d+)$`);
   return body.map((l) => re.exec(l)?.[1]).filter(Boolean).map(Number);
@@ -56,7 +56,7 @@ export function verifyActiveRoster(
   perClientEvidence,
   expectedNames,
   expectedMap,
-  { inputClients = [], ammoPrefix = 's11-ammo' } = {}
+  { inputClients = [], ammoPrefix = 's12-ammo' } = {}
 ) {
   const summary = {};
   const seenUserIds = new Set();
