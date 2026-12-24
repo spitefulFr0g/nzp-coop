@@ -11,8 +11,9 @@ Lanes, cheapest first:
                in its own candidate container, with its fixture file (SCRIPTED)
 
 Commands:
-  select      --baseline MANIFEST.json|listing  or  --paths P...      print the lanes as JSON
-  fast        (same path options) [--summary FILE]                 run the fast lane
+  select      --baseline MANIFEST.json|listing | --paths P... | --git-diff REV
+                                                                   print risk and lanes as JSON
+  fast        (same input options) [--summary FILE]                run the fast lane
   plan        --steps STEP...                                      integration order and start needs
   integration --candidate --steps STEP... [--fixtures FILE]       build or reuse a candidate image, run
               the browser, gateway and owner steps against it in its own container and tear it
@@ -25,13 +26,17 @@ Commands:
   build       --tag TAG [--summary FILE]                           docker build with time and cache counts
   summarize   FILE... [--bytes LABEL=PATH...]                      merge cost records into one summary
 
-A docs-only change (Markdown, docs/, assets/, .gitignore) selects no lane at all. A path
-the rules do not know selects every lane. Every number in a summary says what it is:
-"measured" here, "historical" from an earlier record, or "unavailable".
+A docs-only change (Markdown, docs/, assets/, .gitignore) selects low risk and no lane.
+Small unrelated presentation or fixture edits select standard risk with targeted checks
+instead of the full multiplayer suite. Unknown, ambiguous, auth/network/engine, and
+policy changes select high risk and retain conservative safety coverage. Every number in
+a summary says what it is: "measured" here, "historical" from an earlier record, or
+"unavailable".
 """
 from __future__ import annotations
 
 import argparse
+from dataclasses import dataclass
 import fnmatch
 import hashlib
 import json
@@ -63,74 +68,355 @@ ORDER = ["ensure-running", "gateway", "s1", "s2", "s4", "s5", "s6", "s7", "s8", 
 # candidate container started with its fixture file, never against a real preparation.
 SCRIPTED = {"s9": "verification/lobby-browsers/s9-fixtures.json"}
 
-# (pattern, unit suites, static checks, image, compose, integration); first match wins.
-RULES: list[tuple[str, list[str], list[str], bool, bool, list[str]]] = [
-    ("NOTICE.md", [], [], True, False, []),
-    ("LICENSE", [], [], True, False, []),
-    ("web/tests/*", ["web"], [], False, False, []),
-    ("nzp_supervisor/tests/*", ["supervisor"], [], False, False, []),
-    ("web/admin.py", ["supervisor", "web"], [], True, False, ["owner", "screenshots"]),
-    ("web/admin_static/*", ["supervisor", "web"], [], True, False, ["owner", "screenshots"]),
-    ("web/*", ["supervisor", "web"], [], True, False, INTEGRATION),
-    ("nzp_supervisor/*", ["supervisor", "web"], [], True, False, INTEGRATION),
-    ("launcher/*", ["web"], [], True, False, ["gateway", *BROWSER]),
-    ("verification/tests/*", ["verification"], [], False, False, []),
-    ("verification/lanes.py", ["verification"], [], False, False, []),
-    ("verification/__init__.py", ["verification"], [], False, False, []),
-    ("verification/candidate.py", ["verification"], ["py-compile"], False, False, []),
-    # Private read-only artifact export/receive utilities (non-runtime, excluded from image).
-    ("verification/artifact_export.py", ["verification"], ["py-compile"], False, False, []),
-    ("verification/artifact_receive.py", ["verification"], ["py-compile"], False, False, []),
+RISK_ORDER = {"low": 0, "standard": 1, "high": 2}
+AMBIGUOUS_STATUSES = frozenset({"T", "U", "X", "B"})
+KNOWN_SAFE_STATUSES = frozenset({"A", "M", "D", "R", "C"})
+SINGLE_PATH_STATUSES = frozenset({"A", "M", "D"}) | AMBIGUOUS_STATUSES
+
+
+@dataclass(frozen=True)
+class Rule:
+    pattern: str
+    unit: tuple[str, ...]
+    static: tuple[str, ...]
+    image: bool
+    compose: bool
+    integration: tuple[str, ...] | None  # None means the scenario stem itself
+    risk: str
+    category: str
+    reason: str
+
+
+@dataclass(frozen=True)
+class Change:
+    path: str
+    status: str = "M"
+    old_path: str | None = None
+
+
+ALL_UNITS = tuple(sorted(UNIT_COMMANDS))
+ALL_STATIC = ("node-check", "py-compile")
+
+# First match wins. Deliberate policy narrowings and hardenings are documented in docs/verification.md.
+RULES: list[Rule] = [
+    Rule("NOTICE.md", (), (), True, False, (), "low", "packaging-notice",
+         "shipped notice file; image build check only"),
+    Rule("LICENSE", (), (), True, False, (), "low", "packaging-notice",
+         "shipped license file; image build check only"),
+    Rule("web/tests/*", ("web",), (), False, False, (), "low", "unit-tests",
+         "web unit tests only; no runtime image or multiplayer impact"),
+    Rule("nzp_supervisor/tests/*", ("supervisor",), (), False, False, (), "low", "unit-tests",
+         "supervisor unit tests only; no runtime image or multiplayer impact"),
+    Rule("web/admin.py", ("supervisor", "web"), (), True, False, ("owner", "screenshots"), "standard", "owner-panel",
+         "owner panel backend; checks owner port and screenshots without multiplayer lobby scenarios"),
+    Rule("web/admin_static/*", ("supervisor", "web"), (), True, False, ("owner", "screenshots"), "standard", "owner-panel",
+         "owner panel static asset; checks owner port and screenshots without multiplayer lobby scenarios"),
+    Rule("web/fixtures.py", ("supervisor", "web"), (), True, False, ("s9",), "standard", "verification-fixtures",
+         "verification-only fixtures module (off in production); checks unit suites, image, and scripted s9 fixture scenario"),
+    Rule("web/auth.py", ("supervisor", "web"), (), True, False, tuple(INTEGRATION), "high", "auth-security",
+         "authentication, sessions, and WebSocket gateway; retains full conservative coverage"),
+    Rule("web/*", ("supervisor", "web"), (), True, False, tuple(INTEGRATION), "high", "runtime-web",
+         "player web/lobby/control runtime; retains full conservative coverage"),
+    Rule("nzp_supervisor/*", ("supervisor", "web"), (), True, False, tuple(INTEGRATION), "high", "runtime-supervisor",
+         "supervisor process, credentials, and game control; retains full conservative coverage"),
+    Rule("launcher/*.css", ("web",), (), True, False, ("gateway", "s5", "screenshots"), "standard", "launcher-presentation",
+         "launcher stylesheet; checks asset serving, layout geometry (s5), and screenshots without full multiplayer suite"),
+    Rule("launcher/*.png", ("web",), (), True, False, ("gateway", "s5", "screenshots"), "standard", "launcher-presentation",
+         "launcher image asset; checks asset serving, layout geometry (s5), and screenshots without full multiplayer suite"),
+    Rule("launcher/*.svg", ("web",), (), True, False, ("gateway", "s5", "screenshots"), "standard", "launcher-presentation",
+         "launcher image asset; checks asset serving, layout geometry (s5), and screenshots without full multiplayer suite"),
+    Rule("launcher/*.webp", ("web",), (), True, False, ("gateway", "s5", "screenshots"), "standard", "launcher-presentation",
+         "launcher image asset; checks asset serving, layout geometry (s5), and screenshots without full multiplayer suite"),
+    Rule("launcher/*.ico", ("web",), (), True, False, ("gateway", "s5", "screenshots"), "standard", "launcher-presentation",
+         "launcher icon asset; checks asset serving, layout geometry (s5), and screenshots without full multiplayer suite"),
+    Rule("launcher/*", ("web",), (), True, False, ("gateway", *BROWSER), "high", "launcher-runtime",
+         "launcher script or markup driving WebSocket, engine, and lobby UI; retains gateway and all browser scenarios"),
+    Rule("verification/tests/*", ("verification",), (), False, False, (), "low", "unit-tests",
+         "verification unit tests only"),
+    Rule("verification/lanes.py", ALL_UNITS, ALL_STATIC, False, False, (), "high", "verification-policy",
+         "verification selection policy and lane runner; runs all unit suites and static checks"),
+    Rule("verification/__init__.py", ("verification",), ("py-compile",), False, False, (), "standard", "verification-harness",
+         "verification package initializer; runs verification unit suite and python syntax check"),
+    Rule("verification/candidate.py", ("verification",), ("py-compile",), False, False, (), "high", "verification-policy",
+         "candidate verification harness and isolation policy; runs verification unit suite and python syntax check"),
+    Rule("verification/artifact_*.py", ("verification",), ("py-compile",), False, False, (), "standard", "verification-harness",
+         "private artifact transfer utilities; runs verification unit suite and python syntax check"),
     # The pinned browser runtime every scenario runs on.
-    ("verification/browser-runtime/*", ["verification"], [], False, False, BROWSER),
-    ("verification/check_gateway.py", [], ["py-compile"], False, False, ["gateway"]),
-    ("verification/check_owner.py", [], ["py-compile"], False, False, ["owner"]),
-    ("verification/lobby-browsers/lib.mjs", ["verification"], ["node-check"], False, False, BROWSER),
-    ("verification/lobby-browsers/wait.mjs", ["verification"], ["node-check"], False, False, BROWSER),
-    ("verification/lobby-browsers/screenshots.mjs", [], ["node-check"], False, False, ["screenshots"]),
-    ("verification/lobby-browsers/geometry.mjs", [], ["node-check"], False, False, ["s5"]),
+    Rule("verification/browser-runtime/*", ("verification",), (), False, False, tuple(BROWSER), "high", "verification-policy",
+         "pinned browser runtime; runs verification unit suite and all browser scenarios"),
+    Rule("verification/check_gateway.py", (), ("py-compile",), False, False, ("gateway",), "standard", "verification-check",
+         "gateway verification script; runs syntax check and gateway integration step"),
+    Rule("verification/check_owner.py", (), ("py-compile",), False, False, ("owner",), "standard", "verification-check",
+         "owner verification script; runs syntax check and owner integration step"),
+    Rule("verification/lobby-browsers/lib.mjs", ("verification",), ("node-check",), False, False, tuple(BROWSER), "high", "verification-harness",
+         "shared browser harness library; runs verification suite, node syntax check, and all browser scenarios"),
+    Rule("verification/lobby-browsers/wait.mjs", ("verification",), ("node-check",), False, False, tuple(BROWSER), "high", "verification-harness",
+         "shared browser wait helper; runs verification suite, node syntax check, and all browser scenarios"),
+    Rule("verification/lobby-browsers/screenshots.mjs", (), ("node-check",), False, False, ("screenshots",), "low", "verification-scenario",
+         "screenshot capture script; runs syntax check and screenshots step"),
+    Rule("verification/lobby-browsers/geometry.mjs", (), ("node-check",), False, False, ("s5",), "low", "verification-scenario",
+         "layout geometry assertion helper; runs syntax check and s5"),
     # The container-free layout regression; run it by hand (docs/verification.md).
-    ("verification/lobby-browsers/layout.mjs", [], ["node-check"], False, False, []),
+    Rule("verification/lobby-browsers/layout.mjs", (), ("node-check",), False, False, (), "low", "verification-scenario",
+         "container-free layout check script; runs syntax check (run layout.mjs by hand)"),
     # The acceptance scenario's judgements, unit-tested in verification/tests/test_acceptance.mjs.
-    ("verification/lobby-browsers/acceptance.mjs", ["verification"], ["node-check"], False, False, ["s10"]),
-    ("verification/lobby-browsers/s[1-9].mjs", [], ["node-check"], False, False, None),  # the scenario itself
-    ("verification/lobby-browsers/s[1-9][0-9].mjs", [], ["node-check"], False, False, None),
-    ("verification/lobby-browsers/s9-fixtures.json", ["verification"], [], False, False, ["s9"]),
-    ("compose.yaml", [], [], False, True, []),
-    (".env.example", [], [], False, True, []),
-    ("Dockerfile", [], [], True, False, INTEGRATION),
-    (".dockerignore", [], [], True, False, INTEGRATION),
-    ("build/tests/*", ["build"], [], False, False, []),
-    ("build/*", ["build"], [], True, False, INTEGRATION),
-    ("pins/*", ["build"], [], True, False, INTEGRATION),
-    ("game/*", [], [], True, False, INTEGRATION),
-    ("container/*", [], [], True, False, INTEGRATION),
+    Rule("verification/lobby-browsers/acceptance.mjs", ("verification",), ("node-check",), False, False, ("s10",), "standard", "verification-scenario",
+         "acceptance judgement helper; runs verification suite, syntax check, and s10"),
+    Rule("verification/lobby-browsers/s[1-9].mjs", (), ("node-check",), False, False, None, "standard", "verification-scenario",
+         "single browser scenario; runs syntax check and that scenario"),
+    Rule("verification/lobby-browsers/s[1-9][0-9].mjs", (), ("node-check",), False, False, None, "standard", "verification-scenario",
+         "single browser scenario; runs syntax check and that scenario"),
+    Rule("verification/lobby-browsers/s9-fixtures.json", ("verification",), (), False, False, ("s9",), "standard", "verification-fixtures",
+         "s9 scripted fixture input; runs verification suite and scripted s9 scenario"),
+    Rule("compose.yaml", (), (), False, True, (), "standard", "compose-config",
+         "Compose deployment configuration; runs compose config check"),
+    Rule(".env.example", (), (), False, True, (), "standard", "compose-config",
+         "example environment configuration; runs compose config check"),
+    Rule("Dockerfile", ALL_UNITS, (), True, False, tuple(INTEGRATION), "high", "build-policy",
+         "container build policy; retains all unit suites, image build, and full integration"),
+    Rule(".dockerignore", ALL_UNITS, (), True, False, tuple(INTEGRATION), "high", "build-policy",
+         "build context allowlist policy; retains all unit suites, image build, and full integration"),
+    Rule(".github/workflows/*", ALL_UNITS, ALL_STATIC, True, True, tuple(INTEGRATION), "high", "ci-policy",
+         "CI/release workflow policy; retains full conservative coverage"),
+    Rule("build/tests/*", ("build",), (), False, False, (), "low", "unit-tests",
+         "build unit tests only"),
+    Rule("build/*", ("build",), (), True, False, tuple(INTEGRATION), "high", "build-engine",
+         "build and repack tooling; retains build unit suite, image build, and full integration"),
+    Rule("pins/*", ("build",), (), True, False, tuple(INTEGRATION), "high", "build-engine",
+         "pinned upstream artifacts; retains build unit suite, image build, and full integration"),
+    Rule("game/*", (), (), True, False, tuple(INTEGRATION), "high", "engine",
+         "game engine or server patch; retains image build and full integration"),
+    Rule("container/*", (), (), True, False, tuple(INTEGRATION), "high", "runtime-container",
+         "container entrypoint or control binary; retains image build and full integration"),
 ]
 DOCS = ["*.md", "docs/*", "assets/*", ".gitignore"]
 
 
-def select(paths: Iterable[str]) -> dict:
-    unit, static, integration, unknown = set(), set(), set(), []
-    image = compose = False
-    paths = sorted(set(paths))
-    for path in paths:
-        rule = next((r for r in RULES if fnmatch.fnmatchcase(path, r[0])), None)
-        if rule is None:
-            if any(fnmatch.fnmatchcase(path, d) for d in DOCS):
-                continue
-            unknown.append(path)
+def _normalize_path(raw: str) -> str | None:
+    if not raw or not raw.strip() or "\x00" in raw or raw.startswith("/") or "\\" in raw:
+        return None
+    parts = [p for p in raw.split("/") if p not in ("", ".")]
+    if not parts or any(p == ".." for p in parts):
+        return None
+    return "/".join(parts)
+
+
+def parse_git_name_status(raw: bytes | str) -> list[Change]:
+    """Parse `git diff --name-status -z -M` (preferred) or newline/tab-delimited name-status output.
+
+    Renames and copies keep BOTH old and new paths so neither side can hide a sensitive change.
+    Malformed or truncated entries raise ValueError instead of silently falling back to low risk.
+    """
+    if isinstance(raw, bytes):
+        text = raw.decode("utf-8", errors="surrogateescape")
+        nul_mode = True
+    else:
+        text = raw
+        nul_mode = "\x00" in text
+
+    changes: list[Change] = []
+    if nul_mode:
+        if not text:
+            return []
+        if not text.endswith("\x00"):
+            raise ValueError("truncated NUL-delimited git name-status output: missing trailing NUL")
+        tokens = text.split("\x00")[:-1]
+        i = 0
+        while i < len(tokens):
+            code = tokens[i]
+            i += 1
+            if not code:
+                raise ValueError("empty status token in git name-status output")
+            kind = code[0]
+            if kind in ("R", "C") and re.fullmatch(r"[RC][0-9]{0,3}", code):
+                if i + 1 >= len(tokens):
+                    raise ValueError(f"incomplete rename/copy entry for status {code!r}")
+                old_path, new_path = tokens[i], tokens[i + 1]
+                i += 2
+                changes.append(Change(path=new_path, status=kind, old_path=old_path))
+            elif code in SINGLE_PATH_STATUSES:
+                if i >= len(tokens):
+                    raise ValueError(f"missing path for status {code!r}")
+                path = tokens[i]
+                i += 1
+                changes.append(Change(path=path, status=code))
+            else:
+                raise ValueError(f"unsupported git status token: {code!r}")
+        return changes
+
+    for line in text.splitlines():
+        if not line.strip():
             continue
-        _, u, s, i, c, checks = rule
-        unit.update(u); static.update(s); image |= i; compose |= c
-        integration.update(checks if checks is not None else [Path(path).stem])
-    if unknown:
-        unit.update(UNIT_COMMANDS); static.update(["node-check", "py-compile"])
-        image = compose = True
-        integration.update(INTEGRATION)
-    lanes_needed = bool(unit or static or image or compose or integration)
-    return {"paths": paths, "docs_only": bool(paths) and not lanes_needed and not unknown,
-            "unit": sorted(unit), "static": sorted(static), "image": image, "compose": compose,
-            "integration": [c for c in INTEGRATION if c in integration], "unknown": unknown}
+        parts = line.split("\t")
+        code = parts[0]
+        kind = code[:1]
+        if kind in ("R", "C") and re.fullmatch(r"[RC][0-9]{0,3}", code):
+            if len(parts) != 3:
+                raise ValueError(f"incomplete rename/copy line: {line!r}")
+            changes.append(Change(path=parts[2], status=kind, old_path=parts[1]))
+        elif code in SINGLE_PATH_STATUSES:
+            if len(parts) != 2:
+                raise ValueError(f"invalid status line: {line!r}")
+            changes.append(Change(path=parts[1], status=code))
+        else:
+            raise ValueError(f"unsupported git status token: {code!r}")
+    return changes
+
+
+def git_diff_changes(rev: str, root: Path = ROOT) -> list[Change]:
+    """Read changed paths and statuses from `git diff --name-status -z -M <rev> --`."""
+    if not rev or rev.startswith("-"):
+        raise ValueError(f"invalid git diff revision: {rev!r}")
+    proc = subprocess.run(["git", "-C", str(root), "diff", "--name-status", "-z", "-M", rev, "--"],
+                          check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    return parse_git_name_status(proc.stdout)
+
+
+def _apply_full_conservative(unit: set[str], static: set[str], integration: set[str]) -> tuple[bool, bool]:
+    unit.update(ALL_UNITS)
+    static.update(ALL_STATIC)
+    integration.update(INTEGRATION)
+    return True, True
+
+
+def select_changes(changes: Iterable[Change]) -> dict:
+    unit: set[str] = set()
+    static: set[str] = set()
+    integration: set[str] = set()
+    unknown: list[str] = []
+    decisions: list[dict] = []
+    seen_paths: set[str] = set()
+    image = compose = False
+    max_risk = "low"
+
+    def bump_risk(level: str) -> None:
+        nonlocal max_risk
+        if RISK_ORDER[level] > RISK_ORDER[max_risk]:
+            max_risk = level
+
+    expanded: list[tuple[str, str, str | None]] = []
+    for change in changes:
+        if change.status in ("R", "C"):
+            if change.old_path is None:
+                expanded.append((change.path, "X", "missing-old"))
+            else:
+                expanded.append((change.old_path, change.status, "old"))
+                expanded.append((change.path, change.status, "new"))
+        else:
+            expanded.append((change.path, change.status, None))
+
+    expanded.sort(key=lambda item: (item[0], item[1], item[2] or ""))
+
+    for raw_path, status, side in expanded:
+        norm = _normalize_path(raw_path)
+        display_path = norm if norm is not None else raw_path
+        seen_paths.add(display_path)
+
+        if status not in KNOWN_SAFE_STATUSES:
+            bump_risk("high")
+            i, c = _apply_full_conservative(unit, static, integration)
+            image |= i
+            compose |= c
+            entry = {"path": display_path, "status": status, "risk": "high",
+                     "category": "ambiguous-status", "rule": None,
+                     "reason": f"ambiguous git status {status!r}; retaining full conservative coverage"}
+            if side:
+                entry["side"] = side
+            decisions.append(entry)
+            continue
+
+        if norm is None:
+            bump_risk("high")
+            unknown.append(raw_path)
+            i, c = _apply_full_conservative(unit, static, integration)
+            image |= i
+            compose |= c
+            entry = {"path": raw_path, "status": status, "risk": "high",
+                     "category": "ambiguous-path", "rule": None,
+                     "reason": "ambiguous or unsafe path; retaining full conservative coverage"}
+            if side:
+                entry["side"] = side
+            decisions.append(entry)
+            continue
+
+        rule = next((r for r in RULES if fnmatch.fnmatchcase(norm, r.pattern)), None)
+        if rule is None:
+            if any(fnmatch.fnmatchcase(norm, d) for d in DOCS):
+                entry = {"path": norm, "status": status, "risk": "low", "category": "docs",
+                         "rule": "DOCS", "reason": "documentation or repo metadata only"}
+                if side:
+                    entry["side"] = side
+                decisions.append(entry)
+                continue
+            bump_risk("high")
+            unknown.append(norm)
+            i, c = _apply_full_conservative(unit, static, integration)
+            image |= i
+            compose |= c
+            entry = {"path": norm, "status": status, "risk": "high", "category": "unknown",
+                     "rule": None, "reason": "unrecognized path; retaining full conservative coverage"}
+            if side:
+                entry["side"] = side
+            decisions.append(entry)
+            continue
+
+        bump_risk(rule.risk)
+        unit.update(rule.unit)
+        static.update(rule.static)
+        image |= rule.image
+        compose |= rule.compose
+        checks = rule.integration if rule.integration is not None else (Path(norm).stem,)
+        integration.update(checks)
+        if status == "D" and rule.integration is None:
+            unit.add("verification")
+        entry = {"path": norm, "status": status, "risk": rule.risk, "category": rule.category,
+                 "rule": rule.pattern, "reason": rule.reason}
+        if side:
+            entry["side"] = side
+        decisions.append(entry)
+
+    paths = sorted(seen_paths)
+    ordered_integration = [c for c in INTEGRATION if c in integration]
+    lanes_needed = bool(unit or static or image or compose or ordered_integration)
+    docs_only = bool(paths) and not lanes_needed and not unknown and all(d["category"] == "docs" for d in decisions)
+
+    if not decisions:
+        reasons = ["no changed paths"]
+    else:
+        reasons = list(dict.fromkeys(f"{d['path']} ({d['risk']}/{d['category']}): {d['reason']}" for d in decisions))
+        risks_seen = {d["risk"] for d in decisions}
+        if len(risks_seen) > 1:
+            reasons.append(f"mixed-risk change ({', '.join(sorted(risks_seen, key=RISK_ORDER.__getitem__))}); "
+                           f"escalated to {max_risk} risk with union of required checks")
+
+    scripted_fixtures = {step: SCRIPTED[step] for step in ordered_integration if step in SCRIPTED}
+    manual_checks = ["verification/lobby-browsers/layout.mjs"] if any(p.startswith("launcher/") for p in paths) else []
+    dependencies = {
+        "integration_order": [s["step"] for s in plan(ordered_integration)] if ordered_integration else [],
+        "scripted_fixtures": scripted_fixtures,
+        "separate_runs": list(scripted_fixtures),
+        "manual_checks": manual_checks,
+        "requires_image_for_integration": bool(image and ordered_integration),
+    }
+
+    return {
+        "paths": paths,
+        "risk": max_risk,
+        "docs_only": docs_only,
+        "unit": sorted(unit),
+        "static": sorted(static),
+        "image": image,
+        "compose": compose,
+        "integration": ordered_integration,
+        "unknown": sorted(set(unknown)),
+        "reasons": reasons,
+        "decisions": decisions,
+        "dependencies": dependencies,
+    }
+
+
+def select(paths: Iterable[str]) -> dict:
+    return select_changes([Change(path=p, status="M") for p in paths])
 
 
 # ---- change detection ---------------------------------------------------------------
@@ -272,10 +558,23 @@ def summarize(records: list[dict]) -> dict:
 
 
 # ---- command line ------------------------------------------------------------------
-def _paths_from(args) -> list[str]:
+def _changes_from(args) -> list[Change]:
     if args.paths:
-        return args.paths
-    return changed_paths(read_baseline(args.baseline), current_listing(ROOT, source_files()))
+        return [Change(path=p, status="M") for p in args.paths]
+    if args.git_diff:
+        return git_diff_changes(args.git_diff, root=ROOT)
+    baseline = read_baseline(args.baseline)
+    current = current_listing(ROOT, source_files())
+    out = []
+    for path in changed_paths(baseline, current):
+        if path in baseline and path not in current:
+            status = "D"
+        elif path not in baseline and path in current:
+            status = "A"
+        else:
+            status = "M"
+        out.append(Change(path=path, status=status))
+    return out
 
 
 def _write(records: list[dict], path: str | None) -> None:
@@ -326,6 +625,7 @@ def main(argv: list[str] | None = None) -> int:
         src = p.add_mutually_exclusive_group(required=True)
         src.add_argument("--baseline", type=Path)
         src.add_argument("--paths", nargs="+")
+        src.add_argument("--git-diff", help="git diff revision or range (e.g. origin/main or origin/main..HEAD)")
         p.add_argument("--summary")
     p = sub.add_parser("plan"); p.add_argument("--steps", nargs="+", required=True)
     p = sub.add_parser("integration")
@@ -342,29 +642,41 @@ def main(argv: list[str] | None = None) -> int:
     args = ap.parse_args(argv)
 
     if args.cmd == "select":
-        print(json.dumps(select(_paths_from(args)), indent=1))
+        try:
+            sel = select_changes(_changes_from(args))
+        except (ValueError, subprocess.CalledProcessError) as error:
+            print(f"lanes: {error}", file=sys.stderr)
+            return 2
+        print(json.dumps(sel, indent=1))
         return 0
     if args.cmd == "plan":
         print(json.dumps(plan(args.steps), indent=1))
         return 0
     if args.cmd == "fast":
-        sel = select(_paths_from(args))
+        try:
+            sel = select_changes(_changes_from(args))
+        except (ValueError, subprocess.CalledProcessError) as error:
+            print(f"lanes: {error}", file=sys.stderr)
+            return 2
         records = []
         for suite in sel["unit"]:
             records.append(measure(f"unit:{suite}", UNIT_COMMANDS[suite]))
         if "py-compile" in sel["static"]:
             records.append(measure("static:py-compile", ["python3", "-B", "-c",
                                    "import ast,sys\nfor f in sys.argv[1:]: ast.parse(open(f).read(), f)",
-                                   "verification/check_gateway.py", "verification/check_owner.py",
-                                   "verification/candidate.py", "verification/artifact_export.py",
-                                   "verification/artifact_receive.py"]))
+                                   "verification/lanes.py", "verification/check_gateway.py",
+                                   "verification/check_owner.py", "verification/candidate.py",
+                                   "verification/artifact_export.py", "verification/artifact_receive.py"]))
         if "node-check" in sel["static"]:
             for f in sorted((ROOT / "verification/lobby-browsers").glob("*.mjs")):
                 records.append(measure(f"static:node-check:{f.name}", ["node", "--check", str(f.relative_to(ROOT))]))
         _write(records, args.summary)
+        failed = any(r["exit"] for r in records)
+        complete = not failed and not (sel["image"] or sel["compose"] or sel["integration"])
         print(json.dumps({"selection": sel, "fast": [{k: r[k] for k in ("step", "exit", "elapsed_s")} for r in records],
-                          "still_required": {k: sel[k] for k in ("image", "compose", "integration")}}, indent=1))
-        return 1 if any(r["exit"] for r in records) else 0
+                          "still_required": {k: sel[k] for k in ("image", "compose", "integration")},
+                          "complete": complete}, indent=1))
+        return 1 if failed else 0
     if args.cmd == "integration" and args.candidate:
         argv = [sys.executable, "-B", "verification/candidate.py", "--steps", *args.steps,
                 "--budget-timeout", str(args.budget_timeout)]
