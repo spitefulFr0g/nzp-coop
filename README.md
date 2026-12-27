@@ -18,6 +18,23 @@ QuakeC compiler used at build time are x86_64 builds; the build stops on any oth
 architecture. ARM hosts (including Apple Silicon without emulation) are not supported
 and have not been tried.
 
+## Screenshots
+
+Captured from a local test server. The players and match results are example data.
+
+| Lobby | Map vote and last match |
+| --- | --- |
+| ![Lobby with three example players, one marked ready, and Nacht der Untoten as the next map](docs/screenshots/lobby.jpg) | ![Lobby during a map vote between two maps, with example results from the last match](docs/screenshots/map-vote.jpg) |
+| Players gather, mark themselves ready, and the host can set the next map. Example data. | Once everyone is ready, the squad votes on the next map. Example data. |
+
+| In the game | Owner panel |
+| --- | --- |
+| ![A match running in the browser, with the example player Rook standing ahead](docs/screenshots/match.jpg) | ![Owner panel with game controls, the player limit, a hidden player password and the chosen map](docs/screenshots/owner-panel.png) |
+| The match runs in the browser page. Example data. | The owner starts and stops the game, sets the player limit and picks the map. Example data. |
+
+Game and map artwork in these images belongs to the NZ:P Team and the map authors and is not
+covered by this repository's MIT License; see [`NOTICE.md`](NOTICE.md).
+
 ## Quick start (Docker Compose)
 
 **From a published release**, download its `compose.yaml` into a new directory.
