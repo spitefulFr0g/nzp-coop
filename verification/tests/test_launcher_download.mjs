@@ -191,6 +191,13 @@ function page(listing, { viewFn = null, indexedDB = undefined, deferFetches = fa
   return {
     win, requested, reports, elements, deferred, timers,
     async settle(n = 50) { for (let i = 0; i < n; i += 1) await new Promise((resolve) => setImmediate(resolve)); },
+    async waitFor(pred, timeoutMs = 2000) {
+      const deadline = Date.now() + timeoutMs;
+      while (!pred()) {
+        if (Date.now() >= deadline) throw new Error('timed out waiting for condition');
+        await new Promise((resolve) => setTimeout(resolve, 5));
+      }
+    },
     triggerPoll() { const last = timers.at(-1); if (last) last.fn(); },
   };
 }
@@ -229,6 +236,7 @@ test('stock map start mounts only base files; community map downloads and mounts
     viewFn: (body) => makeView({ ...state, go: body.report?.files === 'done' }),
   });
   await pStock.settle();
+  await pStock.waitFor(() => pStock.win.Module);
   assert.deepEqual(Object.keys(pStock.win.Module.files).sort(), ['default.fmf', 'nzp/game.pk3', 'nzp/progs.pk3']);
   assert.equal(pStock.requested.some((u) => u.includes('map-')), false);
 
@@ -245,6 +253,7 @@ test('stock map start mounts only base files; community map downloads and mounts
   state = { map: 'TR2_Manor', selection: null, vote: null, go: true };
   pComm.triggerPoll();
   await pComm.settle();
+  await pComm.waitFor(() => pComm.win.Module);
   assert.deepEqual(Object.keys(pComm.win.Module.files).sort(), [
     'default.fmf',
     'nzp/game.pk3',

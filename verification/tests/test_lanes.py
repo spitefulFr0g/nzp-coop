@@ -95,9 +95,12 @@ class SelectionTests(unittest.TestCase):
 
     def test_checker_scripts_and_lane_runner(self):
         sel = lanes.select(["verification/check_owner.py"])
-        self.assertEqual((sel["static"], sel["integration"]), (["py-compile"], ["owner"]))
+        self.assertEqual((sel["risk"], sel["static"], sel["integration"]), ("standard", ["py-compile"], ["owner"]))
         sel = lanes.select(["verification/lanes.py", "verification/tests/test_lanes.py"])
-        self.assertEqual((sel["unit"], sel["integration"], sel["image"]), (["verification"], [], False))
+        self.assertEqual(sel["risk"], "high")
+        self.assertEqual(sel["unit"], ["build", "supervisor", "verification", "web"])
+        self.assertEqual(sel["static"], ["node-check", "py-compile"])
+        self.assertEqual((sel["integration"], sel["image"]), ([], False))
 
     def test_build_inputs_and_compose(self):
         for path in ("Dockerfile", ".dockerignore", "pins/artifacts.json", "build/fetch_artifacts.py",
@@ -201,6 +204,215 @@ class SelectionTests(unittest.TestCase):
             listing.write_text(f"{'b' * 64}  b.py\n")
             self.assertEqual(lanes.read_baseline(manifest), {"a.md": "a" * 64})
             self.assertEqual(lanes.read_baseline(listing), {"b.py": "b" * 64})
+
+
+class RiskClassificationTests(unittest.TestCase):
+    def test_docs_and_test_only_changes_are_low_risk_and_avoid_multiplayer(self):
+        docs = lanes.select(["README.md", "docs/verification.md"])
+        self.assertEqual(docs["risk"], "low")
+        self.assertTrue(docs["docs_only"])
+        self.assertTrue(docs["reasons"])
+        self.assertEqual(len(docs["decisions"]), 2)
+        self.assertEqual(docs["dependencies"]["integration_order"], [])
+
+        tests_only = lanes.select(["web/tests/test_lobby.py"])
+        self.assertEqual(tests_only["risk"], "low")
+        self.assertFalse(tests_only["docs_only"])
+        self.assertEqual(tests_only["unit"], ["web"])
+        self.assertEqual(tests_only["integration"], [])
+        self.assertFalse(tests_only["image"])
+
+    def test_small_presentation_and_fixture_edits_are_standard_risk_and_avoid_full_multiplayer(self):
+        css = lanes.select(["launcher/style.css"])
+        self.assertEqual(css["risk"], "standard")
+        self.assertEqual(css["unit"], ["web"])
+        self.assertTrue(css["image"])
+        self.assertEqual(css["integration"], ["gateway", "s5", "screenshots"])
+        self.assertIn("verification/lobby-browsers/layout.mjs", css["dependencies"]["manual_checks"])
+        self.assertEqual(css["dependencies"]["integration_order"],
+                         ["ensure-running", "gateway", "s5", "screenshots"])
+
+        art = lanes.select(["launcher/dispatch-yard.png"])
+        self.assertEqual(art["risk"], "standard")
+        self.assertEqual(art["integration"], ["gateway", "s5", "screenshots"])
+
+        fixtures = lanes.select(["web/fixtures.py"])
+        self.assertEqual(fixtures["risk"], "standard")
+        self.assertEqual(fixtures["unit"], ["supervisor", "web"])
+        self.assertTrue(fixtures["image"])
+        self.assertEqual(fixtures["integration"], ["s9"])
+        self.assertEqual(fixtures["dependencies"]["scripted_fixtures"],
+                         {"s9": "verification/lobby-browsers/s9-fixtures.json"})
+        self.assertEqual(fixtures["dependencies"]["separate_runs"], ["s9"])
+
+    def test_auth_network_engine_and_policy_changes_stay_high_risk_and_conservative(self):
+        for path in ("web/auth.py", "web/control.py", "web/lobby.py", "nzp_supervisor/game.py",
+                     "nzp_supervisor/credentials.py", "game/game-over.patch", "container/bin/nzp-ctl",
+                     "Dockerfile", ".dockerignore", ".github/workflows/release.yml"):
+            sel = lanes.select([path])
+            self.assertEqual(sel["risk"], "high", path)
+            self.assertTrue(sel["image"], path)
+            self.assertEqual(sel["integration"], ALL_INTEGRATION, path)
+
+        launcher_js = lanes.select(["launcher/launcher.js"])
+        self.assertEqual(launcher_js["risk"], "high")
+        self.assertEqual(launcher_js["integration"], ["gateway", *ALL_BROWSER])
+
+        launcher_html = lanes.select(["launcher/index.html"])
+        self.assertEqual(launcher_html["risk"], "high")
+        self.assertEqual(launcher_html["integration"], ["gateway", *ALL_BROWSER])
+
+        workflow = lanes.select([".github/workflows/release.yml"])
+        self.assertEqual(workflow["unknown"], [])
+        self.assertTrue(workflow["compose"])
+        self.assertEqual(workflow["unit"], ["build", "supervisor", "verification", "web"])
+        self.assertEqual(workflow["static"], ["node-check", "py-compile"])
+
+    def test_mixed_risk_changes_escalate_to_highest_risk_and_union_lanes(self):
+        mixed = lanes.select(["README.md", "launcher/style.css", "web/auth.py"])
+        self.assertEqual(mixed["risk"], "high")
+        self.assertFalse(mixed["docs_only"])
+        self.assertEqual(mixed["unit"], ["supervisor", "web"])
+        self.assertTrue(mixed["image"])
+        self.assertEqual(mixed["integration"], ALL_INTEGRATION)
+
+        standard_mix = lanes.select(["web/admin.py", "web/fixtures.py"])
+        self.assertEqual(standard_mix["risk"], "standard")
+        self.assertEqual(standard_mix["integration"], ["owner", "s9", "screenshots"])
+        self.assertEqual(standard_mix["dependencies"]["separate_runs"], ["s9"])
+        self.assertEqual(standard_mix["dependencies"]["integration_order"],
+                         ["ensure-running", "s9", "screenshots", "owner"])
+
+        unknown_mix = lanes.select(["README.md", "new-area/thing.dat"])
+        self.assertEqual(unknown_mix["risk"], "high")
+        self.assertEqual(unknown_mix["unknown"], ["new-area/thing.dat"])
+        self.assertEqual(unknown_mix["integration"], ALL_INTEGRATION)
+        self.assertTrue(unknown_mix["compose"])
+
+    def test_ambiguous_or_traversal_paths_fail_conservatively_to_high_risk(self):
+        for bad in ("docs/../web/auth.py", "/etc/passwd", "../outside.md", ""):
+            sel = lanes.select([bad])
+            self.assertEqual(sel["risk"], "high", repr(bad))
+            self.assertIn(bad, sel["unknown"], repr(bad))
+            self.assertEqual(sel["unit"], ["build", "supervisor", "verification", "web"], repr(bad))
+            self.assertTrue(sel["image"] and sel["compose"], repr(bad))
+            self.assertEqual(sel["integration"], ALL_INTEGRATION, repr(bad))
+
+    def test_empty_selection_is_low_risk_with_no_lanes(self):
+        sel = lanes.select([])
+        self.assertEqual(sel["risk"], "low")
+        self.assertFalse(sel["docs_only"])
+        self.assertEqual((sel["unit"], sel["static"], sel["image"], sel["compose"], sel["integration"]),
+                         ([], [], False, False, []))
+
+
+class GitChangeParsingTests(unittest.TestCase):
+    def test_parses_nul_delimited_add_modify_delete_and_both_sides_of_rename(self):
+        raw = (b"M\x00launcher/style.css\x00"
+               b"D\x00web/auth.py\x00"
+               b"R100\x00docs/old.md\x00docs/new.md\x00"
+               b"C090\x00web/fixtures.py\x00web/fixtures_copy.py\x00")
+        changes = lanes.parse_git_name_status(raw)
+        self.assertEqual([(c.status, c.path, c.old_path) for c in changes], [
+            ("M", "launcher/style.css", None),
+            ("D", "web/auth.py", None),
+            ("R", "docs/new.md", "docs/old.md"),
+            ("C", "web/fixtures_copy.py", "web/fixtures.py"),
+        ])
+
+    def test_rename_from_high_risk_to_docs_retains_high_risk_via_old_path(self):
+        changes = lanes.parse_git_name_status(b"R100\x00web/auth.py\x00docs/archived-auth.md\x00")
+        sel = lanes.select_changes(changes)
+        self.assertEqual(sel["risk"], "high")
+        self.assertFalse(sel["docs_only"])
+        self.assertEqual(sel["paths"], ["docs/archived-auth.md", "web/auth.py"])
+        self.assertEqual(sel["integration"], ALL_INTEGRATION)
+        self.assertTrue(sel["image"])
+
+    def test_rename_from_docs_to_high_risk_retains_high_risk_via_new_path(self):
+        changes = lanes.parse_git_name_status(b"R085\x00docs/notes.md\x00web/auth.py\x00")
+        sel = lanes.select_changes(changes)
+        self.assertEqual(sel["risk"], "high")
+        self.assertEqual(sel["integration"], ALL_INTEGRATION)
+
+    def test_rename_between_docs_stays_low_risk_docs_only(self):
+        changes = lanes.parse_git_name_status(b"R100\x00docs/a.md\x00docs/b.md\x00")
+        sel = lanes.select_changes(changes)
+        self.assertEqual(sel["risk"], "low")
+        self.assertTrue(sel["docs_only"])
+        self.assertEqual(sel["integration"], [])
+
+    def test_deletion_of_sensitive_or_policy_file_retains_conservative_coverage(self):
+        auth_del = lanes.select_changes(lanes.parse_git_name_status(b"D\x00web/auth.py\x00"))
+        self.assertEqual(auth_del["risk"], "high")
+        self.assertEqual(auth_del["integration"], ALL_INTEGRATION)
+
+        policy_del = lanes.select_changes(lanes.parse_git_name_status(b"D\x00verification/lanes.py\x00"))
+        self.assertEqual(policy_del["risk"], "high")
+        self.assertEqual(policy_del["unit"], ["build", "supervisor", "verification", "web"])
+        self.assertEqual(policy_del["static"], ["node-check", "py-compile"])
+
+    def test_typechange_or_unmerged_status_escalates_conservatively_to_high_risk(self):
+        for raw in (b"T\x00README.md\x00", b"U\x00docs/verification.md\x00"):
+            sel = lanes.select_changes(lanes.parse_git_name_status(raw))
+            self.assertEqual(sel["risk"], "high", raw)
+            self.assertFalse(sel["docs_only"], raw)
+            self.assertEqual(sel["unit"], ["build", "supervisor", "verification", "web"], raw)
+            self.assertTrue(sel["image"] and sel["compose"], raw)
+            self.assertEqual(sel["integration"], ALL_INTEGRATION, raw)
+
+    def test_malformed_git_name_status_raises_value_error(self):
+        for bad in (b"R100\x00only-one-path\x00", b"M\x00", b"???\x00README.md\x00",
+                    b"M\x00docs/a.md", b"R100\x00docs/a.md\x00docs/b.md"):
+            with self.assertRaises(ValueError):
+                lanes.parse_git_name_status(bad)
+
+    def test_unknown_status_missing_rename_source_and_flag_like_rev_are_handled_safely(self):
+        missing_old = lanes.select_changes([lanes.Change(path="docs/new.md", status="R", old_path=None)])
+        self.assertEqual(missing_old["risk"], "high")
+        self.assertEqual(missing_old["integration"], ALL_INTEGRATION)
+
+        unknown_status = lanes.select_changes([lanes.Change(path="README.md", status="Z")])
+        self.assertEqual(unknown_status["risk"], "high")
+        self.assertEqual(unknown_status["integration"], ALL_INTEGRATION)
+
+        with self.assertRaises(ValueError):
+            lanes.git_diff_changes("--output=/tmp/bad")
+
+    def test_cli_select_supports_git_diff_in_a_real_git_repo(self):
+        with tempfile.TemporaryDirectory() as temp:
+            repo = Path(temp)
+            git = lambda *a: subprocess.run(["git", "-C", str(repo), *a], check=True,
+                                            stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            git("init", "-q")
+            git("config", "user.email", "test@example.com")
+            git("config", "user.name", "Test")
+            (repo / "web").mkdir()
+            (repo / "docs").mkdir()
+            (repo / "web" / "auth.py").write_text("x = 1\n")
+            git("add", ".")
+            git("commit", "-q", "-m", "base")
+            git("mv", "web/auth.py", "docs/moved.md")
+            git("commit", "-q", "-m", "rename")
+
+            raw = lanes.git_diff_changes("HEAD~1..HEAD", root=repo)
+            sel = lanes.select_changes(raw)
+            self.assertEqual(sel["risk"], "high")
+            self.assertEqual(sel["paths"], ["docs/moved.md", "web/auth.py"])
+            self.assertEqual(sel["integration"], ALL_INTEGRATION)
+
+    def test_fast_cli_reports_incomplete_when_heavier_lanes_remain_and_propagates_failure(self):
+        with mock.patch.object(lanes, "measure", return_value={"kind": "measured", "step": "unit:web",
+                                                               "command": ["false"], "exit": 1,
+                                                               "elapsed_s": 0.1, "attempt": 1}), \
+             mock.patch("sys.stdout") as fake_out:
+            code = lanes.main(["fast", "--paths", "launcher/style.css"])
+        self.assertEqual(code, 1)
+        printed = "".join(call.args[0] for call in fake_out.write.call_args_list)
+        payload = json.loads(printed)
+        self.assertFalse(payload["complete"])
+        self.assertEqual(payload["selection"]["risk"], "standard")
+        self.assertEqual(payload["still_required"]["integration"], ["gateway", "s5", "screenshots"])
 
 
 class StartBudgetTests(unittest.TestCase):
