@@ -126,18 +126,20 @@ function makeIndexedDB(initialEntries = {}, { failOpen = false } = {}) {
   return { indexedDB, entries: stores.get('files') };
 }
 
-function page(listing, { viewFn = null, indexedDB = undefined, deferFetches = false, releaseId = RELEASE } = {}) {
+function page(listing, { viewFn = null, indexedDB = undefined, deferFetches = false, releaseId = RELEASE, respond = null } = {}) {
   const root = `/releases/${releaseId}/`;
   const requested = [];
   const reports = [];
   const deferred = new Map();
   const timers = [];
+  let now = 0;
   const session = new Map([['nzp-lobby', JSON.stringify({ token: 'synthetic-token', name: 'Alice' })]]);
   const area = (map) => ({ getItem: (k) => (map.has(k) ? map.get(k) : null), setItem: (k, v) => map.set(k, String(v)), removeItem: (k) => map.delete(k) });
   const elements = {};
   const document = new Proxy(stub(), {
     get(target, key) {
       if (key === 'getElementById') return (id) => (elements[id] ||= stub());
+      if (key === 'createTextNode') return (text) => String(text);
       return target[key];
     },
   });
@@ -152,6 +154,7 @@ function page(listing, { viewFn = null, indexedDB = undefined, deferFetches = fa
     document,
     window: win,
     indexedDB,
+    performance: { now: () => now },
     location: { protocol: 'http:', host: '192.168.1.20:8080', reload() {} },
     AbortSignal: { timeout: () => undefined },
     setTimeout: (fn, ms) => { timers.push({ fn, ms }); return timers.length; },
@@ -173,6 +176,8 @@ function page(listing, { viewFn = null, indexedDB = undefined, deferFetches = fa
         if (listing === null) return { status: 404, ok: false, headers: new Map(), json: async () => null };
         return { status: 200, ok: true, headers: new Map([['content-type', 'application/json']]), json: async () => listing };
       }
+      const answer = respond && respond(url);
+      if (answer) return answer;
       const makeResp = () => {
         const file = (listing?.files || []).find((f) => `${root}${f.path}` === url);
         if (file) return binary(file.bytes);
@@ -198,6 +203,7 @@ function page(listing, { viewFn = null, indexedDB = undefined, deferFetches = fa
         await new Promise((resolve) => setTimeout(resolve, 5));
       }
     },
+    advance(ms) { now += ms; },
     triggerPoll() { const last = timers.at(-1); if (last) last.fn(); },
   };
 }
@@ -342,4 +348,122 @@ test('a release without a file listing fails the download with a reason', async 
   await p.settle();
   assert.deepEqual(p.requested.filter((u) => !/ftewebgl/.test(u)), [`${ROOT}client.json`]);
   assert.equal(p.reports.at(-1).files, 'failed');
+});
+
+// ----- the community map of the next Match -----
+const TOWN = `${ROOT}nzp/map-town.pk3`;
+const MANOR = `${ROOT}nzp/map-tr2_manor.pk3`;
+const notFound = { status: 404, ok: false, headers: new Map(), arrayBuffer: async () => new ArrayBuffer(0) };
+const chosen = (map, title) => ({ map, title, state: 'ready' });
+const count = (p, url) => p.requested.filter((u) => u === url).length;
+const poll = async (p) => { p.triggerPoll(); await p.settle(); };
+
+test('a failed download of the chosen map is reported, explained and retried with growing pauses until it succeeds', async () => {
+  let townWorks = false;
+  let network = true;
+  const p = page(LISTING, {
+    viewFn: () => makeView({ selection: chosen('town', 'Town') }),
+    respond: (url) => {
+      if (url !== TOWN || townWorks) return null;
+      if (!network) throw new TypeError('Failed to fetch');
+      return notFound;
+    },
+  });
+  const messages = [];
+  p.elements['launch-message'].replaceChildren = (...nodes) => messages.push(nodes.join(''));
+  await p.settle();
+  await poll(p);
+  assert.equal(p.reports.at(-1).files, 'failed', 'a player without the map must not count as downloaded');
+  assert.equal(p.elements['launch-title'].textContent, 'Map download failed');
+  assert.match(messages.at(-1), /Download failed for the map Town: .*HTTP 404/);
+  assert.equal(count(p, TOWN), 1);
+  for (let i = 0; i < 5; i += 1) await poll(p);
+  assert.equal(count(p, TOWN), 1, 'polls must not retry at once');
+
+  p.advance(5000);
+  network = false;
+  await poll(p);
+  assert.equal(count(p, TOWN), 2);
+  await poll(p);
+  assert.equal(p.reports.at(-1).files, 'failed');
+  assert.match(messages.at(-1), /Failed to fetch/);
+  p.advance(5000);
+  await poll(p);
+  assert.equal(count(p, TOWN), 2, 'the second pause is longer');
+  p.advance(5000);
+  townWorks = true;
+  await poll(p);
+  assert.equal(count(p, TOWN), 3);
+  assert.equal(p.reports.at(-1).files, 'done', 'success is reported without waiting for another poll');
+  assert.notEqual(p.elements['launch-title'].textContent, 'Map download failed');
+  p.advance(600000);
+  await poll(p);
+  assert.equal(count(p, TOWN), 3);
+});
+
+test('only the chosen map counts: changing it drops an old failure, and a late result of the old map changes nothing', async () => {
+  let selection = chosen('town', 'Town');
+  let failTown;
+  const p = page(LISTING, {
+    viewFn: () => makeView({ selection }),
+    respond: (url) => (url === TOWN ? new Promise((resolve) => { failTown = () => resolve(notFound); }) : null),
+  });
+  await p.settle();
+  assert.equal(p.reports.at(-1).files, 'downloading', 'the chosen map is still on its way');
+  selection = chosen('TR2_Manor', 'Croft Manor');
+  await poll(p);
+  assert.equal(count(p, MANOR), 1);
+  assert.equal(p.reports.at(-1).files, 'done');
+  failTown();
+  await p.settle();
+  await poll(p);
+  assert.equal(p.reports.at(-1).files, 'done');
+  // Back to the map whose download failed meanwhile, then to a stock map.
+  selection = chosen('town', 'Town');
+  await poll(p);
+  await poll(p);
+  assert.equal(p.reports.at(-1).files, 'failed');
+  selection = chosen('ndu', 'Nacht der Untoten');
+  await poll(p);
+  await poll(p);
+  assert.equal(p.reports.at(-1).files, 'done');
+});
+
+test('a released player whose map failed does not start the game', async () => {
+  const p = page(LISTING, {
+    viewFn: () => makeView({ map: 'town', go: true }),
+    respond: (url) => (url === TOWN ? notFound : null),
+  });
+  await p.settle();
+  await poll(p);
+  assert.equal(p.win.Module, undefined);
+  assert.equal(p.reports.at(-1).files, 'failed');
+});
+
+test('a player released while their map is still downloading waits for it, and a late failure leaves them in the lobby', async () => {
+  let go = true;
+  let finish;
+  const p = page(LISTING, {
+    viewFn: () => makeView({ map: 'town', go, selection: go ? null : chosen('town', 'Town') }),
+    respond: (url) => (url === TOWN ? new Promise((resolve) => { finish = resolve; }) : null),
+  });
+  await p.settle();
+  await poll(p);
+  assert.equal(p.win.Module, undefined);
+  assert.deepEqual([p.reports.at(-1).state, p.reports.at(-1).files], ['gathering', 'downloading']);
+  finish(notFound);
+  await p.settle();
+  assert.deepEqual([p.reports.at(-1).state, p.reports.at(-1).files], ['gathering', 'failed']);
+  go = false;
+  await poll(p);
+  assert.equal(p.elements['launch-title'].textContent, 'Map download failed');
+
+  const ok = page(LISTING, {
+    viewFn: () => makeView({ map: 'town', go: true }),
+    respond: (url) => (url === TOWN ? new Promise((resolve) => { finish = resolve; }) : null),
+  });
+  await ok.settle();
+  finish(binary(300));
+  await ok.settle();
+  assert.equal(ok.win.Module?.files['nzp/map-town.pk3']?.byteLength, 300, 'the game starts as soon as the map is there');
 });

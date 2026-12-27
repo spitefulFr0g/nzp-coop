@@ -765,6 +765,8 @@ class Lobby:
         if isinstance(progress, int) and not isinstance(progress, bool):
             member.progress = max(0, min(100, progress))
         if member.files == "failed":
+            if member.phase == LINE or (member.phase == CONNECTING and report.get("state") in (GATHERING, "resuming")):
+                self._leave_match(member)  # it can't start the game: don't hold a slot or the line
             member.ready = False
             member.autojoin = False
         if fresh:

@@ -130,7 +130,8 @@ RULES: list[Rule] = [
          "launcher image asset; checks asset serving, layout geometry (s5), and screenshots without full multiplayer suite"),
     Rule("launcher/*.ico", ("web",), (), True, False, ("gateway", "s5", "screenshots"), "standard", "launcher-presentation",
          "launcher icon asset; checks asset serving, layout geometry (s5), and screenshots without full multiplayer suite"),
-    Rule("launcher/*", ("web",), (), True, False, ("gateway", *BROWSER), "high", "launcher-runtime",
+    # Its unit tests are verification/tests/test_launcher_*.mjs.
+    Rule("launcher/*", ("verification", "web"), (), True, False, ("gateway", *BROWSER), "high", "launcher-runtime",
          "launcher script or markup driving WebSocket, engine, and lobby UI; retains gateway and all browser scenarios"),
     Rule("verification/tests/*", ("verification",), (), False, False, (), "low", "unit-tests",
          "verification unit tests only"),

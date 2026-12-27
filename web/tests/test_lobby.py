@@ -629,6 +629,42 @@ class GameOverRules(unittest.TestCase):
         self.assertEqual(alice.phase, "gathering")
         self.assertFalse(self.lobby.match_running() or alice.ready)
 
+    def test_a_queued_page_may_take_15_s_to_load_once_released(self):
+        self.lobby = Lobby(self.clock, max_players=2)
+        self.tick()
+        alice, bob = self.join("Alice"), self.join("Bob")
+        self.say(bob, "ready")
+        self.say(alice, "start")
+        self.say(alice, "start")
+        self.assertEqual((alice.phase, bob.phase), ("connecting", "line"))
+        self.say(bob, state="resuming", files="downloading")      # Bob's page reloads while he is queued
+        self.say(alice, state="playing", connected=True)
+        self.tick(CHAIN_GAP)
+        self.assertEqual(bob.phase, "connecting")
+        for _ in range(15):
+            self.tick(1)
+            self.keep_alive(alice)
+            self.say(bob, state="resuming", files="downloading")
+        self.assertEqual(bob.phase, "connecting")
+        self.say(bob, state="playing", files="done", connected=True)
+        self.assertEqual(bob.phase, "playing")
+
+    def test_failed_files_give_up_a_place_in_the_line_or_an_unstarted_game(self):
+        alice, bob, cara = self.join("Alice"), self.join("Bob"), self.join("Cara")
+        for member in (bob, cara):
+            self.say(member, "ready")
+        self.say(alice, "start")
+        self.say(alice, "start")
+        self.assertEqual((alice.phase, bob.phase, cara.phase), ("connecting", "line", "line"))
+        self.say(bob, state="gathering", files="failed")
+        self.assertEqual((bob.phase, bob.ready, self.lobby.line), ("gathering", False, [cara.token]))
+        self.say(alice, state="resuming", files="failed")
+        self.assertEqual((alice.phase, alice.ready), ("gathering", False))
+        self.tick(CHAIN_GAP)
+        self.assertEqual(cara.phase, "connecting")                # nobody waits for them
+        self.say(cara, state="playing", files="failed", connected=True)
+        self.assertEqual(cara.phase, "playing")                   # a game that runs has its files
+
     def test_late_reattachment_cannot_reopen_an_ended_match(self):
         match = "ab0123456789abcd"
         alice, bob = self.join("Alice"), self.join("Bob")

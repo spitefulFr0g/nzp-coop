@@ -52,7 +52,7 @@ class SelectionTests(unittest.TestCase):
 
     def test_launcher_changes_reach_the_lobby_scenarios(self):
         sel = lanes.select(["launcher/launcher.js"])
-        self.assertEqual(sel["unit"], ["web"])
+        self.assertEqual(sel["unit"], ["verification", "web"])   # test_launcher_*.mjs run in the verification suite
         self.assertTrue(sel["image"])
         self.assertEqual(sel["integration"], ["gateway", *ALL_BROWSER])
 

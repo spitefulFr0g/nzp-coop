@@ -35,7 +35,7 @@ function binary(bytes) {
            body: null, arrayBuffer: async () => new ArrayBuffer(bytes) };
 }
 
-function startEnginePage(name = 'Alice', { lobbyAnswer = null, wasmResponse = null } = {}) {
+function startEnginePage(name = 'Alice', { lobbyAnswer = null, wasmResponse = null, resume = false, fileGate = null } = {}) {
   const reports = [];
   const requests = [];
   let now = 0;
@@ -45,6 +45,7 @@ function startEnginePage(name = 'Alice', { lobbyAnswer = null, wasmResponse = nu
   let reloads = 0;
   let nextTimer = 1;
   const session = new Map([['nzp-lobby', JSON.stringify({ token: 'synthetic-token', name })]]);
+  if (resume) session.set('nzp-resume', 'synthetic-token');
   const area = (map) => ({ getItem: (k) => (map.has(k) ? map.get(k) : null), setItem: (k, v) => map.set(k, String(v)), removeItem: (k) => map.delete(k) });
   const elements = {};
   const document = new Proxy(stub(), {
@@ -117,7 +118,7 @@ function startEnginePage(name = 'Alice', { lobbyAnswer = null, wasmResponse = nu
         return { status: 200, ok: true, headers: new Map([['content-type', 'application/json']]), json: async () => ({ files: FILES, maps: {} }) };
       }
       const file = FILES.find((f) => `${ROOT}${f.path}` === url);
-      if (file) return binary(file.bytes);
+      if (file) { await fileGate; return binary(file.bytes); }
       if (url.endsWith('ftewebgl.wasm')) {
         wasmRequests.push(url);
         return wasmResponse ? wasmResponse(wasmRequests.length) : binary(1);
@@ -225,7 +226,7 @@ test('active poll intervals down to 0.4 s are honored without clamping to 0.5 s'
   assert.ok([...p.timers.values()].some((t) => t.ms === 400), `expected 400 ms poll timer, got ${JSON.stringify([...p.timers.values()].map((t) => t.ms))}`);
 });
 
-test('spent page reloads early during confirmed countdown before Join line release, but not when idle or unready', async () => {
+test('spent Ready page keeps its files through the countdown and reloads once it is in the Join line', async () => {
   let state = { go: true, phase: 'connecting', ready: true, countdown: null, selection: null, ended: false };
   const p = startEnginePage('Alice', {
     lobbyAnswer: (_body, done) => ({
@@ -259,19 +260,62 @@ test('spent page reloads early during confirmed countdown before Join line relea
   await p.settle();
   assert.equal(p.reloads, 0, 'must not reload when not Ready');
 
-  // Ready at the start of Countdown (3.0 s remaining): waits 1 s so evidence/UI settle.
-  state = { go: false, phase: 'gathering', ready: true, countdown: 2.8, selection: { map: 'ndu', title: 'Nacht der Untoten', state: 'ready' }, ended: false };
-  p.fireTimers(400);
-  await p.settle();
-  assert.equal(p.reloads, 0, 'waits briefly at start of countdown before pre-reloading');
+  // Ready during the Countdown: a reload now would report the files as downloading at the
+  // release, and a slot would go to a player further down the lobby.
+  for (const countdown of [2.8, 1.9, 0.1]) {
+    state = { go: false, phase: 'gathering', ready: true, countdown, selection: { map: 'ndu', title: 'Nacht der Untoten', state: 'ready' }, ended: false };
+    p.fireTimers(400);
+    await p.settle();
+    assert.equal(p.reloads, 0, `must not reload with ${countdown} s left`);
+    assert.equal(p.reports.at(-1).files, 'done');
+  }
 
-  // Ready with <= countdown_total - 1.0 remaining on confirmed selection: reloads early BEFORE you.go!
-  state = { go: false, phase: 'gathering', ready: true, countdown: 1.9, selection: { map: 'ndu', title: 'Nacht der Untoten', state: 'ready' }, ended: false };
+  state = { go: false, phase: 'line', ready: true, countdown: null, selection: null, ended: false };
   p.fireTimers(400);
   await p.settle();
-  assert.equal(p.reloads, 1, 'spent Ready page must reload early during confirmed countdown');
+  assert.equal(p.reloads, 1, 'a place in the Join line reloads the spent page');
   assert.equal(p.session.get('nzp-resume'), 'synthetic-token');
   assert.ok(p.logs.some((l) => /fresh page for the next match/.test(l)));
+});
+
+test('a page reloaded in the Join line keeps resuming until its game starts, and stops if it loses its place', async () => {
+  const answer = (you) => ({
+    status: { state: 'ready', release_id: RELEASE, release_tag: '0123456789ab', map: 'ndu', map_title: 'Nacht der Untoten', players: [] },
+    map: { name: 'ndu', title: 'Nacht der Untoten', author: 'NZ:P Team', image: false },
+    lobby: {
+      members: [], outside: [], match_running: true, playing: 1, full: false, max_players: 4,
+      countdown: null, countdown_total: 3, waiting_for_server: false, selection: null,
+      ballot: null, notice: null, poll: 0.4, last_match: null,
+      you: { name: 'Bob', ready: true, autojoin: false, host: false, run: 'run-1', via: 'release', ended: false,
+             release: '1111111111111111', match: '2222222222222222', vote: null, ...you },
+    },
+    error: null,
+  });
+  let you = { phase: 'line', go: false };
+  let load;
+  const p = startEnginePage('Bob', { resume: true, lobbyAnswer: () => answer(you), fileGate: new Promise((resolve) => { load = resolve; }) });
+  await p.settle();
+  const poll = async () => { p.fireTimers(400); await p.settle(); };
+  await poll();
+  assert.deepEqual([p.reports.at(-1).state, p.reports.at(-1).files], ['resuming', 'downloading']);
+  you = { phase: 'connecting', go: true };
+  await poll();
+  await poll();
+  assert.deepEqual([p.reports.at(-1).state, p.reports.at(-1).files], ['resuming', 'downloading'], 'released, still loading');
+  load();
+  await p.settle();
+  assert.equal(p.reports.at(-1).state, 'connecting');
+  assert.ok(p.win.Module, 'the game starts once its files are there');
+
+  you = { phase: 'line', go: false };
+  const cancelled = startEnginePage('Bob', { resume: true, lobbyAnswer: () => answer(you) });
+  await cancelled.settle();
+  you = { phase: 'gathering', go: false };
+  cancelled.fireTimers(400);
+  await cancelled.settle();
+  cancelled.fireTimers(400);
+  await cancelled.settle();
+  assert.equal(cancelled.reports.at(-1).state, 'gathering');
 });
 
 const EMPTY_WASM = new Uint8Array([0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00]);

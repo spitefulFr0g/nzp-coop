@@ -252,7 +252,9 @@ reported time):
 `verification/lanes.py` picks the checks a change needs from the changed paths and
 records what each one cost (its own tests: `verification/tests/test_lanes.py`; the
 browser harness's `wait.mjs` has `verification/tests/test_wait.mjs`, which the
-verification suite runs with `node --test`).
+verification suite runs with `node --test`). The launcher's unit tests,
+`verification/tests/test_launcher_*.mjs`, run in that suite too, so a `launcher/` script or
+markup change selects it.
 
 ```
 python3 verification/lanes.py select --git-diff origin/main
