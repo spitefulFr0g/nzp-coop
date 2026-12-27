@@ -18,6 +18,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
+import { clickAndWaitForReload } from './wait.mjs';
 
 const { chromium } = await import(process.env.PLAYWRIGHT_CORE || 'playwright-core');
 const need = (name) => { const v = process.env[name]; if (!v) throw new Error(`set ${name}`); return v; };
@@ -125,8 +126,9 @@ export class Client {
   }
 
   async back() {
-    await Promise.all([this.page.waitForLoadState('load'), this.page.click('#back-button')]);
-    await this.page.waitForSelector('#lobby-card');
+    await clickAndWaitForReload(this.page, '#back-button', { timeout: 30000 });
+    await this.page.waitForSelector('#lobby-card', { state: 'visible', timeout: 30000 });
+    await this.page.waitForFunction(() => !document.body.classList.contains('in-game'), null, { timeout: 30000 });
   }
 
   gameLines() { return this.lines.filter((l) => /Connected to wss?:|has joined|Issuing server restart|-{10,}|Host_EndGame|oh noes|isconnect|server is full|dropped|connected\./.test(l)); }
@@ -151,8 +153,8 @@ export async function startBudget(need = 1, timeout = 400000) {
   }
 }
 
-// Waiting for an HTTP status from the player origin (no game query) lives in wait.mjs.
-export { waitHttp } from './wait.mjs';
+// Pure wait, timing, navigation, and CDP helpers live in wait.mjs (unit-tested).
+export { waitHttp, deltaSeconds, withinBounds, waitForCondition, clickAndWaitForReload, createCdpThrottle } from './wait.mjs';
 
 export function readiness() {
   try { return JSON.parse(inContainer('cat', '/run/nzp/game/readiness.json')); } catch { return null; }

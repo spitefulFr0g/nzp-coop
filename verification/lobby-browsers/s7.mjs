@@ -5,7 +5,7 @@
 // then enter that map in Join line order, keeping their places and Host.
 // One game start (the preparation). Reads the supervisor's published files only: no game
 // status queries.
-import { Client, keepRunningMap, log, readiness, sleep, startBudget, waitEmpty, OUT, t } from './lib.mjs';
+import { Client, keepRunningMap, log, readiness, sleep, startBudget, waitEmpty, deltaSeconds, withinBounds, OUT, t } from './lib.mjs';
 import fs from 'node:fs';
 import { people, placesKept, automaticEntry } from './acceptance.mjs';
 
@@ -90,7 +90,8 @@ try {
   const back = { A: lineTime(a, BACK), B: lineTime(b, BACK) };
   // Log times have 0.1 s resolution, so a 3.9 s display can read as 3.8 s on each side.
   check('both browsers saw Game Over and finished showing it', seen.A !== null && seen.B !== null && back.A !== null && back.B !== null
-    && back.A - seen.A >= 3.8 && back.B - seen.B >= 3.8, { seen, back });
+    && withinBounds(deltaSeconds(back.A, seen.A), { min: 3.8 })
+    && withinBounds(deltaSeconds(back.B, seen.B), { min: 3.8 }), { seen, back });
   const finished = Math.max(back.A ?? Infinity, back.B ?? Infinity);
 
   // Preparation, then entry on the staged map.
