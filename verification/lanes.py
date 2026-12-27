@@ -140,6 +140,8 @@ RULES: list[Rule] = [
          "disposable branch preview runner and container isolation; runs verification unit suite and python syntax check"),
     Rule("verification/__init__.py", ("verification",), ("py-compile",), False, False, (), "standard", "verification-harness",
          "verification package initializer; runs verification unit suite and python syntax check"),
+    Rule("verification/artifact_*.py", ("verification",), ("py-compile",), False, False, (), "standard", "verification-harness",
+         "private artifact transfer utilities; runs verification unit suite and python syntax check"),
     Rule("verification/candidate.py", ("verification",), ("py-compile",), False, False, (), "high", "verification-policy",
          "candidate verification harness and isolation policy; runs verification unit suite and python syntax check"),
     Rule("verification/perf/*.py", ("verification",), ("py-compile",), False, False, (), "standard", "verification-harness",
