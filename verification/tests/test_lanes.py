@@ -12,7 +12,7 @@ from unittest import mock
 
 from verification import lanes
 
-ALL_BROWSER = ["s1", "s2", "s3", "s4", "s5", "s6", "s7", "s8", "s9", "s10", "s11", "screenshots"]
+ALL_BROWSER = ["s1", "s2", "s3", "s4", "s5", "s6", "s7", "s8", "s9", "s10", "s11", "s12", "screenshots"]
 ALL_INTEGRATION = ["gateway", "owner", *ALL_BROWSER]
 
 
@@ -124,6 +124,10 @@ class SelectionTests(unittest.TestCase):
         sel = lanes.select(["verification/browser-runtime/package-lock.json"])
         self.assertEqual((sel["unit"], sel["image"], sel["integration"], sel["unknown"]),
                          (["verification"], False, ALL_BROWSER, []))
+
+    def test_long_idle_matches_run_before_the_map_changes(self):
+        order = [step["step"] for step in lanes.plan(["s10", "s7", "s12", "s11", "s5"])]
+        self.assertEqual([s for s in order if s in ALL_BROWSER], ["s5", "s11", "s12", "s7", "s10"])
 
     def test_an_unknown_path_selects_everything(self):
         sel = lanes.select(["somewhere/new.txt"])

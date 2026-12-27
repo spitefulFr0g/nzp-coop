@@ -229,6 +229,7 @@ try {
   const kept = /INFO|STATS|launcher|NAVIGATED|LOADED|Connected|joined|s10-ammo|mapname|total users/;
   fs.writeFileSync(`${OUT}/s10.json`, JSON.stringify({ results, elapsed_s: Number(t()), samples: samples.slice(-2000),
     A: a.lines.filter((l) => kept.test(l)).slice(-150), B: b.lines.filter((l) => kept.test(l)).slice(-150) }, null, 1));
+  for (const cdp of sessions.values()) await cdp.detach().catch(() => {});
   await a.close(); await b.close();
   log(`${results.filter((r) => r.ok).length}/${results.length} passed`);
   if (!results.length || results.some((r) => !r.ok)) process.exitCode = 1;
