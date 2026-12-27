@@ -136,6 +136,8 @@ RULES: list[Rule] = [
          "verification unit tests only"),
     Rule("verification/lanes.py", ALL_UNITS, ALL_STATIC, False, False, (), "high", "verification-policy",
          "verification selection policy and lane runner; runs all unit suites and static checks"),
+    Rule("verification/preview.py", ("verification",), ("py-compile",), False, False, (), "high", "verification-policy",
+         "disposable branch preview runner and container isolation; runs verification unit suite and python syntax check"),
     Rule("verification/__init__.py", ("verification",), ("py-compile",), False, False, (), "standard", "verification-harness",
          "verification package initializer; runs verification unit suite and python syntax check"),
     Rule("verification/candidate.py", ("verification",), ("py-compile",), False, False, (), "high", "verification-policy",
