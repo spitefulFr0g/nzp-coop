@@ -7,6 +7,8 @@ import json
 import os
 import stat
 import struct
+import subprocess
+import sys
 import tempfile
 import unittest
 import zlib
@@ -952,6 +954,15 @@ class ReceiverTests(unittest.TestCase):
             with self.assertRaises(artifact_receive.ReceiveError):
                 artifact_receive.receive_from_exported_json(bpath, bad_out, expected_source="run-2/shot.png")
             self.assertFalse(bad_out.exists() and list(bad_out.iterdir()))
+
+    def test_both_command_line_entry_points_start(self):
+        root = Path(__file__).resolve().parents[2]
+        for name in ("artifact_export", "artifact_receive"):
+            for argv in ([f"verification/{name}.py"], ["-m", f"verification.{name}"]):
+                with self.subTest(argv=argv):
+                    proc = subprocess.run([sys.executable, "-B", *argv, "--help"], cwd=root, capture_output=True, text=True)
+                    self.assertEqual(proc.returncode, 0, proc.stderr)
+                    self.assertIn("usage:", proc.stdout)
 
 
 if __name__ == "__main__":

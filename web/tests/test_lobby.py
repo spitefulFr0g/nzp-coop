@@ -12,8 +12,8 @@ from pathlib import Path
 from nzp_supervisor.readiness import parse_status_reply
 from web.auth import create_app
 from web.control import ControlError
-from web.lobby import (BALLOT, CHAIN_GAP, COUNTDOWN, DROP_AFTER, FIRST_TIMEOUT, NO_MAP, RESUME_TIMEOUT, Lobby,
-                       LobbyError)
+from web.lobby import (BALLOT, CHAIN_GAP, COUNTDOWN, DROP_AFTER, DROP_CONNECTING, FIRST_TIMEOUT, NO_MAP, RESUME_TIMEOUT, START_TIMEOUT,
+                       Lobby, LobbyError)
 from web.tests.test_apps import fixture_hash
 from web.tests.test_maps import make_pk3
 
@@ -354,6 +354,33 @@ class LobbyRules(unittest.TestCase):
             self.say(later, "dropin")
         self.assertEqual(caught.exception.code, "match_full")
 
+    def test_a_closed_tab_frees_its_slot_once_the_server_drops_the_player(self):
+        self.lobby = Lobby(self.clock, max_players=4)
+        self.tick()
+        alice, *others = players = [self.join(n) for n in ("Alice", "Bob", "Cara", "Dana")]
+        eve, dana = self.join("Eve"), players[-1]
+        for m in others:
+            self.say(m, "ready")
+        self.say(alice, "start"); self.say(alice, "start")
+        for m in players:
+            self.tick(CHAIN_GAP)
+            self.assertEqual(m.phase, "connecting")
+            self.say(m, state="playing", connected=True)
+        self.status = {**READY, "players": [m.name for m in players], "player_count": 4}
+        rest = [alice, *others[:-1], eve]
+        self.wait(DROP_AFTER, *rest)
+        self.assertIn(dana.token, self.lobby.members)
+        self.wait(1, *rest)                                       # Dana's tab has been silent too long
+        self.assertNotIn(dana.token, self.lobby.members)
+        view = self.lobby.view(eve, self.clock.now)               # ... but her player is still on the server
+        self.assertEqual((view["outside"], view["playing"], view["full"]), (["Dana"], 4, True))
+        self.status = {**self.status, "players": ["Alice", "Bob", "Cara"], "player_count": 3}
+        self.tick()
+        view = self.lobby.view(eve, self.clock.now)
+        self.assertEqual((view["outside"], view["playing"], view["full"]), ([], 3, False))
+        self.say(eve, "dropin")
+        self.assertEqual(eve.phase, "connecting")
+
     def test_a_smaller_server_is_full_sooner(self):
         self.lobby = Lobby(self.clock, max_players=2)
         self.tick()
@@ -628,6 +655,76 @@ class GameOverRules(unittest.TestCase):
             self.say(alice, state="resuming", files="downloading")
         self.assertEqual(alice.phase, "gathering")
         self.assertFalse(self.lobby.match_running() or alice.ready)
+
+    def test_a_queued_page_may_take_15_s_to_load_once_released(self):
+        self.lobby = Lobby(self.clock, max_players=2)
+        self.tick()
+        alice, bob = self.join("Alice"), self.join("Bob")
+        self.say(bob, "ready")
+        self.say(alice, "start")
+        self.say(alice, "start")
+        self.assertEqual((alice.phase, bob.phase), ("connecting", "line"))
+        self.say(bob, state="resuming", files="downloading")      # Bob's page reloads while he is queued
+        self.say(alice, state="playing", connected=True)
+        self.tick(CHAIN_GAP)
+        self.assertEqual(bob.phase, "connecting")
+        for _ in range(15):
+            self.tick(1)
+            self.keep_alive(alice)
+            self.say(bob, state="resuming", files="downloading")
+        self.assertEqual(bob.phase, "connecting")
+        self.say(bob, state="playing", files="done", connected=True)
+        self.assertEqual(bob.phase, "playing")
+
+    def test_a_queued_page_that_freezes_while_reloading_keeps_its_place(self):
+        alice, bob, cara = self.join("Alice"), self.join("Bob"), self.join("Cara")
+        for member in (bob, cara):
+            self.say(member, "ready")
+        self.say(alice, "start")
+        self.say(alice, "start")
+        self.assertEqual((alice.phase, bob.phase, cara.phase), ("connecting", "line", "line"))
+        self.say(bob, state="resuming")                           # Bob's page reloads, then can't check in
+        self.say(cara, state="gathering")                         # Cara's page didn't have to: her tab closes
+        self.tick(DROP_AFTER + 3)
+        self.keep_alive(alice)
+        self.assertNotIn(cara.token, self.lobby.members)
+        self.assertEqual((bob.phase, self.lobby.line), ("line", [bob.token]))
+        self.say(alice, state="playing", connected=True)
+        self.assertEqual(bob.phase, "connecting")
+        self.tick(START_TIMEOUT + 1)                              # released while still frozen
+        self.say(bob, state="resuming")
+        self.assertEqual(bob.phase, "connecting")
+        self.say(bob, state="playing", connected=True)
+        self.assertEqual(bob.phase, "playing")
+
+    def test_a_queued_page_that_never_returns_from_its_reload_is_dropped(self):
+        alice, bob = self.join("Alice"), self.join("Bob")
+        self.say(bob, "ready")
+        self.say(alice, "start")
+        self.say(alice, "start")
+        self.say(bob, state="resuming")
+        self.say(alice, state="connecting", connected=True)
+        self.wait(DROP_CONNECTING - 1, alice)
+        self.assertIn(bob.token, self.lobby.members)
+        self.wait(2, alice)
+        self.assertNotIn(bob.token, self.lobby.members)
+        self.assertEqual(self.lobby.line, [])
+
+    def test_failed_files_give_up_a_place_in_the_line_or_an_unstarted_game(self):
+        alice, bob, cara = self.join("Alice"), self.join("Bob"), self.join("Cara")
+        for member in (bob, cara):
+            self.say(member, "ready")
+        self.say(alice, "start")
+        self.say(alice, "start")
+        self.assertEqual((alice.phase, bob.phase, cara.phase), ("connecting", "line", "line"))
+        self.say(bob, state="gathering", files="failed")
+        self.assertEqual((bob.phase, bob.ready, self.lobby.line), ("gathering", False, [cara.token]))
+        self.say(alice, state="resuming", files="failed")
+        self.assertEqual((alice.phase, alice.ready), ("gathering", False))
+        self.tick(CHAIN_GAP)
+        self.assertEqual(cara.phase, "connecting")                # nobody waits for them
+        self.say(cara, state="playing", files="failed", connected=True)
+        self.assertEqual(cara.phase, "playing")                   # a game that runs has its files
 
     def test_late_reattachment_cannot_reopen_an_ended_match(self):
         match = "ab0123456789abcd"

@@ -22,11 +22,14 @@ import json
 import math
 import os
 import re
+import sys
 import time
 from pathlib import Path
 from typing import Any, Callable
 
-from verification.artifact_export import (
+if __package__ in (None, ""):
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from verification.artifact_export import (  # noqa: E402
     DEFAULT_MAX_SIZE,
     MANIFEST_KEYS,
     MAX_PART_B64_CHARS,

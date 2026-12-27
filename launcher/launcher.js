@@ -39,7 +39,7 @@
 
   const me = {
     token: null, name: '', fresh: true, joining: false,
-    files: { state: 'idle', pct: 0, error: '', data: null, releaseId: '', manifest: null, cache: null, mapData: new Map(), mapPending: new Map(), wasmModule: null, wasmPromise: null },
+    files: { state: 'idle', pct: 0, error: '', data: null, releaseId: '', manifest: null, cache: null, maps: new Map(), wasmModule: null, wasmPromise: null },
     game: { started: false, state: 'gathering', connected: false, run: '', dashes: 0, disconnected: false, stats: [], over: null }
   };
   const GAME_OVER_SHOWN = 4000;   // keep "GAME OVER" on screen this long, then back to the lobby
@@ -54,6 +54,8 @@
   const WORLD_DELAY_MS = 4000;
   const WORLD_RECOVER_MS = 1500;
   const RECONNECT_DELAY_MS = 4000;
+  const MAP_RETRY_MS = 5000;        // pause after a failed map download, doubled after each further one
+  const MAP_RETRY_MAX_MS = 60000;
   const WORLD_LINE = /^\[NZP WORLD\] (reset )?(\d+(?:\.\d+)?)$/;
   const PLAYING_TEXT = 'In the game. Click it to play.';
   let view = null;          // the last /api/lobby response
@@ -142,13 +144,13 @@
 
   // ----- talking to the lobby ----------------------------------------------
   function report() {
-    const f = me.files.state;
+    const f = neededFiles();
     return {
       state: me.game.state, connected: me.game.connected, run: pendingGameOver?.run ?? me.game.run, left: me.game.disconnected,
       game_release: pendingGameOver?.release ?? me.game.release,
       game_match: pendingGameOver?.match ?? me.game.match,
-      files: f === 'done' ? 'done' : f === 'failed' ? 'failed' : 'downloading',
-      progress: Math.round(me.files.pct), fresh: me.fresh,
+      files: f.state === 'done' ? 'done' : f.state === 'failed' ? 'failed' : 'downloading',
+      progress: Math.round(f.pct), fresh: me.fresh,
       ...(pendingGameOver ? { game_over: pendingGameOver.result, game_over_release: pendingGameOver.release } : {})
     };
   }
@@ -514,32 +516,71 @@
     return null;
   }
 
-  function ensureMapFile(mapName) {
+  // One download per community map file, kept in files.maps: {state, loading, pct, error, loginRequired,
+  // failures, retryAt, promise}. A failed one stays "failed" until a retry succeeds; until retryAt,
+  // callers get the same failure back unless the player asks (now).
+  function ensureMapFile(mapName, now = false) {
     const entry = mapEntryFor(mapName);
     if (!entry) return Promise.resolve(null);
-    const releaseId = me.files.releaseId;
-    if (me.files.mapData.has(entry.path)) return Promise.resolve({ path: entry.path, buffer: me.files.mapData.get(entry.path) });
-    if (me.files.mapPending.has(entry.path)) return me.files.mapPending.get(entry.path);
+    const files = me.files;   // a result that arrives after a new download began stays with the old one
+    const map = files.maps.get(entry.path) || { state: 'downloading', loading: false, pct: 0, error: '', failures: 0, retryAt: 0 };
+    if (map.loading || map.state === 'done' || (map.state === 'failed' && !now && performance.now() < map.retryAt)) return map.promise;
+    files.maps.set(entry.path, map);
+    map.loading = true;
+    map.pct = 0;
     const encoded = entry.path.split('/').map(encodeURIComponent).join('/');
-    const promise = readFile(
-      releaseRoot(releaseId) + encoded,
+    map.promise = readFile(
+      releaseRoot(files.releaseId) + encoded,
       entry.path,
-      () => {},
-      me.files.cache,
-      releaseRoot(clientId(releaseId)) + encoded,
+      (pct) => { map.pct = pct; if (me.files === files) renderFiles(); },
+      files.cache,
+      releaseRoot(clientId(files.releaseId)) + encoded,
       entry.bytes
     ).then((buffer) => {
-      if (me.files.releaseId === releaseId) me.files.mapData.set(entry.path, buffer);
-      return { path: entry.path, buffer };
-    }).finally(() => {
-      if (me.files.releaseId === releaseId) me.files.mapPending.delete(entry.path);
+      map.state = 'done';
+      // A spent page only fills the cache for the page that replaces it.
+      return { path: entry.path, buffer: me.game.spent ? null : buffer };
+    }, (error) => {
+      map.state = 'failed';
+      map.error = error.message || 'network error';
+      map.loginRequired = Boolean(error.loginRequired);
+      map.retryAt = performance.now() + Math.min(MAP_RETRY_MAX_MS, MAP_RETRY_MS * 2 ** map.failures);
+      map.failures += 1;
+      throw error;
+    }).finally(() => { map.loading = false; });
+    map.promise.catch(() => {}).then(() => {
+      if (me.files !== files || leavingOnPurpose || neededMap()?.path !== entry.path) return;
+      render();
+      send('checkin');
     });
-    me.files.mapPending.set(entry.path, promise);
-    return promise;
+    return map.promise;
+  }
+
+  // The community map this player's next game runs: the running Match's, else the one chosen for
+  // the next. null for a stock map or none yet, and once this page's engine has started.
+  function neededMap() {
+    if (!view || (me.game.started && !me.game.spent)) return null;
+    const { lobby, status, map } = view;
+    const next = lobby.match_running
+      ? { name: status.map || map?.name, title: map?.title || status.map_title }
+      : { name: lobby.selection?.map, title: lobby.selection?.title };
+    const entry = mapEntryFor(next.name);
+    return entry && { ...next, path: entry.path };
+  }
+
+  // The state of everything that game needs: the release's files, then its community map.
+  function neededFiles() {
+    const f = me.files;
+    const needed = f.state === 'done' || f.state === 'downloading' ? neededMap() : null;
+    if (!needed) return f;
+    const map = f.maps.get(needed.path);
+    if (map?.state === 'failed') return { ...map, map: needed };
+    if (f.state !== 'done' || map?.state === 'done') return f;
+    return { state: 'downloading', pct: map ? map.pct : 0 };
   }
 
   function prefetchMapsForView() {
-    if (!view || !me.files.manifest || me.game.started) return;
+    if (!view || !me.files.manifest || (me.game.started && !me.game.spent)) return;
     const names = new Set();
     if (view.status && view.status.map) names.add(view.status.map);
     if (view.map && view.map.name) names.add(view.map.name);
@@ -598,7 +639,7 @@
     if (me.files.state === 'downloading' || (me.files.state === 'done' && me.files.releaseId === releaseId)) return;
     me.files = {
       state: 'downloading', pct: 0, error: '', data: null, releaseId,
-      manifest: null, cache: null, mapData: new Map(), mapPending: new Map(),
+      manifest: null, cache: null, maps: new Map(),
       wasmModule: null, wasmPromise: null
     };
     render();
@@ -641,7 +682,7 @@
     } catch (error) {
       me.files = {
         state: 'failed', pct: 0, error: error.message || 'The download failed.', data: null, releaseId,
-        manifest: null, cache: null, mapData: new Map(), mapPending: new Map(),
+        manifest: null, cache: null, maps: new Map(),
         wasmModule: null, wasmPromise: null,
         loginRequired: Boolean(error.loginRequired)
       };
@@ -1025,7 +1066,6 @@
     if (me.game.started) return;
     me.game.started = true;
     me.game.state = 'connecting';
-    me.game.disconnected = false;   // a resumed page whose download failed (and was retried) had set it
     me.game.run = run || '';
     me.game.release = release;
     me.game.match = match;
@@ -1048,17 +1088,12 @@
       const scheme = location.protocol === 'https:' ? 'wss' : 'ws';
       const wsUrl = `${scheme}://${location.host}/socket?r=${await releaseTag(releaseId, view.status)}`;
       const activeMap = (view.status && view.status.map) || (view.map && view.map.name) || '';
-      let mapAsset = null;
-      const mapEntry = mapEntryFor(activeMap);
-      if (mapEntry) {
-        if (!me.files.mapData.has(mapEntry.path)) els.gameStatus.textContent = 'Downloading map files…';
-        mapAsset = await ensureMapFile(activeMap);
-      }
+      const mapAsset = await ensureMapFile(activeMap);   // there already: apply() waits for it
       const files = { ...me.files.data };
       if (mapAsset) files[mapAsset.path] = mapAsset.buffer;
       const wasmModule = me.files.wasmModule || (me.files.wasmPromise ? await me.files.wasmPromise : null);
       me.files.data = null;   // the engine owns them now
-      me.files.mapData.clear();
+      for (const map of me.files.maps.values()) map.promise = Promise.resolve(null);
       me.files.wasmModule = null;
       me.files.wasmPromise = null;
       const Module = {
@@ -1127,30 +1162,21 @@
       location.reload();
       return;
     }
-    // Reload a spent page (after Game Over) before it stalls the Join Line:
-    // - once a confirmed Countdown has been shown for >= 1 s and this player is Ready,
-    //   all spent Ready players reload in parallel during the remaining Countdown;
-    // - or immediately if already in the Join Line or released (you.go), e.g. Start now skip / Drop in.
-    const countdown = view.lobby.countdown;
-    const countdownTotal = Number(view.lobby.countdown_total) || 3;
-    const selectionReady = !view.lobby.selection || view.lobby.selection.state === 'ready';
-    const preReloadCountdown = Boolean(
-      you && you.ready && selectionReady
-      && countdown !== null && countdown !== undefined
-      && countdown <= Math.max(0, countdownTotal - 1.0)
-    );
-    if (you && me.game.spent && !pendingGameOver && (you.go || you.phase === 'line' || preReloadCountdown)) {
+    // A spent page (after Game Over) reloads once its player has a place in the Join line or is released.
+    // Not earlier: at the release, a page still reloading would count as downloading and lose its turn.
+    const placed = Boolean(you && (you.go || you.phase === 'line'));
+    if (placed && me.game.spent && !pendingGameOver) {
       resumeInFreshPage();
       return;
     }
     // Reloaded for a match that has since gone (countdown cancelled, sent back): just gathering.
-    if (me.game.state === 'resuming' && !(you && you.go)) me.game.state = 'gathering';
-    // Reloaded for a match but the game files failed: leave it (the lobby ignores "resuming", so say so).
-    if (me.game.state === 'resuming' && me.files.state === 'failed') { me.game.state = 'gathering'; me.game.disconnected = true; send('checkin'); }
+    // Until then it is "resuming", also in the Join line, so the lobby gives it time to load once released.
+    // (Should its files fail, the next check-in says so and the lobby takes it out of the match.)
+    if (me.game.state === 'resuming' && !placed) me.game.state = 'gathering';
     if (you && you.phase === 'line' && !me.game.started && !me.game.spent && me.files.state === 'done' && me.files.releaseId) {
       prewarmWasm(me.files.releaseId);
     }
-    if (you && you.go && !me.game.started && me.files.state === 'done') startGame(you.run, you.release, you.match);
+    if (you && you.go && !me.game.started && neededFiles().state === 'done') startGame(you.run, you.release, you.match);
     // Game Over ended the match while this browser hadn't seen it (still loading).
     // An engine that is up is stopped in place; one still starting can't be, so that page reloads (a fresh arrival).
     if (you && you.ended && me.game.started && !me.game.over && !me.game.spent) {
@@ -1289,7 +1315,7 @@
 
   function renderFiles() {
     const you = view && view.lobby.you;
-    const f = me.files;
+    const f = neededFiles();
     const showLine = you && you.phase === 'gathering' && !you.autojoin && f.state === 'downloading';
     els.myFiles.hidden = !showLine;
     if (showLine) els.myFiles.textContent = `Your game files: ${Math.floor(f.pct)}%. You can press Ready now.`;
@@ -1490,13 +1516,17 @@
       return;
     }
 
-    const f = me.files;
+    const f = neededFiles();
     const actions = [];
     let title = 'Gathering';
     if (f.state === 'failed' && you.phase === 'gathering') {
-      title = 'Download failed';
-      message(`Download failed: ${f.error}`, 'error', Boolean(f.loginRequired));
-      actions.push(button('Retry download ↻', null, { onClick: () => { clearMessage(); me.files.state = 'idle'; download(status.release_id); } }));
+      title = f.map ? 'Map download failed' : 'Download failed';
+      const reason = f.map ? ` for the map ${f.map.title || f.map.name}: ${f.error.replace(/\.$/, '')}. ${f.loading ? 'Retrying now…' : 'It will be tried again automatically.'}` : `: ${f.error}`;
+      message(`Download failed${reason}`, 'error', Boolean(f.loginRequired));
+      const retry = f.map
+        ? () => { ensureMapFile(f.map.name, true).catch(() => {}); render(); }
+        : () => { clearMessage(); me.files.state = 'idle'; download(status.release_id); };
+      actions.push(button('Retry download ↻', null, { disabled: Boolean(f.loading), onClick: retry }));
     } else if (inLine) {
       const ahead = you.ahead;
       if (you.index === 0) {
