@@ -1,6 +1,6 @@
 // Scenario 2: 4 players + a 5th. Start now with a not-Ready player, a 3-player join line,
 // a Drop in queued behind the release, Match full at 4 (or Drop in at higher cap), a closed tab.
-import { Client, keepRunningMap, log, sleep, readiness, sockets, waitEmpty, OUT, t } from './lib.mjs';
+import { Client, keepRunningMap, log, sleep, readiness, sockets, waitEmpty, deltaSeconds, withinBounds, OUT, t } from './lib.mjs';
 import fs from 'node:fs';
 
 const results = [];
@@ -12,7 +12,16 @@ const timeline = [];
 try {
   await waitEmpty(60000);
   await c.A.waitFor((x) => /· 0 HERE/.test(x.label), 'an empty lobby', 120000);
-  for (const k of ['A', 'B', 'C', 'D']) { await c[k].join(names[k]); await sleep(400); }
+  const joinOrder = ['A', 'B', 'C', 'D'];
+  for (let i = 0; i < joinOrder.length; i++) {
+    const k = joinOrder[i];
+    await c[k].join(names[k]);
+    await c[k].waitFor(
+      (x) => !x.form && x.roster.length >= i + 1 && x.roster.some((r) => r.startsWith(names[k])),
+      `${k} joined in order`,
+      15000
+    );
+  }
   // Idle players are downed by zombies; the closed-tab steps at the end need the match to
   // last about a minute after everyone spawns. That holds on the default map, Nacht der
   // Untoten, but not on Warehouse (Game Over 8 s after the close in one run).
@@ -55,11 +64,11 @@ try {
   const starts = timeline.map((x) => x[2]);
   const connects = timeline.map((x) => x[4]);
   const ordered = starts.every((v, i) => i === 0 || v > starts[i - 1]);
-  const gaps = connects.slice(1).map((v, i) => +(v - connects[i]).toFixed(1));
+  const gaps = connects.slice(1).map((v, i) => +deltaSeconds(v, connects[i]).toFixed(1));
   const aliceIn = Math.min(...[timeline[0][12], timeline[0][8], timeline[0][6] + 3].filter((v) => v !== null && !Number.isNaN(v)));
-  const bobWait = +(starts[1] - aliceIn).toFixed(1);
+  const bobWait = +deltaSeconds(starts[1], aliceIn).toFixed(1);
   check('release order Alice, Bob, Cara, Dana; Bob only after Alice spawned; handshakes >= 1 s apart',
-    ordered && bobWait >= -0.5 && bobWait < 5 && gaps.every((g) => g >= 1), { bobWait, gaps, timeline });
+    ordered && withinBounds(bobWait, { min: -0.5, max: 4.999999 }) && gaps.every((g) => withinBounds(g, { min: 1 })), { bobWait, gaps, timeline });
   await c.A.shot('s2-04-alice-four-players');
   // A 5th player sees Match full when the cap is 4, or Drop in when the cap is higher (default 8).
   const cap = readiness()?.max_players || 8;

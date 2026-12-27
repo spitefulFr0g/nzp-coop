@@ -291,12 +291,18 @@ with a message rather than converting it silently. Updating the pinned NZ:P file
 | Players were all signed out | The player password was rotated or changed via `NZP_PLAYER_PASSWORD`. |
 | After a rotation the game is stopped | The rotation's restart hit the start limit (6 starts in 5 minutes). Wait a few minutes, then press Start. |
 
+## Development goals
+
+- **Mobile touch support (planned):** touch-friendly controls for phones and tablets.
+- **GoldenEye support (planned).**
+
 ## More
 
 - [Publishing a release](docs/distribution-research.md#publishing-a-release) and the required redistribution checks.
 - [docs/architecture.md](docs/architecture.md): how the image works, the data layout and the security model.
 - [docs/adr/](docs/adr/): the decisions behind it.
 - [docs/verification.md](docs/verification.md): what was tested, with commands and results, and what was not.
+- [docs/branch-previews.md](docs/branch-previews.md): isolated, loopback-only disposable branch previews (`verification/preview.py`).
 - [GLOSSARY.md](GLOSSARY.md): the words used for lobby, match, owner and so on.
 
 ## Licenses

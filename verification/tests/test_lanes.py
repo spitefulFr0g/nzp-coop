@@ -12,7 +12,7 @@ from unittest import mock
 
 from verification import lanes
 
-ALL_BROWSER = ["s1", "s2", "s3", "s4", "s5", "s6", "s7", "s8", "s9", "s10", "s11", "screenshots"]
+ALL_BROWSER = ["s1", "s2", "s3", "s4", "s5", "s6", "s7", "s8", "s9", "s10", "s11", "s12", "screenshots"]
 ALL_INTEGRATION = ["gateway", "owner", *ALL_BROWSER]
 
 
@@ -130,9 +130,16 @@ class SelectionTests(unittest.TestCase):
         sel = lanes.select(["verification/candidate.py"])
         self.assertEqual((sel["unit"], sel["static"], sel["image"], sel["integration"], sel["unknown"]),
                          (["verification"], ["py-compile"], False, [], []))
+        sel = lanes.select(["verification/preview.py"])
+        self.assertEqual((sel["unit"], sel["static"], sel["image"], sel["integration"], sel["unknown"]),
+                         (["verification"], ["py-compile"], False, [], []))
         sel = lanes.select(["verification/browser-runtime/package-lock.json"])
         self.assertEqual((sel["unit"], sel["image"], sel["integration"], sel["unknown"]),
                          (["verification"], False, ALL_BROWSER, []))
+
+    def test_long_idle_matches_run_before_the_map_changes(self):
+        order = [step["step"] for step in lanes.plan(["s10", "s7", "s12", "s11", "s5"])]
+        self.assertEqual([s for s in order if s in ALL_BROWSER], ["s5", "s11", "s12", "s7", "s10"])
 
     def test_an_unknown_path_selects_everything(self):
         sel = lanes.select(["somewhere/new.txt"])
@@ -141,6 +148,14 @@ class SelectionTests(unittest.TestCase):
         self.assertTrue(sel["image"] and sel["compose"])
         self.assertEqual(sel["integration"], ALL_INTEGRATION)
         self.assertEqual(sel["static"], ["node-check", "py-compile"])
+
+    def test_perf_tooling_runs_verification_unit_and_syntax_checks_only(self):
+        sel = lanes.select(["verification/perf/compare.py", "verification/perf/server_harness.py"])
+        self.assertEqual((sel["unit"], sel["static"], sel["image"], sel["integration"], sel["unknown"]),
+                         (["verification"], ["py-compile"], False, [], []))
+        sel_js = lanes.select(["verification/perf/client_probe.mjs", "verification/perf/companion_bot.mjs"])
+        self.assertEqual((sel_js["unit"], sel_js["static"], sel_js["image"], sel_js["integration"], sel_js["unknown"]),
+                         (["verification"], ["node-check"], False, [], []))
 
     def test_changed_paths_come_from_a_baseline_listing(self):
         with tempfile.TemporaryDirectory() as temp:
