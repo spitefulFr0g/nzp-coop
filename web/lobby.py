@@ -63,7 +63,7 @@ POLL_ACTIVE = 0.4      # fast check-ins while ballot, preparation, countdown or 
 POLL_IDLE = 2          # steady check-ins while idle
 NO_MAP = "No map is available in this release, so the match can't start."
 DROP_AFTER = 15.0      # no check-in for this long: the tab is gone
-DROP_CONNECTING = 30.0 # starting the engine can block a slow page's check-ins for a while
+DROP_CONNECTING = 30.0 # reloading for a match or starting the engine can block a slow page's check-ins for a while
 CHAIN_GAP = 1.5        # at least this long between two releases (handshakes need >= 1 s)
 FIRST_TIMEOUT = 30.0   # first player gave no spawn signal: release the rest anyway
 START_TIMEOUT = 10.0   # a released browser that never starts its game goes back to gathering
@@ -148,6 +148,7 @@ class Member:
     match_id: str | None = None
     recovery_release: str | None = None
     recovery_run: str | None = None
+    resuming: bool = False         # last heard from while its page was reloading for the match
 
 
 class Lobby:
@@ -496,7 +497,8 @@ class Lobby:
             for member in self.members.values():
                 member.last_seen = max(member.last_seen, now)
         for member in list(self.members.values()):
-            limit = DROP_CONNECTING if member.phase == CONNECTING else DROP_AFTER
+            loading = member.phase == CONNECTING or (member.phase == LINE and member.resuming)
+            limit = DROP_CONNECTING if loading else DROP_AFTER
             if now - member.last_seen > limit:
                 self._leave_match(member)
                 del self.members[member.token]
@@ -742,6 +744,7 @@ class Lobby:
     def report(self, member: Member, report: dict[str, Any], now: float) -> bool | None:
         """Apply what the member's own browser says about itself."""
         member.last_seen = now
+        member.resuming = report.get("state") == "resuming"
         stale = report.get("run") != self.run() or not self.run()
         fresh = report.get("fresh") is True
         ending = "game_over" in report
