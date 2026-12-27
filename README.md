@@ -291,6 +291,11 @@ with a message rather than converting it silently. Updating the pinned NZ:P file
 | Players were all signed out | The player password was rotated or changed via `NZP_PLAYER_PASSWORD`. |
 | After a rotation the game is stopped | The rotation's restart hit the start limit (6 starts in 5 minutes). Wait a few minutes, then press Start. |
 
+## Development goals
+
+- **Mobile touch support (planned):** touch-friendly controls for phones and tablets.
+- **GoldenEye support (planned).**
+
 ## More
 
 - [Publishing a release](docs/distribution-research.md#publishing-a-release) and the required redistribution checks.
