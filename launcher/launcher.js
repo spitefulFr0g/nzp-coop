@@ -18,6 +18,7 @@
     dispatchOpenSlots: $('dispatch-open-slots'), dispatchStart: $('dispatch-start'), dispatchCapacity: $('dispatch-capacity'), dispatchReady: $('dispatch-ready'),
     nightArt: $('night-art'), mapArt: $('map-art'), mapImage: $('map-image'), mapLabel: $('map-label'), mapTitle: $('map-title'), mapAuthor: $('map-author'),
     game: $('game-view'), gameStatus: $('game-status'), canvas: $('game-canvas'), back: $('back-button'),
+    copyLobbyTrace: $('copy-lobby-trace'), copyGameTrace: $('copy-game-trace'),
     reconnect: $('reconnect-button'), fill: $('fill-button'), fullscreen: $('fullscreen-button'), matchCard: $('match-card'),
     mapChoice: $('map-choice'), mapSelect: $('map-select'), mapSet: $('map-set'), mapRetry: $('map-retry'),
     ballot: $('ballot'), ballotLeft: $('ballot-left'), ballotOptions: $('ballot-options')
@@ -87,12 +88,63 @@
 
   // Read-only snapshots for a bug report. Keep the previous page's trace across
   // an intentional reload using tab-local storage. Never capture WebSocket data.
-  const previousTrace = storage.get('sessionStorage', TRACE_KEY);
-  window.nzpConnectionTrace = () => {
-    let previous = null;
-    try { previous = JSON.parse(previousTrace); } catch { /* invalid tab storage */ }
-    return { current: engine.connection?.trace.map((sample) => ({ ...sample })) ?? [], previous };
-  };
+  let previousTrace = null;
+  try {
+    const saved = JSON.parse(storage.get('sessionStorage', TRACE_KEY));
+    if (Array.isArray(saved)) previousTrace = saved;
+  } catch { /* invalid tab storage */ }
+
+  function connectionTrace() {
+    return {
+      current: engine.connection?.trace.map((sample) => ({ ...sample })) ?? [],
+      previous: previousTrace?.map((sample) => ({ ...sample })) ?? null
+    };
+  }
+
+  window.nzpConnectionTrace = connectionTrace;
+
+  function showTraceControls() {
+    els.copyLobbyTrace.hidden = !previousTrace?.length && !engine.connection?.trace.length;
+    els.copyGameTrace.hidden = els.copyLobbyTrace.hidden;
+  }
+
+  function copyTraceWithSelection(text, button) {
+    // LAN games can run on HTTP, where navigator.clipboard is unavailable.
+    const field = document.createElement('textarea');
+    field.value = text;
+    field.readOnly = true;
+    field.style.position = 'fixed';
+    field.style.opacity = '0';
+    // Keep the selection inside the game view when it is fullscreen.
+    button.parentElement.appendChild(field);
+    try {
+      field.select();
+      return document.execCommand('copy') === true;
+    } catch {
+      return false;
+    } finally {
+      field.remove();
+      button.focus({ preventScroll: true });
+    }
+  }
+
+  async function copyConnectionTrace(button) {
+    const text = JSON.stringify(connectionTrace(), null, 2);
+    let copied = false;
+    try {
+      if (navigator.clipboard?.writeText) {
+        await navigator.clipboard.writeText(text);
+        copied = true;
+      }
+    } catch { /* try copying the selection instead */ }
+    if (!copied) copied = copyTraceWithSelection(text, button);
+    if (!copied) {
+      window.prompt('Copy this connection trace', text);
+      return;
+    }
+    button.textContent = 'Trace copied';
+    setTimeout(() => { button.textContent = 'Copy connection trace'; }, 2000);
+  }
 
   function el(tag, className, text) {
     const node = document.createElement(tag);
@@ -708,6 +760,7 @@
       lagMs: lagMs === null ? null : Math.round(lagMs),
       closeCode
     });
+    if (trace.length === 1) showTraceControls();
     if (trace.length > TRACE_LENGTH) trace.shift();
   }
 
@@ -1583,6 +1636,10 @@
     saveConnectionTrace();
     location.reload();
   });
+  showTraceControls();
+  for (const button of [els.copyLobbyTrace, els.copyGameTrace]) {
+    button.addEventListener('click', () => copyConnectionTrace(button));
+  }
   els.reconnect.hidden = true;
   els.reconnect.addEventListener('click', () => {
     if (els.reconnect.hidden || me.game.over || me.game.leaving) return;

@@ -35,7 +35,7 @@ function binary(bytes) {
            body: null, arrayBuffer: async () => new ArrayBuffer(bytes) };
 }
 
-function startEnginePage(name = 'Alice', { lobbyAnswer = null, wasmResponse = null } = {}) {
+function startEnginePage(name = 'Alice', { lobbyAnswer = null, wasmResponse = null, previousTrace = null, clipboard = null } = {}) {
   const reports = [];
   const requests = [];
   let now = 0;
@@ -45,6 +45,7 @@ function startEnginePage(name = 'Alice', { lobbyAnswer = null, wasmResponse = nu
   let reloads = 0;
   let nextTimer = 1;
   const session = new Map([['nzp-lobby', JSON.stringify({ token: 'synthetic-token', name })]]);
+  if (previousTrace) session.set('nzp-last-connection', JSON.stringify(previousTrace));
   const area = (map) => ({ getItem: (k) => (map.has(k) ? map.get(k) : null), setItem: (k, v) => map.set(k, String(v)), removeItem: (k) => map.delete(k) });
   const elements = {};
   const document = new Proxy(stub(), {
@@ -76,6 +77,7 @@ function startEnginePage(name = 'Alice', { lobbyAnswer = null, wasmResponse = nu
   };
   const context = {
     document,
+    navigator: { clipboard },
     window: win,
     WebAssembly: trackedWebAssembly,
     location: { protocol: 'https:', host: 'example.com', reload() { reloads += 1; } },
@@ -728,3 +730,37 @@ for (const failure of ['token expiry', 'failed identity renewal', 'lost identity
     assert.equal(p.reloads, 1, 'resume only after the targeted Drop in succeeds');
   });
 }
+
+test('copy trace includes both the current samples and the previous connection', async () => {
+  const writes = [];
+  const p = startEnginePage('Alice', {
+    previousTrace: [{ closeCode: 1006 }],
+    clipboard: { writeText: async (text) => { writes.push(JSON.parse(text)); } },
+  });
+  await p.settle();
+  const inGame = p.elements['copy-game-trace'];
+  const inLobby = p.elements['copy-lobby-trace'];
+  assert.equal(inLobby.hidden, false);
+  await inLobby.listeners.click[0]();
+  assert.deepEqual(writes[0], { current: [], previous: [{ closeCode: 1006 }] });
+
+  new p.win.WebSocket('wss://example.com/socket?r=0123456789ab').close();
+  await p.settle();
+  assert.equal(inGame.hidden, false);
+  await inGame.listeners.click[0]();
+  assert.deepEqual(writes[1], JSON.parse(JSON.stringify(p.win.nzpConnectionTrace())));
+  assert.equal(writes[1].current.at(-1).closeCode, 1000);
+  assert.equal(inGame.textContent, 'Trace copied');
+});
+
+test('copy trace offers selectable text if clipboard access fails', async () => {
+  const p = startEnginePage('Alice', {
+    previousTrace: [{ closeCode: 1006 }],
+    clipboard: { writeText: async () => { throw new Error('clipboard blocked'); } },
+  });
+  const prompts = [];
+  p.win.prompt = (label, text) => { prompts.push([label, JSON.parse(text)]); };
+  await p.settle();
+  await p.elements['copy-lobby-trace'].listeners.click[0]();
+  assert.deepEqual(prompts, [['Copy this connection trace', { current: [], previous: [{ closeCode: 1006 }] }]]);
+});
