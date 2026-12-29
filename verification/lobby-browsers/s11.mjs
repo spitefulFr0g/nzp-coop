@@ -1,7 +1,7 @@
 // Two real engines. Delay only the remote player's downstream WebSocket frames,
 // in FIFO order. All lobby HTTP requests and the host's connection stay live.
 import fs from 'node:fs';
-import { Client, keepRunningMap, log, sleep, waitEmpty, OUT, t } from './lib.mjs';
+import { Client, keepRunningMap, log, sleep, waitEmpty, ORIGIN, OUT, t } from './lib.mjs';
 
 const results = [];
 function check(name, ok, detail) {
@@ -34,6 +34,7 @@ function feed(cutoff = Infinity) {
 try {
   await host.open();
   await remote.open();
+  await remote.ctx.grantPermissions(['clipboard-read', 'clipboard-write'], { origin: ORIGIN });
   await remote.page.routeWebSocket((url) => url.pathname === '/socket', (page) => {
     const server = page.connectToServer();
     link = { page, server };
@@ -98,6 +99,12 @@ try {
     /Game connection closed/.test((await remote.state()).game) && closed.closeCode === 1011,
     { observedWithinMs: Math.round(performance.now() - closeAt), code: closed.closeCode });
   const traceBeforeReconnect = await remote.page.evaluate(() => window.nzpConnectionTrace().current);
+  const copy = remote.page.locator('#copy-game-trace');
+  await copy.click();
+  await remote.page.waitForFunction(() => document.querySelector('#copy-game-trace').textContent === 'Trace copied');
+  const copied = await remote.page.evaluate(async () => JSON.parse(await navigator.clipboard.readText()));
+  check('Copy connection trace writes the closed game trace to the clipboard',
+    JSON.stringify(copied.current) === JSON.stringify(traceBeforeReconnect));
   await remote.shot('s11-connection-closed', 'acceptance');
   await reconnect.click();
   await waitPlaying(remote);
