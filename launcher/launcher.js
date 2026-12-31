@@ -1488,7 +1488,20 @@
     if (view && view.lobby.countdown !== null) els.title.textContent = `Starting in ${Math.max(1, Math.ceil(left))}`;
   }
 
+  // The lobby's buttons are rebuilt on every update. Whoever is on one stays on its
+  // replacement (Ready and its "on" state are the same control); a different action never takes focus.
   function render() {
+    const was = document.activeElement;
+    const held = was && (els.actions.contains(was) || els.dispatchStart.contains(was))
+      ? { ready: was.classList.contains('ready-action'), text: was.textContent } : null;
+    renderView();
+    if (!held) return;
+    const same = [...els.actions.children, ...els.dispatchStart.children]
+      .find((b) => (held.ready ? b.classList.contains('ready-action') : b.textContent === held.text));
+    if (same) same.focus({ preventScroll: true });
+  }
+
+  function renderView() {
     if (!view) return;
     const { lobby, status } = view;
     const you = lobby.you || null;

@@ -67,10 +67,11 @@ export class Client {
       const body = fs.readFileSync(process.env.LAUNCHER_JS, 'utf8');
       await this.page.route(ORIGIN + '/launcher/launcher.js', (r) => r.fulfill({ status: 200, contentType: 'application/javascript', body }));
     }
-    await this.page.goto(ORIGIN + '/');
+    await this.page.goto(ORIGIN + '/nzp/');
     if (this.page.url().includes('/auth/login')) {
       await this.page.fill('input[name=password]', PASSWORD);
       await Promise.all([this.page.waitForURL(ORIGIN + '/'), this.page.click('button[type=submit]')]);
+      await this.page.goto(ORIGIN + '/nzp/');   // sign-in leads to the game picker
     }
     await this.page.waitForSelector('#lobby-card');
     return this;

@@ -59,7 +59,7 @@ const SIZES = (process.env.LAYOUT_WIDTHS || '390x844,1200x800,360x780,375x812,41
 const THEMES = ['dispatch'];
 const KEY_SIZES = [{ width: 390, height: 844 }, { width: 1200, height: 800 }];
 
-const files = { '/': ['launcher/index.html', 'text/html'], '/launcher/style.css': ['launcher/style.css', 'text/css'], '/launcher/launcher.js': ['launcher/launcher.js', 'application/javascript'],
+const files = { '/nzp/': ['launcher/index.html', 'text/html'], '/launcher/style.css': ['launcher/style.css', 'text/css'], '/launcher/launcher.js': ['launcher/launcher.js', 'application/javascript'],
   '/launcher/dispatch-yard.png': ['launcher/dispatch-yard.png', 'image/png'] };
 // A small flat PNG stands in for the map picture (object-fit: cover; its size does not move the
 // layout): dark by default, white and yellow as conservative bright backdrops for the caption.
@@ -129,7 +129,7 @@ async function openPage(size, { image = true, joined = false, poll = 2, backdrop
     return route.fulfill({ status: 404, body: '' });
   });
   page.lobbyOps = lobbyOps;
-  await page.goto(`${ORIGIN}/`);
+  await page.goto(`${ORIGIN}/nzp/`);
   if (lastMatch) await page.waitForSelector('#match-card:not([hidden]) tbody tr');
   else await page.waitForFunction(() => document.querySelector('#lobby-label').textContent.includes('HERE'));
   await page.waitForFunction((img) => !document.querySelector(img ? '#map-art' : '#night-art').hidden
@@ -247,7 +247,7 @@ async function paintProblems(page) {
 // The surface is the page or card colour; for the game canvas (ring drawn inside it) that is
 // the empty canvas here, not gameplay imagery.
 const FOCUS_VIEWS = {
-  lobby: ['.brand', '.account-link', '#player-name', '#join-button', '#match-card-toggle', '#actions button:not(:disabled)', '#map-select', '#map-set', '#map-retry:not([hidden])', '#dispatch-start button:not(:disabled)', '.dispatch-menu a', '#ballot-options button:not(:disabled)', '.footer a'],
+  lobby: ['.all-games', '.brand', '.account-link', '#player-name', '#join-button', '#match-card-toggle', '#actions button:not(:disabled)', '#map-select', '#map-set', '#map-retry:not([hidden])', '#dispatch-start button:not(:disabled)', '.dispatch-menu a', '#ballot-options button:not(:disabled)', '.footer a'],
   game: ['.brand', '.account-link', '#fill-button', '#fullscreen-button', '#back-button', '#game-canvas', '.footer a']
 };
 async function focusProblems(page) {
@@ -733,6 +733,18 @@ try {
         await page.waitForTimeout(2600);
         const kept = await page.evaluate(() => document.activeElement?.id);
         const polls = page.lobbyOps.length - polled;
+        // The Ready and Start now buttons are rebuilt on every poll; whoever is on one must stay on it.
+        const stayed = [];
+        for (const sel of ['#actions .ready-action', '#dispatch-start button']) {
+          await page.focus(sel);
+          const label = (await page.textContent(sel)).trim();
+          const before = page.lobbyOps.length;
+          for (let n = 0; n < 40 && page.lobbyOps.length < before + 2; n++) await page.waitForTimeout(100);
+          await page.waitForTimeout(100);   // the last answer is rendered
+          const now = await page.evaluate(() => document.activeElement.textContent.trim());
+          stayed.push({ label, now, polls: page.lobbyOps.length - before });
+        }
+        check(`recovery ${state}: focus on Ready and Start now survives polling ${key}`, stayed.every((x) => x.now === x.label && x.polls >= 2), stayed);
         check(`recovery ${state}: Retry reached by keyboard and focus survives polling ${key}`, kept === 'map-retry' && polls >= 2, { kept, polls });
         const focus = await focusProblems(page);
         check(`recovery ${state}: focus rings ${key}`, focus.length === 0, { problems: [...focus], stops: focus.stops });

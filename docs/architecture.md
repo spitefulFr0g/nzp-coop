@@ -30,7 +30,7 @@ tini (PID 1)
 
 ```
 browser ──► :8080 nginx ─┬─ /auth/login, /auth/logout ─────────► auth app (unix socket)
-                         ├─ /, /launcher/*, /releases/<id>/* ──► files, after auth_request → auth app
+                         ├─ /, /nzp/, /launcher/*, /releases/* ► files, after auth_request → auth app
                          ├─ /api/status, /api/lobby* ──────────► auth app (session required)
                          ├─ /socket ── auth_request (session + release tag) + Origin check
                          │             └────────────────────────► game, ws://127.0.0.1:27500
@@ -44,6 +44,9 @@ admin app ─► /run/nzp/control.sock ─► supervisor (start, stop, restart, 
 auth app  ─► /run/nzp/lobby.sock ───► supervisor (prepare: the Lobby's next map, nothing else)
 ```
 
+- `/` is the game picker (`launcher/home.html`) and `/nzp/` the Zombies launcher
+  (`launcher/index.html`); `/nzp` redirects to it. Signed-out visitors to either go to
+  sign-in, which leads to the picker. `/socket` and `/api/*` stay at the root.
 - The game listens only on `tcp://127.0.0.1:27500` inside the container, WebSocket
   only: UDP, HTTP, TLS and DTLS are off in the rendered `ftesrv.cfg`. Port 27500 is
   never published.

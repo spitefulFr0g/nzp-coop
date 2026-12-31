@@ -141,15 +141,16 @@ def main():
         results.append({'check': check, **detail})
 
     # --- unauthenticated ---
-    status, headers, _, _ = gw.request('/')
-    assert status == 303 and headers.get('location') == '/auth/login', (status, headers.get('location'))
-    record('launcher redirects to relative /auth/login', status=status)
+    for page in ('/', '/nzp/'):
+        status, headers, _, _ = gw.request(page)
+        assert status == 303 and headers.get('location') == '/auth/login', (page, status, headers.get('location'))
+        record('page redirects to relative /auth/login', path=page, status=status)
     root = f'/releases/{args.release}/'
     prefix = f'releases/{args.release}/client/'
     # Every browser file the image ships (community map pk3s and client.json too), from its manifest.
     served = {name[len(prefix):]: item for name, item in (manifest or {}).get('files', {}).items() if name.startswith(prefix)}
     extra = sorted(p for p in served if p not in ASSETS)
-    for path in [root + a for a in [*ASSETS, *extra]] + ['/launcher/launcher.js', '/api/status']:
+    for path in [root + a for a in [*ASSETS, *extra]] + ['/launcher/launcher.js', '/launcher/home.js', '/api/status']:
         status, headers, _, body = gw.request(path)
         assert status == 401, (path, status)
         assert 'html' not in headers.get('content-type', '') and b'<html' not in body.lower(), path
@@ -195,6 +196,11 @@ def main():
 
         # --- authenticated ---
         status, headers, _, body = gw.request('/')
+        assert status == 200 and b'href="/nzp/"' in body, status
+        record('game picker served after login', status=status)
+        status, headers, _, _ = gw.request('/nzp')
+        assert status == 303 and headers.get('location') == '/nzp/', (status, headers.get('location'))
+        status, headers, _, body = gw.request('/nzp/')
         assert status == 200 and b'launcher.js' in body, status
         record('launcher served after login', status=status)
         status, _, _, body = gw.request('/api/status')

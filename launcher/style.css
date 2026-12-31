@@ -260,6 +260,10 @@ body:not(.in-game) .footer a { font-size: .75rem; }
   text-transform: uppercase;
 }
 body:not(.in-game) .brand { max-width: 100%; }
+.topbar-start { display: flex; flex-wrap: wrap; align-items: center; gap: .25rem 1.25rem; min-width: 0; }
+.all-games { color: var(--muted); font-size: .75rem; white-space: nowrap; }
+.all-games:hover { color: var(--strong); }
+body.in-game .all-games { display: none; }
 .dispatch-brand strong { font-size: 1rem; }
 .dispatch-brand small { color: var(--muted); font-size: .75rem; }
 body:not(.in-game) .footer .dispatch-hints { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 5px; text-transform: uppercase; }

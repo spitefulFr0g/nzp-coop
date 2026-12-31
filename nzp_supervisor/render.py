@@ -83,7 +83,12 @@ http {{
 
         # Every launcher and client file and the WebSocket need a session. A
         # failed check answers 401 (JSON) or redirects to sign-in, never HTML.
-        location = / {{ auth_request /_auth_check; error_page 401 = @nzp_login; gzip on; root {launcher_root}; try_files /index.html =404; }}
+        # The game picker, then each game's own page.
+        location = / {{ auth_request /_auth_check; error_page 401 = @nzp_login; gzip on; root {launcher_root}; try_files /home.html =404; }}
+        location = /nzp {{ return 303 /nzp/; }}
+        location = /nzp/ {{ auth_request /_auth_check; error_page 401 = @nzp_login; gzip on; root {launcher_root}; try_files /index.html =404; }}
+        location = /launcher/home.css {{ auth_request /_auth_check; gzip on; alias {launcher_root}/home.css; }}
+        location = /launcher/home.js {{ auth_request /_auth_check; gzip on; alias {launcher_root}/home.js; }}
         location = /launcher/style.css {{ auth_request /_auth_check; gzip on; alias {launcher_root}/style.css; }}
         location = /launcher/dispatch-yard.png {{ auth_request /_auth_check; alias {launcher_root}/dispatch-yard.png; }}
         location = /launcher/launcher.js {{ auth_request /_auth_check; gzip on; alias {launcher_root}/launcher.js; }}

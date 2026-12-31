@@ -232,6 +232,8 @@ try {
     await page.fill('input[name=password]', PASSWORD);
     await Promise.all([page.waitForURL(ORIGIN + '/'), page.click('button[type=submit]')]);
   }
+  // Builds from before the game picker serve the launcher at the root; this harness compares builds.
+  if (!await page.$('#lobby-card')) await page.goto(ORIGIN + '/nzp/');
   await page.waitForSelector('#lobby-card');
 
   const envInfo = await page.evaluate(() => {

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import hashlib
 import hmac
 import ipaddress
@@ -27,25 +28,53 @@ from .control import request as control_request
 from .lobby import BALLOT, COUNTDOWN, DEFAULT_MAX_PLAYERS, MAX_PLAYERS, Lobby, LobbyError
 from .maps import MAP_NAME as _MAP_NAME, available_maps, map_image
 
+_LOGIN_STYLE = """
+:root { color-scheme: dark; font-family: Arial, sans-serif; background: #1d201a; color: #f0eee4; }
+* { box-sizing: border-box; }
+body { margin: 0; min-width: 320px; min-height: 100vh; display: grid; place-items: center; padding: 24px 16px; }
+main { width: min(100%, 24rem); }
+h1 { margin: 0 0 8px; color: #fcfaf3; font-size: 2rem; line-height: 1.15; }
+p { margin: 0 0 24px; color: #dedfcd; line-height: 1.5; }
+label { display: block; margin-bottom: 8px; font-weight: 700; }
+input, button { width: 100%; min-height: 3rem; border-radius: 0; font: inherit; }
+input { padding: 0 12px; border: 1px solid #889279; background: #141812; color: #f0eee4; }
+button { margin-top: 12px; border: 0; background: #e1ecaf; color: #151a10; font-weight: 700; cursor: pointer; }
+button:hover { background: #f2f8d4; }
+button.quiet { border: 1px solid #889279; background: none; color: #f0eee4; }
+a.go { display: grid; place-items: center; min-height: 3rem; background: #e1ecaf; color: #151a10; font-weight: 700; text-decoration: none; }
+:focus-visible { outline: 3px solid #eff6c4; outline-offset: 3px; }
+.error { margin: 16px 0 0; color: #ffb19d; }
+"""
+
+# The page's only allowance beyond "nothing": this exact stylesheet, by hash.
+_LOGIN_STYLE_SOURCE = "'sha256-" + base64.b64encode(hashlib.sha256(_LOGIN_STYLE.encode("utf-8")).digest()).decode("ascii") + "'"
+
 _LOGIN_PAGE = """<!doctype html>
-<html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width">
-<title>NZP player login</title><h1>NZP player login</h1>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="theme-color" content="#1d201a"><title>Sign in</title><style>{{ style|safe }}</style></head><body><main>
 {% if session.get('authenticated') %}
-<p>You are signed in. <a href="/">Continue to the game launcher</a>.</p>
+<h1>You’re signed in</h1>
+<p>Signing out only affects this browser.</p>
+<a class="go" href="/">Choose a game</a>
 <form method="post" action="/auth/logout">
   <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
-  <button type="submit">Sign out</button>
+  <button class="quiet" type="submit">Sign out</button>
 </form>
 {% elif unavailable %}
-<p>Player sign-in is unavailable right now. Ask the server owner to check the container logs.</p>
+<h1>Sign-in is unavailable</h1>
+<p>Ask the server owner to check the container logs.</p>
 {% else %}
+<h1>Sign in to play</h1>
+<p>Use the player password the server owner gave you.</p>
 <form method="post" action="/auth/login">
   <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
-  <label>Shared player password <input type="password" name="password" required autocomplete="current-password"></label>
-  <button type="submit">Log in</button>
+  <label for="password">Player password</label>
+  <input id="password" type="password" name="password" required autofocus autocomplete="current-password"{% if error %} aria-describedby="error" aria-invalid="true"{% endif %}>
+  <button type="submit">Sign in</button>
 </form>
 {% endif %}
-{% if error %}<p role="alert">{{ error }}</p>{% endif %}</html>"""
+{% if error %}<p class="error" id="error" role="alert">{{ error }}</p>{% endif %}
+</main></body></html>"""
 
 _READINESS_MAX_BYTES = 4096
 _CREDENTIALS_KEY = "nzp.player_credentials"
@@ -434,7 +463,9 @@ def create_app(config: dict[str, Any] | None = None) -> Flask:
         # no-referrer makes browsers send "Origin: null" on form POSTs, which the
         # exact-Origin check would reject; same-origin keeps referrers on-site.
         response.headers["Referrer-Policy"] = "same-origin"
-        response.headers["Content-Security-Policy"] = "default-src 'none'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'"
+        response.headers["Content-Security-Policy"] = (
+            "default-src 'none'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'"
+            + (f"; style-src {_LOGIN_STYLE_SOURCE}" if request.path == "/auth/login" else ""))
         return response
 
     def csrf_token() -> str:
@@ -476,14 +507,18 @@ def create_app(config: dict[str, Any] | None = None) -> Flask:
         except ValueError:
             return "unknown"
 
+    def sign_in_page(error: str | None = None, unavailable: bool = False) -> str:
+        return render_template_string(_LOGIN_PAGE, style=_LOGIN_STYLE, error=error, unavailable=unavailable,
+                                      csrf_token="" if unavailable else csrf_token())
+
     def unavailable_page():
-        return render_template_string(_LOGIN_PAGE, csrf_token="", error=None, unavailable=True), 503
+        return sign_in_page(unavailable=True), 503
 
     @app.get("/auth/login")
     def login_page():
         if credentials() is None:
             return unavailable_page()
-        return render_template_string(_LOGIN_PAGE, csrf_token=csrf_token(), error=None, unavailable=False)
+        return sign_in_page()
 
     @app.post("/auth/login")
     def login():
@@ -493,7 +528,7 @@ def create_app(config: dict[str, Any] | None = None) -> Flask:
         if not valid_csrf():
             abort(403)
         if login_limited():
-            return render_template_string(_LOGIN_PAGE, csrf_token=csrf_token(), error="Too many attempts. Try again later.", unavailable=False), 429
+            return sign_in_page("Too many attempts. Try again in 15 minutes."), 429
         password_hash = current[0]
         password = request.form.get("password", "")
         try:
@@ -502,7 +537,7 @@ def create_app(config: dict[str, Any] | None = None) -> Flask:
             authenticated = False
         if not authenticated:
             record_login_failure()
-            return render_template_string(_LOGIN_PAGE, csrf_token=csrf_token(), error="The password was not accepted.", unavailable=False), 401
+            return sign_in_page("That password wasn’t accepted."), 401
         session.clear()
         session.permanent = True
         session["authenticated"] = True

@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import base64
 import functools
+import hashlib
 import json
 import re
 import tempfile
@@ -94,6 +96,37 @@ class PlayerAuthTests(unittest.TestCase):
         self.assertIn("Expires=", cookie)
         self.assertEqual(self.client.get("/auth/check").status_code, 204)
         self.assertEqual(self.client.get("/api/status").status_code, 200)
+
+    def test_sign_in_page_style_is_the_only_thing_its_policy_allows(self):
+        page = self.client.get("/auth/login")
+        styles = re.findall(r"<style>(.*?)</style>", page.get_data(as_text=True), re.S)
+        self.assertEqual(len(styles), 1)
+        digest = base64.b64encode(hashlib.sha256(styles[0].encode("utf-8")).digest()).decode("ascii")
+        policy = page.headers["Content-Security-Policy"]
+        self.assertIn(f"style-src 'sha256-{digest}'", policy)
+        self.assertIn("default-src 'none'", policy)
+        self.assertNotIn("unsafe-inline", policy)
+        self.assertNotIn("script-src", policy)
+        # Every other answer of this app keeps the policy that allows nothing.
+        self.assertNotIn("style-src", self.client.get("/api/status").headers["Content-Security-Policy"])
+
+    def test_sign_in_page_states(self):
+        page = self.client.get("/auth/login").get_data(as_text=True)
+        self.assertIn('name="password"', page)
+        self.assertNotIn('role="alert"', page)
+        token = csrf_from(page)
+        refused = self.client.post("/auth/login", data={"csrf_token": token, "password": "wrong"})
+        self.assertIn('role="alert"', refused.get_data(as_text=True))
+        self.client.post("/auth/login", data={"csrf_token": token, "password": "shared-passphrase"})
+        signed_in = self.client.get("/auth/login").get_data(as_text=True)
+        self.assertIn('action="/auth/logout"', signed_in)
+        self.assertIn('href="/"', signed_in)
+        self.assertNotIn('name="password"', signed_in)
+
+    def test_picker_and_launcher_link_to_each_other(self):
+        launcher = Path(__file__).resolve().parents[2] / "launcher"
+        self.assertIn('href="/nzp/"', (launcher / "home.html").read_text(encoding="utf-8"))
+        self.assertRegex((launcher / "index.html").read_text(encoding="utf-8"), r'<a class="all-games" href="/">')
 
     def test_referrer_policy_keeps_browser_origin_header(self):
         # no-referrer makes Chromium send "Origin: null" on form POSTs.
