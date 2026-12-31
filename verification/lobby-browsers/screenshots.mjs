@@ -55,6 +55,9 @@ try {
   await shot(p, '01-player-sign-in', 'player sign-in');
   await p.fill('input[name=password]', PLAYER_PASSWORD);
   await Promise.all([p.waitForURL(ORIGIN + '/'), p.click('button[type=submit]')]);
+  await p.waitForSelector('#nzp-state[data-state]');
+  await shot(p, '01b-game-picker', 'game picker');
+  await p.click('#game-nzp');
   await p.waitForSelector('#lobby-card');
   // A scenario that just ran may still hold its names until its closed tabs stop checking in.
   await player.waitFor((x) => /· 0 HERE/.test(x.label), 'an empty lobby', 60000);

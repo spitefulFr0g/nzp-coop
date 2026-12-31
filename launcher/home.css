@@ -1,0 +1,28 @@
+:root {
+  color-scheme: dark;
+  --bg: #1d201a; --ink: #f0eee4; --strong: #fcfaf3; --muted: #dedfcd; --line: #889279;
+  --accent: #e1ecaf; --focus: #eff6c4; --good: #cedfa5; --warn: #edcf9a; --bad: #ffb19d;
+  font-family: Arial, sans-serif; background: var(--bg); color: var(--ink);
+}
+* { box-sizing: border-box; }
+body { margin: 0; min-width: 320px; }
+main { min-height: 100vh; min-height: 100svh; width: min(1200px, 100% - 32px); margin: 0 auto; padding: clamp(24px, 6vh, 72px) 0 20px; display: flex; flex-direction: column; }
+h1 { margin: 0 0 clamp(20px, 4vh, 36px); color: var(--strong); font-size: clamp(1.75rem, 4vw, 2.75rem); line-height: 1.1; }
+nav { flex: 1; display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 20rem), 1fr)); gap: 16px; max-height: 38rem; }
+.game { position: relative; display: flex; align-items: flex-end; min-height: 20rem; overflow: hidden; border: 1px solid var(--line); color: var(--strong); text-decoration: none; }
+.game img { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; transition: transform .4s ease-out; }
+.game::after { content: ""; position: absolute; inset: 0; background: linear-gradient(0deg, #11140ef5 0, #11140ed9 28%, transparent 68%); }
+.game-text { position: relative; z-index: 1; display: grid; gap: 8px; padding: clamp(18px, 3vw, 32px); }
+.game-name { font-size: clamp(2rem, 5vw, 3.25rem); font-weight: 700; line-height: 1; }
+.game-kind { color: var(--muted); font-size: 1rem; line-height: 1.45; }
+.game-state { color: var(--muted); font-size: .9375rem; font-weight: 700; }
+.game-state[data-state="ready"] { color: var(--good); }
+.game-state[data-state="starting"], .game-state[data-state="stopping"] { color: var(--warn); }
+.game-state[data-state="failed"], .game-state[data-state="stopped"], .game-state[data-state="unknown"] { color: var(--bad); }
+.game:hover, .game:focus-visible { border-color: var(--accent); }
+.game:hover img, .game:focus-visible img { transform: scale(1.03); }
+:focus-visible { outline: 3px solid var(--focus); outline-offset: 3px; }
+footer { margin-top: 12px; }
+footer a { display: inline-block; padding: 12px 0; color: var(--muted); font-size: .9375rem; text-underline-offset: 3px; }
+footer a:hover { color: var(--strong); }
+@media (prefers-reduced-motion: reduce) { .game img { transition: none; } .game:hover img, .game:focus-visible img { transform: none; } }

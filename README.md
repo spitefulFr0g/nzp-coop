@@ -3,14 +3,14 @@
 # NZP Co-op
 
 A self-hosted, browser-played co-op server for [Nazi Zombies: Portable](https://github.com/nzp-team)
-(NZ:P) on the FTE engine, in one Docker image. Players open a password-protected
-launcher page, gather in a lobby, and play in their browser (WebGL). The owner
+(NZ:P) on the FTE engine, in one Docker image. Players sign in with one
+password, pick a game, gather in its lobby, and play in their browser (WebGL). The owner
 starts and stops the game, picks the map and manages the player password from a
 separate owner panel.
 
-- **Player port** (container port 8080): sign-in, lobby, game files and the game connection.
+- **Player port** (container port 8080): sign-in, the game picker (`/`), the Zombies lobby (`/nzp/`), game files and the game connection.
 - **Owner port** (container port 8081): owner sign-in and the owner panel. Publish it only where the owner can reach it.
-- Everything is plain HTTP. HTTPS, if you want it, comes from your own reverse proxy or tunnel in front (see below).
+- The container itself speaks plain HTTP. HTTPS is the recommended setup for anything beyond your own machine; it comes from your reverse proxy or tunnel in front (see below).
 - The game itself listens only inside the container; browsers reach it through the player port's `/socket` WebSocket after signing in.
 
 **Platform:** linux/amd64 (x86_64) only. The pinned NZ:P server binary and the
@@ -311,6 +311,7 @@ with a message rather than converting it silently. Updating the pinned NZ:P file
 ## Development goals
 
 - **Mobile touch support (planned):** touch-friendly controls for phones and tablets.
+- **Halo multiplayer and campaign (planned):** an optional add-on that uses your own copy of the game; see [issue #24](https://github.com/spitefulFr0g/nzp-coop/issues/24).
 - **GoldenEye support (planned).**
 
 ## More

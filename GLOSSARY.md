@@ -4,6 +4,10 @@ A private, browser-played Nazi Zombies: Portable co-op server for a group of fri
 
 ## Language
 
+**Game picker**:
+The first page after signing in, where a player chooses which game to go to. Each game has its own lobby; joining one says nothing about the others.
+_Avoid_: Landing page, hub, home, portal
+
 **Lobby**:
 Everyone with the launcher open, each either gathering for the next match or in the match that's running. Going into a match doesn't take a player out of the lobby or cost them their place in it.
 _Avoid_: Queue, waiting list, pregame

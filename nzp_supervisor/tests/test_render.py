@@ -102,11 +102,25 @@ class NginxTests(unittest.TestCase):
 
     def test_launcher_and_release_files_require_a_session(self):
         player = blocks(self.render())["8080"]
-        for location in ("location = / ", "location = /launcher/launcher.js", "location = /launcher/dispatch-yard.png", "location ~ \"^/releases/"):
+        for location in ("location = / ", "location = /nzp/ ", "location = /launcher/home.css", "location = /launcher/home.js",
+                         "location = /launcher/launcher.js", "location = /launcher/dispatch-yard.png", "location ~ \"^/releases/"):
             start = player.index(" {", player.index(location))   # the block's brace, not a regex's {m,n}
             self.assertIn("auth_request /_auth_check;", player[start:player.index("}", start)])
         self.assertIn("/opt/nzp/releases/$1/client/$2", player)
         self.assertTrue(player.rstrip().endswith("location / { return 404; }"))
+
+    def test_root_is_the_game_picker_and_the_launcher_lives_under_nzp(self):
+        player = blocks(self.render())["8080"]
+        picker = re.search(r"location = / \{([^}]*)\}", player).group(1)
+        launcher = re.search(r"location = /nzp/ \{([^}]*)\}", player).group(1)
+        self.assertIn("try_files /home.html =404;", picker)
+        self.assertIn("try_files /index.html =404;", launcher)
+        for block in (picker, launcher):   # a signed-out visitor goes to sign-in, not to a JSON 401
+            self.assertIn("error_page 401 = @nzp_login;", block)
+        self.assertRegex(player, r"location = /nzp \{ return 303 /nzp/; \}")
+        # The engine's address and the APIs do not move with the launcher.
+        self.assertIn("location = /socket {", player)
+        self.assertNotIn("/nzp/socket", player)
 
     def route(self, prefix):
         """The regex of the player block's location that starts with prefix (nginx PCRE, read by re)."""

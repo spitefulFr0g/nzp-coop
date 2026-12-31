@@ -11,9 +11,12 @@
   <body>
     <main class="page-shell">
       <header class="topbar">
-        <a class="brand" href="/" aria-label="NZP home">
-          <span class="dispatch-brand"><strong>NZ:P</strong><small>Online co-op</small></span>
-        </a>
+        <div class="topbar-start">
+          <a class="all-games" href="/"><span aria-hidden="true">‹ </span>All games</a>
+          <a class="brand" href="/nzp/" aria-label="NZP home">
+            <span class="dispatch-brand"><strong>NZ:P</strong><small>Online co-op</small></span>
+          </a>
+        </div>
         <div class="server-state" id="server-state" data-state="checking" role="status" aria-live="polite">
           <span class="state-dot" aria-hidden="true"></span>
           <span id="state-label">Checking server</span>
